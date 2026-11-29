@@ -399,9 +399,9 @@ public sealed class ServerStore(AppOptions options)
     }
 
     // --- Audit ---
-    public void Audit(string actor, string server, string action, string result, string? detail = null, int? exitCode = null, long? durationMs = null, string? clientIp = null)
+    public void Audit(string actor, string server, string action, string result, string? detail = null, int? exitCode = null, long? durationMs = null, string? clientIp = null, bool alwaysRecordDetail = false)
     {
-        var storedDetail = !string.IsNullOrEmpty(detail) && GetAuditRecordDetails() ? RedactDetail(detail) : "";
+        var storedDetail = !string.IsNullOrEmpty(detail) && (alwaysRecordDetail || GetAuditRecordDetails()) ? RedactDetail(detail) : "";
         using var c = Open(); using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT INTO audit(at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip) VALUES ($at,$actor,$server,$action,$result,$detail,$exitCode,$durationMs,$clientIp)";
         cmd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
@@ -985,6 +985,9 @@ public sealed class ServerStore(AppOptions options)
 
     public bool GetAuditRecordDetails() => GetSetting("audit_record_details") == "1";
     public bool GetAllowAdminPasswordForMcp() => GetSetting("allow_admin_password_mcp") != "0";
+    public bool GetCommandGuardEnabled() => GetSetting("command_guard_enabled") != "0";
+    public bool GetCommandGuardBlockMcpHighRisk() => GetSetting("command_guard_block_mcp") != "0";
+    public string GetCommandGuardCustomRules() => GetSetting("command_guard_custom_rules") ?? "";
 
     public NotificationConfig GetNotificationConfig()
     {
@@ -1003,13 +1006,25 @@ public sealed class ServerStore(AppOptions options)
     public SystemSettingsView GetSystemSettings()
     {
         var n = GetNotificationConfig();
-        return new(GetAuditRecordDetails(), GetAllowAdminPasswordForMcp(), MaskNotificationConfig(n));
+        return new(
+            GetAuditRecordDetails(),
+            GetAllowAdminPasswordForMcp(),
+            MaskNotificationConfig(n),
+            GetCommandGuardEnabled(),
+            GetCommandGuardBlockMcpHighRisk(),
+            GetCommandGuardCustomRules());
     }
 
     public SystemSettingsView SaveSystemSettings(SystemSettingsInput input)
     {
+        if (input.CommandGuardCustomRules is not null)
+            CommandGuard.ValidateCustomRules(input.CommandGuardCustomRules);
         SetSetting("audit_record_details", input.AuditRecordDetails ? "1" : "0");
         SetSetting("allow_admin_password_mcp", input.AllowAdminPasswordForMcp ? "1" : "0");
+        SetSetting("command_guard_enabled", input.CommandGuardEnabled ? "1" : "0");
+        SetSetting("command_guard_block_mcp", input.CommandGuardBlockMcpHighRisk ? "1" : "0");
+        if (input.CommandGuardCustomRules is not null)
+            SetSetting("command_guard_custom_rules", input.CommandGuardCustomRules.Trim());
         if (input.Notifications is not null)
         {
             var prev = GetNotificationConfig();
@@ -1123,7 +1138,17 @@ public sealed class ServerStore(AppOptions options)
                 sharedKeys.Add(new(r.GetString(0), r.GetString(1), Decrypt(r.GetString(2)), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetInt32(7) != 0, r.GetString(8), r.GetString(9)));
         }
 
-        var bundle = new BackupBundle(1, DateTimeOffset.UtcNow.ToString("O"), servers, sharedKeys, ListSnippets(), GetAuditRecordDetails(), GetAllowAdminPasswordForMcp());
+        var bundle = new BackupBundle(
+            1,
+            DateTimeOffset.UtcNow.ToString("O"),
+            servers,
+            sharedKeys,
+            ListSnippets(),
+            GetAuditRecordDetails(),
+            GetAllowAdminPasswordForMcp(),
+            GetCommandGuardEnabled(),
+            GetCommandGuardBlockMcpHighRisk(),
+            GetCommandGuardCustomRules());
         var plain = JsonSerializer.SerializeToUtf8Bytes(bundle, StorageJsonContext.Default.BackupBundle);
         var salt = RandomNumberGenerator.GetBytes(16);
         var nonce = RandomNumberGenerator.GetBytes(12);
@@ -1267,6 +1292,9 @@ public sealed class ServerStore(AppOptions options)
         tx.Commit();
         SetSetting("audit_record_details", bundle.AuditRecordDetails ? "1" : "0");
         SetSetting("allow_admin_password_mcp", bundle.AllowAdminPasswordForMcp ? "1" : "0");
+        SetSetting("command_guard_enabled", bundle.CommandGuardEnabled ? "1" : "0");
+        SetSetting("command_guard_block_mcp", bundle.CommandGuardBlockMcpHighRisk ? "1" : "0");
+        SetSetting("command_guard_custom_rules", bundle.CommandGuardCustomRules ?? "");
         foreach (var s in bundle.Servers) ServerChanged?.Invoke(s.View.Id);
         Audit("web", "-", "backup.import", "success", $"servers={serversImported},keys={keysImported},snippets={snippetsImported}");
         return new(serversImported, serversSkipped, keysImported, snippetsImported);

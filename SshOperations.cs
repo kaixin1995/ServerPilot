@@ -473,11 +473,58 @@ public sealed class SshOperations : IDisposable
         });
     }
 
-    public Task<CommandResult> Execute(string id, string command, int seconds, string actor, CancellationToken ct)
+    public Task<CommandResult> Execute(string id, string command, int seconds, string actor, CancellationToken ct, bool confirmDangerous = false)
     {
         if (string.IsNullOrWhiteSpace(command) || command.Length > 32768) throw new ArgumentException("命令为空或过长。");
         if (seconds is < 1 or > 1800) throw new ArgumentException("超时应在 1–1800 秒之间。");
-        return Logged(id, actor, "ssh.execute", s => ExecuteCoreAsync(s, command, seconds, ct), command, r => r.ExitCode);
+        var stored = store.Get(id);
+        EnsureCommandAllowed(stored.View.Name, command, actor, confirmDangerous);
+        return ExecuteLoggedUnchecked(id, command, seconds, actor, ct);
+    }
+
+    internal Task<CommandResult> ExecuteLoggedUnchecked(string id, string command, int seconds, string actor, CancellationToken ct) =>
+        Logged(id, actor, "ssh.execute", s => ExecuteCoreAsync(s, command, seconds, ct), command, r => r.ExitCode);
+
+    internal void EnsureCommandAllowed(string serverLabel, string command, string actor, bool confirmDangerous)
+    {
+        if (!store.GetCommandGuardEnabled()) return;
+        var match = CommandGuard.Evaluate(command, true, store.GetCommandGuardCustomRules());
+        if (match is null) return;
+
+        var isMcp = actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase);
+        var auditDetail = store.GetAuditRecordDetails()
+            ? $"[{match.Level}] {match.Rule} | {command}"
+            : $"[{match.Level}] {match.Rule}";
+
+        if (match.Level == "L1")
+        {
+            store.Audit(actor, serverLabel, "command.guard", "blocked", auditDetail, alwaysRecordDetail: true);
+            notifications.Fire("guard", $"高危命令已被硬性拦截（{serverLabel}）",
+                $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}");
+            throw new CommandGuardException(
+                $"[L1 安全拦截 - {match.Rule}] {match.Reason}（此操作属于毁灭性命令，禁止通过控制台确认或自动化绕过。）",
+                "L1", match.Rule);
+        }
+
+        if (isMcp)
+        {
+            if (store.GetCommandGuardBlockMcpHighRisk())
+            {
+                store.Audit(actor, serverLabel, "command.guard", "blocked", auditDetail, alwaysRecordDetail: true);
+                notifications.Fire("guard", $"已拦截 AI 高危命令（{serverLabel}）",
+                    $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}");
+                throw new CommandGuardException(
+                    $"[L2 安全拦截 - {match.Rule}] {match.Reason} 为防止误操作，当前已禁止通过 MCP 自动执行高危命令；请管理员在 ServerPilot Web 控制台确认执行，或在「安全与设置」中调整策略。",
+                    "L2", match.Rule);
+            }
+
+            notifications.Fire("guard", $"AI 正在执行高危命令（告警放行：{serverLabel}）",
+                $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}");
+            return;
+        }
+
+        if (!confirmDangerous)
+            throw new CommandGuardException($"[L2 高危提醒 - {match.Rule}] {match.Reason}", "L2", match.Rule);
     }
 
     internal Task<CommandResult> ExecuteInternalAsync(StoredServer server, string command, int seconds, CancellationToken ct) =>
@@ -861,11 +908,14 @@ public sealed class SshOperations : IDisposable
         }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     // --- Batch Execute ---
-    public async Task<BatchExecuteResult> BatchExecute(List<ServerView> targets, string command, int timeoutSeconds, string actor, CancellationToken ct)
+    public async Task<BatchExecuteResult> BatchExecute(List<ServerView> targets, string command, int timeoutSeconds, string actor, CancellationToken ct, bool confirmDangerous = false)
     {
         if (string.IsNullOrWhiteSpace(command) || command.Length > 32768) throw new ArgumentException("命令为空或过长。");
         if (timeoutSeconds is < 1 or > 1800) throw new ArgumentException("超时应在 1–1800 秒之间。");
         if (targets.Count == 0) throw new ArgumentException("未匹配到任何目标服务器。");
+
+        var targetLabel = targets.Count == 1 ? targets[0].Name : $"批量({targets.Count}台)";
+        EnsureCommandAllowed(targetLabel, command, actor, confirmDangerous);
 
         using var sem = new SemaphoreSlim(6);
         var tasks = targets.Select(async srv =>
@@ -874,7 +924,7 @@ public sealed class SshOperations : IDisposable
             var sw = Stopwatch.StartNew();
             try
             {
-                var r = await Execute(srv.Id, command, timeoutSeconds, actor, ct);
+                var r = await ExecuteLoggedUnchecked(srv.Id, command, timeoutSeconds, actor, ct);
                 sw.Stop();
                 return new BatchItemResult(srv.Id, srv.Name, r.ExitCode == 0, r.ExitCode, r.ExitSignal, r.Stdout, r.Stderr, r.OutputTruncated, sw.ElapsedMilliseconds, null);
             }
@@ -1613,13 +1663,14 @@ public sealed class SshOperations : IDisposable
 
 public sealed class JobService(SshOperations ssh, ServerStore store, NotificationService notifications)
 {
-    public JobStartResult Start(string server, string command, int timeoutSeconds, string actor = "job")
+    public JobStartResult Start(string server, string command, int timeoutSeconds, string actor = "job", bool confirmDangerous = false)
     {
         if (string.IsNullOrWhiteSpace(command)) throw new ArgumentException("命令不能为空。");
         if (timeoutSeconds is < 1 or > 86400) throw new ArgumentException("超时应在 1–86400 秒之间。");
         var stored = store.Get(server);
+        ssh.EnsureCommandAllowed(stored.View.Name, command, actor, confirmDangerous);
         var id = Guid.NewGuid().ToString("N");
-        var result = ssh.Execute(stored.View.Id, BuildStartScript(id, command, timeoutSeconds), 30, actor, CancellationToken.None).GetAwaiter().GetResult();
+        var result = ssh.ExecuteLoggedUnchecked(stored.View.Id, BuildStartScript(id, command, timeoutSeconds), 30, actor, CancellationToken.None).GetAwaiter().GetResult();
         if (result.ExitCode != 0 || !result.Stdout.Contains("__SP_STARTED__", StringComparison.Ordinal))
             throw new InvalidOperationException("启动后台任务失败：" + (result.Stderr.Length > 0 ? result.Stderr : result.Stdout));
         notifications.Fire("job", $"后台任务已启动：{stored.View.Name}", $"jobId={id}\n命令：{ServerStore.RedactDetail(command)}");
@@ -1634,7 +1685,7 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
         if (maxBytes is < 1 or > 256 * 1024) throw new ArgumentException("maxBytes 应在 1–262144 之间。");
         if (tailBytes is < 1 or > 256 * 1024) throw new ArgumentException("tailBytes 应在 1–262144 之间。");
         var script = "d=$HOME/.serverpilot-jobs/" + id + "; if [ ! -d \"$d\" ]; then echo '__SP_MISSING__'; else cat \"$d/meta\" 2>/dev/null; echo ''; echo '__SP_SEP__'; cat \"$d/exit\" 2>/dev/null; echo ''; echo '__SP_SEP__'; wc -c < \"$d/output\" 2>/dev/null || echo 0; echo '__SP_SEP__'; " + (offset.HasValue ? "dd if=\"$d/output\" bs=1 skip=" + offset.Value + " count=" + maxBytes + " 2>/dev/null" : "tail -c " + tailBytes + " \"$d/output\" 2>/dev/null") + " | base64; fi";
-        var result = ssh.Execute(server, script, 60, actor, CancellationToken.None).GetAwaiter().GetResult();
+        var result = ssh.ExecuteLoggedUnchecked(server, script, 60, actor, CancellationToken.None).GetAwaiter().GetResult();
         if (result.Stdout.Trim() == "__SP_MISSING__") throw new ArgumentException("任务不存在或已被清理。");
         var sections = result.Stdout.Split("__SP_SEP__", 4, StringSplitOptions.None);
         if (sections.Length < 4) throw new InvalidOperationException("无法读取任务状态。");
@@ -1688,7 +1739,7 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
             sed -i 's/^state=.*/state=killed/' "$d/meta" 2>/dev/null || true
             echo '__SP_KILLED__'
             """;
-        var res = ssh.Execute(stored.View.Id, script, 30, actor, CancellationToken.None).GetAwaiter().GetResult();
+        var res = ssh.ExecuteLoggedUnchecked(stored.View.Id, script, 30, actor, CancellationToken.None).GetAwaiter().GetResult();
         var outText = res.Stdout;
         if (outText.Contains("__SP_MISSING__")) throw new ArgumentException("任务不存在或已被清理。");
         if (outText.Contains("__SP_EXITED__")) return new(false, id, stored.View.Name, "任务已经结束，无需终止。");
@@ -1714,7 +1765,7 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
             rm -rf "$d"
             echo '__SP_DELETED__'
             """;
-        var res = ssh.Execute(stored.View.Id, script, 30, actor, CancellationToken.None).GetAwaiter().GetResult();
+        var res = ssh.ExecuteLoggedUnchecked(stored.View.Id, script, 30, actor, CancellationToken.None).GetAwaiter().GetResult();
         if (res.Stdout.Contains("__SP_MISSING__")) throw new ArgumentException("任务不存在。");
         if (res.Stdout.Contains("__SP_RUNNING__")) throw new ArgumentException("任务仍在运行中，请先终止后再清理。");
         return new(stored.View.Name, 1, "已删除任务记录。");
@@ -1744,7 +1795,7 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
             done
             echo "REMOVED=$n"
             """;
-        var res = ssh.Execute(stored.View.Id, script, 60, actor, CancellationToken.None).GetAwaiter().GetResult();
+        var res = ssh.ExecuteLoggedUnchecked(stored.View.Id, script, 60, actor, CancellationToken.None).GetAwaiter().GetResult();
         var m = Regex.Match(res.Stdout, @"REMOVED=(\d+)");
         var removed = m.Success && int.TryParse(m.Groups[1].Value, out var cnt) ? cnt : 0;
         return new(stored.View.Name, removed, $"已清理 {removed} 个已完成后台任务。");
@@ -1754,7 +1805,7 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
     {
         if (limit is < 1 or > 100) throw new ArgumentException("limit 应在 1–100 之间。");
         var script = "b=$HOME/.serverpilot-jobs; if [ ! -d \"$b\" ]; then echo '__SP_EMPTY__'; else for d in $(ls -1t \"$b\" 2>/dev/null | head -n " + limit + "); do p=\"$b/$d\"; test -d \"$p\" || continue; case \"$d\" in (*[!0-9a-f]*) continue;; esac; [ ${#d} -eq 32 ] || continue; st=$(sed -n 's/^state=//p' \"$p/meta\" 2>/dev/null | head -n 1); t=$(sed -n 's/^started=//p' \"$p/meta\" 2>/dev/null | head -n 1); c=$(sed -n 's/^command=//p' \"$p/meta\" 2>/dev/null | head -n 1 | tr '\\t' ' '); e=$(cat \"$p/exit\" 2>/dev/null); printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$d\" \"$st\" \"$t\" \"$e\" \"$c\"; done; fi";
-        var result = ssh.Execute(server, script, 60, actor, CancellationToken.None).GetAwaiter().GetResult();
+        var result = ssh.ExecuteLoggedUnchecked(server, script, 60, actor, CancellationToken.None).GetAwaiter().GetResult();
         if (result.Stdout.Contains("__SP_EMPTY__")) return new(server, []);
         var rows = new List<JobListItem>();
         foreach (var line in result.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))

@@ -121,6 +121,7 @@ builder.Services.AddMcpServer(o =>
         3. For text edits, prefer patch_file over write_file and pass expectedSha256 from read_file to guard against concurrent edits.
         4. For long-running tasks (>60s, builds, backups), use start_job + job_status + job_kill instead of blocking execute_command.
         5. list_staged_files, upload_file, and download_file use the ServerPilot host's staging directory, NOT the AI client's local disk.
+        6. Command Guard protects destructive operations: catastrophic L1 commands are always blocked; high-risk L2 commands via MCP are blocked by default and require human confirmation in the Web UI (do not retry blocked commands repeatedly).
         """;
 }).WithHttpTransport(o => o.SessionMode = HttpServerSessionMode.Stateless).WithTools<SshTools>(mcpJsonOptions);
 
@@ -267,13 +268,13 @@ api.MapPost("/servers/batch-execute", async (BatchExecuteInput input, ServerStor
         var tag = input.Tag.Trim();
         targets = targets.Where(s => s.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Any(t => t.Equals(tag, StringComparison.OrdinalIgnoreCase))).ToList();
     }
-    return TypedResults.Ok(await ssh.BatchExecute(targets, input.Command, input.TimeoutSeconds, "web", ct));
+    return TypedResults.Ok(await ssh.BatchExecute(targets, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous));
 }));
 api.MapPost("/servers", (ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(null, input))));
 api.MapPut("/servers/{id}", (string id, ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(id, input))));
 api.MapDelete("/servers/{id}", (string id, ServerStore store) => Safe(() => { store.Delete(id); return TypedResults.Ok(); }));
 api.MapPost("/servers/{id}/test", async (string id, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Test(id, "web"))));
-api.MapPost("/servers/{id}/execute", async (string id, CommandInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.Execute(id, input.Command, input.TimeoutSeconds, "web", ct))));
+api.MapPost("/servers/{id}/execute", async (string id, CommandInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.Execute(id, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous))));
 
 // --- WebSSH Interactive Terminal (WebSocket) ---
 api.MapGet("/servers/{id}/terminal", async (string id, SshOperations ssh, HttpContext ctx, int cols = 120, int rows = 32) =>
@@ -412,7 +413,7 @@ api.MapPost("/servers/{id}/read-file", async (string id, ReadFileInput input, Ss
 api.MapPost("/servers/{id}/write-file", async (string id, WriteFileInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.WriteFile(id, input.RemotePath, input.Content, input.Append, input.Mode, "web"))));
 
 // --- Background Jobs ---
-api.MapPost("/servers/{id}/jobs", (string id, JobInput input, JobService jobs) => Safe(() => TypedResults.Ok(jobs.Start(id, input.Command, input.TimeoutSeconds, "web-job"))));
+api.MapPost("/servers/{id}/jobs", (string id, JobInput input, JobService jobs) => Safe(() => TypedResults.Ok(jobs.Start(id, input.Command, input.TimeoutSeconds, "web-job", input.ConfirmDangerous))));
 api.MapGet("/servers/{id}/jobs", (string id, JobService jobs) => Safe(() => TypedResults.Ok(jobs.List(id, 50, "web-job"))));
 api.MapGet("/servers/{id}/jobs/{jobId}", (string id, string jobId, JobService jobs, long? offset = null) => Safe(() => TypedResults.Ok(jobs.Status(id, jobId, offset, actor: "web-job"))));
 api.MapPost("/servers/{id}/jobs/{jobId}/kill", (string id, string jobId, JobService jobs) => Safe(() => TypedResults.Ok(jobs.Kill(id, jobId, "web-job"))));
@@ -497,11 +498,13 @@ static IResult ServerError(string message) =>
 static IResult Safe(Func<IResult> action)
 {
     try { return action(); }
+    catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule)); }
     catch (Exception e) { return TypedResults.BadRequest(new ErrorResponse(Errors.Public(e))); }
 }
 static async Task<IResult> SafeAsync(Func<Task<IResult>> action)
 {
     try { return await action(); }
+    catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule)); }
     catch (Exception e) { return TypedResults.BadRequest(new ErrorResponse(Errors.Public(e))); }
 }
 

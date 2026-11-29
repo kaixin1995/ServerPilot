@@ -40,7 +40,7 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
         {
             "login" => cfg.NotifyOnLogin,
             "password" => cfg.NotifyOnPasswordChange,
-            "alert" => cfg.NotifyOnServerAlert,
+            "alert" or "guard" => cfg.NotifyOnServerAlert,
             "job" => cfg.NotifyOnJobEvent,
             _ => true
         };

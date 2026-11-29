@@ -13,20 +13,20 @@ public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPas
 public sealed record OkResponse(bool Ok);
 public sealed record SessionResponse(bool Authenticated, bool NeedsSetup);
 public sealed record PasswordChangedResponse(bool Changed);
-public sealed record ErrorResponse(string Error);
+public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null);
 
 // --- Server & SSH Inputs/Outputs ---
-public sealed record CommandInput(string Command, int TimeoutSeconds = 60);
+public sealed record CommandInput(string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
 public sealed record TransferInput(string StagingFile, string RemotePath);
 public sealed record ProbeInput(string Host, int Port);
-public sealed record JobInput(string Command, int TimeoutSeconds = 600);
+public sealed record JobInput(string Command, int TimeoutSeconds = 600, bool ConfirmDangerous = false);
 public sealed record ReadFileInput(string RemotePath, long Offset = 0, int Length = 65536);
 public sealed record WriteFileInput(string RemotePath, string Content, bool Append = false, int? Mode = null);
 public sealed record PatchFileInput(string RemotePath, string OldText, string NewText, bool ReplaceAll = false, string? ExpectedSha256 = null);
 public sealed record RemotePathInput(string RemotePath);
 public sealed record RenameRemoteInput(string OldPath, string NewPath);
 public sealed record JobCleanupInput(int OlderThanHours = 24);
-public sealed record BatchExecuteInput(List<string>? ServerIds, string? Tag, string Command, int TimeoutSeconds = 60);
+public sealed record BatchExecuteInput(List<string>? ServerIds, string? Tag, string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
 public sealed record SshConfigImportInput(string ConfigText);
 
 public sealed record ConnectionTestResult(bool Connected, string Server, long LatencyMs = 0);
@@ -175,8 +175,20 @@ public sealed record NotificationConfigView(
     bool NotifyOnServerAlert,
     bool NotifyOnJobEvent);
 
-public sealed record SystemSettingsView(bool AuditRecordDetails, bool AllowAdminPasswordForMcp, NotificationConfigView Notifications);
-public sealed record SystemSettingsInput(bool AuditRecordDetails, bool AllowAdminPasswordForMcp, NotificationConfigInput? Notifications);
+public sealed record SystemSettingsView(
+    bool AuditRecordDetails,
+    bool AllowAdminPasswordForMcp,
+    NotificationConfigView Notifications,
+    bool CommandGuardEnabled = true,
+    bool CommandGuardBlockMcpHighRisk = true,
+    string CommandGuardCustomRules = "");
+public sealed record SystemSettingsInput(
+    bool AuditRecordDetails,
+    bool AllowAdminPasswordForMcp,
+    NotificationConfigInput? Notifications,
+    bool CommandGuardEnabled = true,
+    bool CommandGuardBlockMcpHighRisk = true,
+    string? CommandGuardCustomRules = null);
 public sealed record NotificationConfigInput(
     bool Enabled,
     string? Channel,
@@ -194,7 +206,17 @@ public sealed record BackupImportInput(string? Passphrase, string? Payload, bool
 public sealed record BackupEnvelope(int Version, string CreatedAt, string Salt, string Nonce, string Tag, string Ciphertext);
 public sealed record BackupServerRecord(ServerView View, Credential Credential);
 public sealed record BackupSharedKeyRecord(string Id, string Name, Credential Credential, string CreatedAt, string Algorithm = "", string Fingerprint = "", string PublicKey = "", bool HasPassphrase = false, string Notes = "", string UpdatedAt = "");
-public sealed record BackupBundle(int Version, string ExportedAt, List<BackupServerRecord> Servers, List<BackupSharedKeyRecord> SharedKeys, List<SnippetView> Snippets, bool AuditRecordDetails, bool AllowAdminPasswordForMcp);
+public sealed record BackupBundle(
+    int Version,
+    string ExportedAt,
+    List<BackupServerRecord> Servers,
+    List<BackupSharedKeyRecord> SharedKeys,
+    List<SnippetView> Snippets,
+    bool AuditRecordDetails,
+    bool AllowAdminPasswordForMcp,
+    bool CommandGuardEnabled = true,
+    bool CommandGuardBlockMcpHighRisk = true,
+    string CommandGuardCustomRules = "");
 public sealed record BackupImportResult(int ServersImported, int ServersSkipped, int SharedKeysImported, int SnippetsImported);
 
 // --- WebSSH Control Message ---

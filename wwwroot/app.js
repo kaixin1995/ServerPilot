@@ -155,11 +155,63 @@ async function api(path, { method = 'GET', body } = {}) {
   }
   if (!res.ok) {
     let msg = '操作失败，请稍后重试。';
-    try { msg = (await res.json()).error || msg; } catch {}
-    throw new Error(msg);
+    let data = null;
+    try {
+      data = await res.json();
+      msg = data.error || msg;
+    } catch {}
+    const err = new Error(msg);
+    if (data) {
+      err.requiresConfirmation = !!data.requiresConfirmation;
+      err.guardLevel = data.guardLevel || null;
+      err.guardRule = data.guardRule || null;
+    }
+    throw err;
   }
   if (res.status === 204 || !res.headers.get('content-type')?.includes('json')) return null;
   return res.json();
+}
+
+function confirmDangerousCommand({ rule, message, command, targetLabel }) {
+  const dlg = $('#guard-confirm-dialog');
+  $('#guard-confirm-rule').textContent = rule ? `L2 高危拦截 · ${rule}` : 'L2 高危命令确认';
+  $('#guard-confirm-reason').textContent = message || '';
+  $('#guard-confirm-target').textContent = targetLabel || '—';
+  $('#guard-confirm-cmd').textContent = command || '';
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      dlg.onclose = null;
+      $('#guard-approve-btn').onclick = null;
+      $('#guard-cancel-btn').onclick = null;
+      $('#guard-close-btn').onclick = null;
+      if (dlg.open) dlg.close();
+      resolve(ok);
+    };
+    dlg.onclose = () => finish(false);
+    $('#guard-close-btn').onclick = () => finish(false);
+    $('#guard-cancel-btn').onclick = () => finish(false);
+    $('#guard-approve-btn').onclick = () => finish(true);
+    dlg.showModal();
+  });
+}
+
+async function runWithGuard(sendRequest, command, targetLabel) {
+  try {
+    return await sendRequest(false);
+  } catch (err) {
+    if (!err.requiresConfirmation) throw err;
+    const approved = await confirmDangerousCommand({
+      rule: err.guardRule,
+      message: err.message,
+      command,
+      targetLabel
+    });
+    if (!approved) throw new Error('已取消高危命令执行。');
+    return await sendRequest(true);
+  }
 }
 
 // --- Auth & Navigation ---
@@ -1387,7 +1439,14 @@ $('#run-command').onclick = async e => {
   e.target.disabled = true;
   $('#command-result').textContent = '正在执行，请稍候…';
   try {
-    const r = await api(`/api/servers/${selected.id}/execute`, { method: 'POST', body: { command, timeoutSeconds: Number($('#command-timeout').value) } });
+    const r = await runWithGuard(
+      confirmDangerous => api(`/api/servers/${selected.id}/execute`, {
+        method: 'POST',
+        body: { command, timeoutSeconds: Number($('#command-timeout').value), confirmDangerous }
+      }),
+      command,
+      `${selected.name} (${selected.host})`
+    );
     $('#command-result').textContent = `退出码: ${r.exitCode ?? '未知'}${r.exitSignal ? '  信号: ' + r.exitSignal : ''}${r.outputTruncated ? '  [输出已截断]' : ''}\n\n${r.stdout}${r.stderr ? '\n[stderr]\n' + r.stderr : ''}`;
   } catch (err) {
     $('#command-result').textContent = err.message;
@@ -1449,7 +1508,14 @@ $('#start-job').onclick = async e => {
   e.target.disabled = true;
   $('#job-result').textContent = '正在启动…';
   try {
-    const r = await api(`/api/servers/${selected.id}/jobs`, { method: 'POST', body: { command, timeoutSeconds: Number($('#job-timeout').value) } });
+    const r = await runWithGuard(
+      confirmDangerous => api(`/api/servers/${selected.id}/jobs`, {
+        method: 'POST',
+        body: { command, timeoutSeconds: Number($('#job-timeout').value), confirmDangerous }
+      }),
+      command,
+      `${selected.name} (${selected.host})`
+    );
     $('#job-id').value = r.jobId;
     $('#job-result').textContent = `已启动 jobId=${r.jobId}`;
     toast('后台任务已启动');
@@ -1761,8 +1827,17 @@ $('#run-batch').onclick = async e => {
   e.target.disabled = true;
   $('#batch-summary').textContent = `正在 ${ids.length} 台服务器上并行执行…`;
   $('#batch-results').innerHTML = '';
+  const targetNames = (servers || []).filter(s => ids.includes(s.id)).map(s => s.name);
+  const targetLabel = targetNames.length ? `${targetNames.join('、')}（共 ${ids.length} 台）` : `${ids.length} 台服务器`;
   try {
-    const r = await api('/api/servers/batch-execute', { method: 'POST', body: { serverIds: ids, command, timeoutSeconds: Number($('#batch-timeout').value) } });
+    const r = await runWithGuard(
+      confirmDangerous => api('/api/servers/batch-execute', {
+        method: 'POST',
+        body: { serverIds: ids, command, timeoutSeconds: Number($('#batch-timeout').value), confirmDangerous }
+      }),
+      command,
+      targetLabel
+    );
     $('#batch-summary').textContent = `完成：共 ${r.total} 台，成功 ${r.succeeded} 台，失败 ${r.failed} 台。`;
     $('#batch-results').innerHTML = r.results.map(item => `<div class="batch-card">
       <div class="batch-card-head">
@@ -1981,15 +2056,19 @@ async function loadAudit(page = auditPage) {
     auditPage = res.page;
     auditPages = res.totalPages;
     $('#empty-audit').classList.toggle('hidden', res.total > 0);
-    $('#audit-rows').innerHTML = res.items.map(r => `<tr>
+    $('#audit-rows').innerHTML = res.items.map(r => {
+      const badgeCls = r.result === 'success' ? 'ok' : (r.result === 'blocked' ? 'warn' : 'danger');
+      const badgeText = r.result === 'success' ? '成功' : (r.result === 'blocked' ? '已拦截' : '失败');
+      return `<tr>
       <td style="white-space:nowrap;font-size:12px">${fmtDate(r.at)}</td>
       <td><span class="badge ${r.actor.startsWith('mcp') ? 'blue' : ''}">${escapeHtml(r.actor)}</span></td>
       <td>${escapeHtml(r.server)}</td>
       <td class="mono" style="font-size:12px">${escapeHtml(r.action)}</td>
       <td style="white-space:nowrap;font-size:12px">${r.durationMs != null ? r.durationMs + 'ms' : '—'}${r.exitCode != null ? ' · rc=' + r.exitCode : ''}</td>
       <td class="audit-detail-cell" title="${escapeHtml(r.detail || '')}">${escapeHtml(r.detail || '—')}</td>
-      <td><span class="badge ${r.result === 'success' ? 'ok' : 'danger'}">${r.result === 'success' ? '成功' : '失败'}</span></td>
-    </tr>`).join('');
+      <td><span class="badge ${badgeCls}">${badgeText}</span></td>
+    </tr>`;
+    }).join('');
     $('#audit-page-info').textContent = `共 ${res.total} 条 · 第 ${auditPage} / ${auditPages} 页`;
     $('#audit-prev').disabled = auditPage <= 1;
     $('#audit-next').disabled = auditPage >= auditPages;
@@ -2029,6 +2108,9 @@ async function loadSettings() {
     const s = await api('/api/settings');
     $('#set-audit-details').checked = s.auditRecordDetails;
     $('#set-admin-mcp').checked = s.allowAdminPasswordForMcp;
+    $('#set-guard-enabled').checked = s.commandGuardEnabled ?? true;
+    $('#set-guard-mcp-block').checked = s.commandGuardBlockMcpHighRisk ?? true;
+    $('#set-guard-custom').value = s.commandGuardCustomRules || '';
     const n = s.notifications;
     $('#set-notify-enabled').checked = n.enabled;
     $('#set-notify-channel').value = n.channel || 'generic';
@@ -2054,6 +2136,9 @@ $('#settings-form').onsubmit = async e => {
       body: {
         auditRecordDetails: $('#set-audit-details').checked,
         allowAdminPasswordForMcp: $('#set-admin-mcp').checked,
+        commandGuardEnabled: $('#set-guard-enabled').checked,
+        commandGuardBlockMcpHighRisk: $('#set-guard-mcp-block').checked,
+        commandGuardCustomRules: $('#set-guard-custom').value,
         notifications: {
           enabled: $('#set-notify-enabled').checked,
           channel: $('#set-notify-channel').value,

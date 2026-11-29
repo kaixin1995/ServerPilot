@@ -447,6 +447,7 @@
               <option value="">全部结果</option>
               <option value="success">仅成功</option>
               <option value="failed">仅失败</option>
+              <option value="blocked">已拦截</option>
             </select>
             <button type="button" id="audit-filter-btn" class="button primary sm">筛选</button>
           </div>
@@ -509,6 +510,22 @@
             </label>
 
             <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+            <h3 style="margin:0 0 10px;font-size:15px">敏感命令安全防护 (Command Guard)</h3>
+            <label class="check-line">
+              <input id="set-guard-enabled" type="checkbox">
+              启用敏感命令两级保护（防误删 / 磁盘与断网防护）
+              <small>L1 毁灭性命令（如 rm -rf /、mkfs、dd 写块设备、Fork 炸弹）始终强制拦截；L2 高危命令将弹窗确认或拦截。WebSSH 交互终端按键流不受影响。</small>
+            </label>
+            <label class="check-line">
+              <input id="set-guard-mcp-block" type="checkbox">
+              默认拦截 AI (MCP) 发起的 L2 高危命令并推送通知
+              <small>开启后 MCP 执行非 /tmp 递归删除、关机、清空防火墙等高危命令将被拒绝并审计；关闭后 L2 仅发告警通知并放行（L1 仍始终拦截）。</small>
+            </label>
+            <label style="margin-bottom:14px">自定义拦截规则（每行一条关键词或 <code>/正则/</code>，可选 <code>L1:</code> 或 <code>L2:</code> 前缀，<code>#</code> 开头为注释）
+              <textarea id="set-guard-custom" rows="3" placeholder="# 示例（默认 L2 二次确认，前缀 L1: 为强制拦截）：&#10;DROP DATABASE&#10;L1: /rm\s+.*prod-data/i"></textarea>
+            </label>
+
+            <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
             <label class="check-line">
               <input id="set-notify-enabled" type="checkbox">
               启用事件通知推送
@@ -538,7 +555,7 @@
             <div class="toolbar" style="margin-bottom:14px">
               <label class="target-chip"><input id="set-notify-login" type="checkbox"> 管理员登录</label>
               <label class="target-chip"><input id="set-notify-pwd" type="checkbox"> 修改密码</label>
-              <label class="target-chip"><input id="set-notify-alert" type="checkbox"> 主机离线/资源告警</label>
+              <label class="target-chip"><input id="set-notify-alert" type="checkbox"> 告警与高危命令拦截</label>
               <label class="target-chip"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
             </div>
             <div class="toolbar">
@@ -1131,6 +1148,29 @@
 
   <div class="dialog-footer">
     <button type="button" class="button secondary" data-close="direct-dialog">关闭</button>
+  </div>
+</dialog>
+
+<dialog id="guard-confirm-dialog" style="width:min(580px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div>
+      <span class="badge warn" id="guard-confirm-rule">L2 高危命令确认</span>
+      <h2 style="margin-top:8px">检测到高危或敏感操作命令</h2>
+    </div>
+    <button type="button" class="close" id="guard-close-btn" aria-label="关闭"></button>
+  </div>
+  <div class="hint" style="margin-bottom:14px;background:var(--warn-bg);border-color:#fde68a;color:#92400e">
+    <div>
+      <strong>风险说明</strong>
+      <p id="guard-confirm-reason" style="color:#92400e;margin-top:4px"></p>
+    </div>
+  </div>
+  <div class="field-title" style="margin-top:0">目标主机：<strong id="guard-confirm-target"></strong></div>
+  <div class="field-title">即将执行的命令</div>
+  <pre id="guard-confirm-cmd" class="code-block" style="max-height:170px;margin-bottom:14px"></pre>
+  <div class="dialog-footer">
+    <button type="button" id="guard-cancel-btn" class="button secondary">取消执行</button>
+    <button type="button" id="guard-approve-btn" class="button danger-btn">确认风险并继续执行</button>
   </div>
 </dialog>
 
