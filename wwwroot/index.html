@@ -676,6 +676,7 @@
         </div>
       </div>
       <div class="toolbar">
+        <button type="button" id="workspace-direct-btn" class="button secondary sm" title="生成本机一次性短时直连凭证">⚡ 直连</button>
         <button type="button" id="toggle-workspace-fullscreen" class="button secondary sm">全屏</button>
         <button type="button" class="close" data-close="operation-dialog"></button>
       </div>
@@ -977,6 +978,136 @@
       <button type="submit" class="button primary">开始下发 →</button>
     </div>
   </form>
+</dialog>
+
+<!-- DIALOG: Ephemeral One-Time Direct Connection -->
+<dialog id="direct-dialog" style="width:min(820px, calc(100vw - 28px))">
+  <form id="direct-create-form">
+    <div class="dialog-header">
+      <div>
+        <div class="eyebrow">ONE-TIME DIRECT ACCESS</div>
+        <h2 id="direct-server-title">本机一次性短时直连</h2>
+        <p id="direct-server-subtitle" class="mono"></p>
+      </div>
+      <button type="button" class="close" data-close="direct-dialog"></button>
+    </div>
+
+    <div id="direct-jump-warn" class="hint hidden" style="margin-bottom:14px;background:var(--warn-bg);border-color:#fde68a;color:#92400e">
+      <div>
+        <strong>注意：当前服务器配置了跳板机或代理</strong>
+        <p style="color:#92400e">本机直连将由你的本地电脑直接访问目标地址，请确认当前本机网络能直通该主机和端口。</p>
+      </div>
+    </div>
+
+    <div class="hint" style="margin-bottom:14px">
+      <div>
+        <strong>一次一密 · 连上即焚</strong>
+        <p>服务端每次生成全新临时 Ed25519 密钥写入目标主机 <code>~/.ssh/authorized_keys</code>（支持 OpenSSH <code>expiry-time</code>），建连后立即焚毁公钥，已建立的会话和正在传输的大文件不会中断，长期主凭据零暴露。</p>
+      </div>
+    </div>
+
+    <div class="form-grid" style="align-items:end">
+      <label style="margin-bottom:8px">临时密钥有效窗口
+        <select id="direct-ttl">
+          <option value="60">60 秒（推荐 · 连上即焚）</option>
+          <option value="180">180 秒（3 分钟 · 适合并发工具）</option>
+          <option value="300">300 秒（5 分钟）</option>
+        </select>
+      </label>
+      <label style="margin-bottom:8px">用途备注（可选）
+        <input id="direct-note" maxlength="200" placeholder="例如：本机直传 2G 镜像包">
+      </label>
+    </div>
+    <div class="toolbar" style="margin-bottom:12px">
+      <button type="submit" class="button primary">⚡ 生成一次性直连凭证</button>
+      <span id="direct-error" class="error" style="margin:0"></span>
+    </div>
+  </form>
+
+  <div id="direct-active-panel" class="hidden">
+    <div class="direct-status-bar">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span id="direct-status-badge" class="badge ok">有效中</span>
+        <strong id="direct-countdown" class="mono" style="font-size:13px">剩余 60s</strong>
+        <span id="direct-expiry-note" class="footnote" style="margin:0"></span>
+      </div>
+      <div class="toolbar">
+        <button type="button" id="direct-consume-btn" class="button primary sm">我已连上，立即焚毁公钥</button>
+        <button type="button" id="direct-revoke-btn" class="button danger-btn sm">立即吊销</button>
+      </div>
+    </div>
+
+    <div class="tabs" style="margin-top:12px">
+      <button type="button" data-direct-tab="ps" class="active">Windows PowerShell（推荐）</button>
+      <button type="button" data-direct-tab="bash">Linux / macOS / Git Bash</button>
+      <button type="button" data-direct-tab="manual">手动配置 / 临时私钥</button>
+    </div>
+
+    <div class="form-grid" style="margin-top:6px">
+      <label style="margin-bottom:8px">本机文件路径（用于生成直传指令）
+        <input id="direct-local-path" value="D:\path\to\large-file.tar.gz" placeholder="例如 D:\build\app.tar.gz">
+      </label>
+      <label style="margin-bottom:8px">远端目标路径
+        <input id="direct-remote-path" value="/tmp/" placeholder="例如 /tmp/ 或 /opt/app.tar.gz">
+      </label>
+    </div>
+
+    <div id="direct-pane-ps">
+      <div class="field-title" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center">
+        <span>1. 本机直连上传大文件（<code>scp</code> 直传 + 自动清理本地临时密钥与远端公钥）</span>
+        <button type="button" id="copy-direct-ps-scp" class="button secondary sm">复制命令</button>
+      </div>
+      <pre id="direct-ps-scp" class="code-block"></pre>
+      <div class="field-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>2. 本机直连交互终端（<code>ssh</code> 连上后自动焚毁公钥）</span>
+        <button type="button" id="copy-direct-ps-ssh" class="button secondary sm">复制命令</button>
+      </div>
+      <pre id="direct-ps-ssh" class="code-block"></pre>
+    </div>
+
+    <div id="direct-pane-bash" class="hidden">
+      <div class="field-title" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center">
+        <span>1. 直连上传大文件（<code>scp</code> 直传 + 连上即焚）</span>
+        <button type="button" id="copy-direct-bash-scp" class="button secondary sm">复制命令</button>
+      </div>
+      <pre id="direct-bash-scp" class="code-block"></pre>
+      <div class="field-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>2. 直连终端（支持 <code>ControlMaster</code> 复用长连接 + 连上即焚）</span>
+        <button type="button" id="copy-direct-bash-ssh" class="button secondary sm">复制命令</button>
+      </div>
+      <pre id="direct-bash-ssh" class="code-block"></pre>
+    </div>
+
+    <div id="direct-pane-manual" class="hidden">
+      <div class="snap-meta" style="margin-top:4px;margin-bottom:10px">
+        <div><span>连接地址</span><strong id="direct-manual-conn" class="mono"></strong></div>
+        <div><span>SHA-256 主机指纹</span><strong id="direct-manual-fp" class="mono" style="font-size:11px;word-break:break-all"></strong></div>
+      </div>
+      <div class="field-title" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center">
+        <span>一次性临时私钥（仅显示这一次，适用于 WinSCP / Termius / FileZilla）</span>
+        <div class="toolbar">
+          <button type="button" id="copy-direct-manual-key" class="button secondary sm">复制私钥</button>
+          <button type="button" id="download-direct-key" class="button secondary sm">下载 .key</button>
+        </div>
+      </div>
+      <pre id="direct-manual-key" class="code-block" style="max-height:170px"></pre>
+    </div>
+  </div>
+
+  <div class="field-title" style="display:flex;justify-content:space-between;align-items:center;margin-top:18px">
+    <span>此主机的近期直连租约</span>
+    <button type="button" id="refresh-direct-leases" class="button secondary sm">↻ 刷新状态</button>
+  </div>
+  <div class="table-wrap" style="max-height:170px;overflow-y:auto;border:1px solid var(--line);border-radius:10px">
+    <table>
+      <thead><tr><th>租约标记</th><th>状态</th><th>创建时间</th><th>过期时间</th><th>备注</th><th></th></tr></thead>
+      <tbody id="direct-leases-rows"></tbody>
+    </table>
+  </div>
+
+  <div class="dialog-footer">
+    <button type="button" class="button secondary" data-close="direct-dialog">关闭</button>
+  </div>
 </dialog>
 
 <div id="toast" role="status"></div>

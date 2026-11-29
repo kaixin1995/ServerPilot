@@ -519,6 +519,7 @@ function renderServers() {
         <div class="row-actions">
           <button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
           <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
+          <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
           <button class="link-button secondary-action" data-action="operate" data-id="${s.id}">工作台</button>
           <button class="link-button secondary-action" data-action="test" data-id="${s.id}">测试</button>
           <button class="link-button secondary-action" data-action="edit" data-id="${s.id}">编辑</button>
@@ -563,6 +564,7 @@ function renderServers() {
         <div class="row-actions">
           <button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
           <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
+          <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
           <button class="link-button secondary-action" data-action="operate" data-id="${s.id}">工作台</button>
           <button class="link-button secondary-action" data-action="test" data-id="${s.id}">测试</button>
           <button class="link-button secondary-action" data-action="edit" data-id="${s.id}">编辑</button>
@@ -1009,6 +1011,7 @@ async function handleServerAction(e) {
   if (!s) return;
   try {
     if (b.dataset.action === 'snapshot') await collectSnapshots([s.id]);
+    if (b.dataset.action === 'direct') openDirectDialog(s);
     if (b.dataset.action === 'edit') editServer(s);
     if (b.dataset.action === 'terminal') openWorkspace(s, 'terminal');
     if (b.dataset.action === 'sftp') { currentSftpPath = s.allowedRemotePaths.split('\n').filter(Boolean)[0] || '/'; openWorkspace(s, 'sftp'); }
@@ -2030,6 +2033,252 @@ $('#backup-import-form').onsubmit = async e => {
     $('#backup-import-result').textContent = err.message;
     toast(err.message);
   } finally { b.disabled = false; }
+};
+
+// --- Ephemeral One-Time Direct Connection ---
+let directServer = null;
+let currentDirectLease = null;
+let directCountdownTimer = null;
+
+function stopDirectCountdown() {
+  if (directCountdownTimer) { clearInterval(directCountdownTimer); directCountdownTimer = null; }
+}
+
+$('#direct-dialog').addEventListener('close', () => {
+  stopDirectCountdown();
+  currentDirectLease = null;
+  $('#direct-manual-key').textContent = '';
+  $('#direct-ps-scp').textContent = '';
+  $('#direct-ps-ssh').textContent = '';
+  $('#direct-bash-scp').textContent = '';
+  $('#direct-bash-ssh').textContent = '';
+});
+
+$('#workspace-direct-btn').onclick = () => { if (selected) openDirectDialog(selected); };
+
+$$('[data-direct-tab]').forEach(b => b.onclick = () => {
+  $$('[data-direct-tab]').forEach(x => x.classList.toggle('active', x === b));
+  const t = b.dataset.directTab;
+  $('#direct-pane-ps').classList.toggle('hidden', t !== 'ps');
+  $('#direct-pane-bash').classList.toggle('hidden', t !== 'bash');
+  $('#direct-pane-manual').classList.toggle('hidden', t !== 'manual');
+});
+
+async function openDirectDialog(s) {
+  directServer = s;
+  currentDirectLease = null;
+  stopDirectCountdown();
+  $('#direct-server-title').textContent = `本机一次性短时直连 · ${s.name}`;
+  $('#direct-server-subtitle').textContent = `${s.username}@${s.host}:${s.port}`;
+  $('#direct-jump-warn').classList.toggle('hidden', !(s.jumpServerId || s.proxy));
+  $('#direct-error').textContent = '';
+  $('#direct-note').value = '';
+  $('#direct-active-panel').classList.add('hidden');
+  $('#direct-dialog').showModal();
+  await loadDirectLeases();
+}
+
+function leaseStatusBadge(st) {
+  return {
+    active: '<span class="badge ok">有效中</span>',
+    consumed: '<span class="badge blue">已连上焚毁</span>',
+    revoked: '<span class="badge">已吊销</span>',
+    expired: '<span class="badge warn">已过期清理</span>',
+    cleanup_pending: '<span class="badge warn">待清理</span>'
+  }[st] || `<span class="badge">${escapeHtml(st)}</span>`;
+}
+
+async function loadDirectLeases() {
+  if (!directServer) return;
+  try {
+    const list = await api('/api/direct-leases?serverId=' + encodeURIComponent(directServer.id));
+    $('#direct-leases-rows').innerHTML = list.length ? list.map(l => `<tr>
+      <td class="mono" style="font-size:11.5px">${escapeHtml(l.commentTag)}</td>
+      <td>${leaseStatusBadge(l.status)}</td>
+      <td style="font-size:11.5px">${fmtDate(l.createdAt)}</td>
+      <td style="font-size:11.5px">${fmtDate(l.expiresAt)}</td>
+      <td style="font-size:11.5px">${escapeHtml(l.note || '—')}</td>
+      <td>${(l.status === 'active' || l.status === 'cleanup_pending')
+        ? `<div class="row-actions"><button type="button" class="link-button" data-lease-consume="${l.id}">焚毁</button><button type="button" class="link-button danger" data-lease-revoke="${l.id}">吊销</button></div>`
+        : ''}</td>
+    </tr>`).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--muted)">暂无直连租约记录</td></tr>';
+
+    if (currentDirectLease) {
+      const updated = list.find(x => x.id === currentDirectLease.id);
+      if (updated && updated.status !== currentDirectLease.status) {
+        currentDirectLease.status = updated.status;
+        updateDirectCountdownUI();
+      }
+    }
+  } catch (err) { toast(err.message); }
+}
+
+function updateDirectCountdownUI() {
+  const l = currentDirectLease;
+  if (!l) return;
+  const badge = $('#direct-status-badge');
+  const cd = $('#direct-countdown');
+  const rem = Math.max(0, Math.ceil((new Date(l.expiresAt).getTime() - Date.now()) / 1000));
+  if (l.status === 'active' && rem > 0) {
+    badge.className = 'badge ok';
+    badge.textContent = '有效中';
+    cd.textContent = `剩余 ${rem}s`;
+  } else if (l.status === 'consumed') {
+    badge.className = 'badge blue';
+    badge.textContent = '已连上焚毁';
+    cd.textContent = '公钥已从目标机移除（已建连接保持不断）';
+    stopDirectCountdown();
+  } else if (l.status === 'revoked') {
+    badge.className = 'badge';
+    badge.textContent = '已吊销';
+    cd.textContent = '公钥已撤销';
+    stopDirectCountdown();
+  } else {
+    badge.className = 'badge warn';
+    badge.textContent = '已过期';
+    cd.textContent = '有效窗口已结束';
+    stopDirectCountdown();
+    loadDirectLeases();
+  }
+  const active = l.status === 'active' && rem > 0;
+  $('#direct-consume-btn').disabled = !active;
+  $('#direct-revoke-btn').disabled = !active && l.status !== 'cleanup_pending';
+}
+
+function renderDirectSnippets() {
+  const l = currentDirectLease;
+  if (!l) return;
+  const localPath = ($('#direct-local-path').value || 'D:\\path\\to\\file.tar.gz').trim();
+  const remotePath = ($('#direct-remote-path').value || '/tmp/').trim();
+  const consumeUrl = `${location.origin}/direct-leases/${l.id}/consume`;
+  const scpHost = l.host.includes(':') && !l.host.startsWith('[') ? `[${l.host}]` : l.host;
+  const keyText = l.privateKey.trimEnd();
+  const psKeyEsc = keyText;
+
+  $('#direct-ps-scp').textContent =
+`$k = "$env:TEMP\\sp_${l.id}.key"
+@'
+${psKeyEsc}
+'@ | Set-Content -Encoding ascii -NoNewline $k
+icacls $k /inheritance:r /grant:r "$(whoami):R" | Out-Null
+$j = Start-Job { param($u,$t) Start-Sleep 4; try { Invoke-RestMethod -Method Post -Uri $u -Headers @{ Authorization = "Bearer $t" } | Out-Null } catch {} } -ArgumentList "${consumeUrl}","${l.consumeToken}"
+try {
+  scp -i $k -P ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "${localPath}" "${l.username}@${scpHost}:${remotePath}"
+} finally {
+  Remove-Item $k -Force -ErrorAction SilentlyContinue
+  try { Invoke-RestMethod -Method Post -Uri "${consumeUrl}" -Headers @{ Authorization = "Bearer ${l.consumeToken}" } | Out-Null } catch {}
+  Remove-Job $j -Force -ErrorAction SilentlyContinue
+}`;
+
+  $('#direct-ps-ssh').textContent =
+`$k = "$env:TEMP\\sp_${l.id}.key"
+@'
+${psKeyEsc}
+'@ | Set-Content -Encoding ascii -NoNewline $k
+icacls $k /inheritance:r /grant:r "$(whoami):R" | Out-Null
+$j = Start-Job { param($u,$t) Start-Sleep 4; try { Invoke-RestMethod -Method Post -Uri $u -Headers @{ Authorization = "Bearer $t" } | Out-Null } catch {} } -ArgumentList "${consumeUrl}","${l.consumeToken}"
+try {
+  ssh -i $k -p ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ${l.username}@${l.host}
+} finally {
+  Remove-Item $k -Force -ErrorAction SilentlyContinue
+  try { Invoke-RestMethod -Method Post -Uri "${consumeUrl}" -Headers @{ Authorization = "Bearer ${l.consumeToken}" } | Out-Null } catch {}
+  Remove-Job $j -Force -ErrorAction SilentlyContinue
+}`;
+
+  const bashLocal = localPath.replace(/'/g, "'\\''");
+  const bashRemote = remotePath.replace(/'/g, "'\\''");
+  $('#direct-bash-scp').textContent =
+`k=$(mktemp /tmp/sp_${l.id}.XXXXXX) && trap 'rm -f "$k"' EXIT
+cat > "$k" <<'EOF'
+${keyText}
+EOF
+chmod 600 "$k"
+(sleep 4 && curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true) &
+scp -i "$k" -P ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new '${bashLocal}' '${l.username}@${scpHost}:${bashRemote}'
+curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true`;
+
+  $('#direct-bash-ssh').textContent =
+`k=$(mktemp /tmp/sp_${l.id}.XXXXXX) && trap 'rm -f "$k"' EXIT
+cat > "$k" <<'EOF'
+${keyText}
+EOF
+chmod 600 "$k"
+(sleep 4 && curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true) &
+ssh -i "$k" -p ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath="/tmp/sp-cm-%r@%h:%p" -o ControlPersist=10m -o ServerAliveInterval=30 ${l.username}@${l.host}
+curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true`;
+
+  $('#direct-manual-conn').textContent = `${l.username}@${l.host}:${l.port}`;
+  $('#direct-manual-fp').textContent = l.hostFingerprint;
+  $('#direct-manual-key').textContent = keyText;
+}
+
+$('#direct-local-path').oninput = renderDirectSnippets;
+$('#direct-remote-path').oninput = renderDirectSnippets;
+
+$('#direct-create-form').onsubmit = async e => {
+  e.preventDefault();
+  if (!directServer) return;
+  const b = e.submitter;
+  b.disabled = true;
+  $('#direct-error').textContent = '';
+  try {
+    const ttlSeconds = Number($('#direct-ttl').value || 60);
+    const note = $('#direct-note').value;
+    const created = await api(`/api/servers/${directServer.id}/direct-lease`, { method: 'POST', body: { ttlSeconds, note } });
+    currentDirectLease = created;
+    $('#direct-active-panel').classList.remove('hidden');
+    $('#direct-expiry-note').textContent = created.expiryOptionSupported
+      ? '已启用 OpenSSH expiry-time 到期自毁'
+      : '目标机 OpenSSH 版本较低，将由服务端定时回收';
+    renderDirectSnippets();
+    updateDirectCountdownUI();
+    stopDirectCountdown();
+    directCountdownTimer = setInterval(updateDirectCountdownUI, 1000);
+    await loadDirectLeases();
+    toast('一次性直连凭证已下发');
+  } catch (err) {
+    $('#direct-error').textContent = err.message;
+  } finally { b.disabled = false; }
+};
+
+async function actDirectLease(leaseId, action, btn = null) {
+  if (btn) btn.disabled = true;
+  try {
+    const updated = await api(`/api/direct-leases/${leaseId}/${action}`, { method: 'POST' });
+    if (currentDirectLease?.id === leaseId) {
+      currentDirectLease.status = updated.status;
+      updateDirectCountdownUI();
+    }
+    await loadDirectLeases();
+    toast(action === 'consume' ? '公钥已焚毁（已连上的会话保持不断）' : '直连凭证已吊销');
+  } catch (err) { toast(err.message); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+$('#direct-consume-btn').onclick = e => { if (currentDirectLease) actDirectLease(currentDirectLease.id, 'consume', e.target); };
+$('#direct-revoke-btn').onclick = e => { if (currentDirectLease) actDirectLease(currentDirectLease.id, 'revoke', e.target); };
+$('#refresh-direct-leases').onclick = loadDirectLeases;
+$('#direct-leases-rows').onclick = e => {
+  const cBtn = e.target.closest('[data-lease-consume]');
+  if (cBtn) return actDirectLease(cBtn.dataset.leaseConsume, 'consume', cBtn);
+  const rBtn = e.target.closest('[data-lease-revoke]');
+  if (rBtn) return actDirectLease(rBtn.dataset.leaseRevoke, 'revoke', rBtn);
+};
+
+$('#copy-direct-ps-scp').onclick = () => copyText($('#direct-ps-scp').textContent, 'PowerShell 上传命令已复制');
+$('#copy-direct-ps-ssh').onclick = () => copyText($('#direct-ps-ssh').textContent, 'PowerShell 直连命令已复制');
+$('#copy-direct-bash-scp').onclick = () => copyText($('#direct-bash-scp').textContent, 'Bash 上传命令已复制');
+$('#copy-direct-bash-ssh').onclick = () => copyText($('#direct-bash-ssh').textContent, 'Bash 直连命令已复制');
+$('#copy-direct-manual-key').onclick = () => copyText($('#direct-manual-key').textContent, '临时私钥已复制');
+$('#download-direct-key').onclick = () => {
+  if (!currentDirectLease) return;
+  const blob = new Blob([currentDirectLease.privateKey], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `sp-direct-${currentDirectLease.serverName}-${currentDirectLease.id}.key`;
+  a.click();
+  URL.revokeObjectURL(url);
 };
 
 // --- Bootstrap ---

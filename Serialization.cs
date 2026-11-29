@@ -56,6 +56,42 @@ public sealed record ServiceUnitInfo(string Unit, string Load, string Active, st
 public sealed record ServiceStatusResult(string Server, bool Available, int FailedCount, List<ServiceUnitInfo> Units, string? Message = null);
 public sealed record ServiceLogsResult(string Server, string Unit, int Lines, string Output, bool Truncated);
 
+// --- Ephemeral Direct Connection Leases (Burn-after-connect) ---
+public sealed record DirectLeaseInput(int TtlSeconds = 60, string? Note = null);
+public sealed record DirectLeaseCreatedResult(
+    string Id,
+    string ServerId,
+    string ServerName,
+    string Host,
+    int Port,
+    string Username,
+    string HostFingerprint,
+    string PrivateKey,
+    string PublicKey,
+    string CommentTag,
+    string ConsumeToken,
+    int TtlSeconds,
+    string ExpiresAt,
+    string CreatedAt,
+    bool ExpiryOptionSupported,
+    string Status,
+    string Note);
+public sealed record DirectLeaseView(
+    string Id,
+    string ServerId,
+    string ServerName,
+    string Host,
+    int Port,
+    string Username,
+    string CommentTag,
+    string Status,
+    string CreatedAt,
+    string ExpiresAt,
+    string? ConsumedAt,
+    string? RevokedAt,
+    string? CleanedAt,
+    string Note);
+
 public sealed record ServerSnapshot(
     string ServerId,
     string ServerName,
@@ -274,6 +310,10 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(List<ServiceUnitInfo>))]
 [JsonSerializable(typeof(ServiceStatusResult))]
 [JsonSerializable(typeof(ServiceLogsResult))]
+[JsonSerializable(typeof(DirectLeaseInput))]
+[JsonSerializable(typeof(DirectLeaseCreatedResult))]
+[JsonSerializable(typeof(DirectLeaseView))]
+[JsonSerializable(typeof(List<DirectLeaseView>))]
 [JsonSerializable(typeof(BatchItemResult))]
 [JsonSerializable(typeof(BatchExecuteResult))]
 [JsonSerializable(typeof(ParsedSshHost))]

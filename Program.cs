@@ -73,6 +73,7 @@ builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddHostedService<AuditCleanupService>();
 builder.Services.AddSingleton<SshOperations>();
 builder.Services.AddSingleton<JobService>();
+builder.Services.AddHostedService<DirectLeaseCleanupService>();
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
     o.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -439,6 +440,26 @@ api.MapGet("/audit/export", (ServerStore store, string format = "json", string? 
     return TypedResults.File(bytes, "application/json; charset=utf-8", $"serverpilot-audit-{DateTime.UtcNow:yyyyMMdd}.json");
 }));
 
+api.MapGet("/direct-leases", (ServerStore store, string? serverId = null) => TypedResults.Ok(store.ListDirectLeases(serverId)));
+api.MapPost("/servers/{id}/direct-lease", async (string id, DirectLeaseInput input, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.CreateDirectLeaseAsync(id, input.TtlSeconds, input.Note, "web", ct))));
+api.MapPost("/direct-leases/{leaseId}/consume", async (string leaseId, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.RevokeDirectLeaseAsync(leaseId, consumed: true, "web", ct))));
+api.MapPost("/direct-leases/{leaseId}/revoke", async (string leaseId, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.RevokeDirectLeaseAsync(leaseId, consumed: false, "web", ct))));
+
+// Single-lease token endpoint so local direct CLI/PowerShell/Bash scripts can trigger burn-after-connect without admin cookie
+app.MapPost("/direct-leases/{leaseId}/consume", async Task<IResult> (string leaseId, HttpContext ctx, ServerStore store, SshOperations ssh, CancellationToken ct) =>
+{
+    var auth = ctx.Request.Headers.Authorization.ToString();
+    if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        return TypedResults.Unauthorized();
+    var token = auth[7..].Trim();
+    if (!store.VerifyDirectLeaseConsumeToken(leaseId, token))
+        return TypedResults.Unauthorized();
+    return await SafeAsync(async () => TypedResults.Ok(await ssh.RevokeDirectLeaseAsync(leaseId, consumed: true, "direct-cli", ct)));
+});
+
 app.MapMcp("/mcp");
 app.Run();
 
@@ -476,6 +497,47 @@ namespace ServerPilot
                 try { store.CleanupAudit(); }
                 catch (Exception error) { logger.LogError(error, "清理过期操作记录失败。"); }
             }
+        }
+    }
+    public sealed class DirectLeaseCleanupService(ServerStore store, SshOperations ssh, ILogger<DirectLeaseCleanupService> logger) : BackgroundService
+    {
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken); }
+            catch (OperationCanceledException) { return; }
+
+            var lastPrune = DateTimeOffset.MinValue;
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+            do
+            {
+                try
+                {
+                    var pending = store.GetPendingCleanupLeases();
+                    foreach (var rec in pending)
+                    {
+                        if (stoppingToken.IsCancellationRequested) break;
+                        try
+                        {
+                            var consumed = rec.View.Status == "consumed" || rec.View.ConsumedAt is not null;
+                            await ssh.RevokeDirectLeaseAsync(rec.View.Id, consumed, "lease-cleanup", stoppingToken, isExpiryCleanup: !consumed && rec.View.Status != "revoked");
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogDebug(ex, "清理短时直连公钥 {LeaseId} 时暂未成功，将在下次重试。", rec.View.Id);
+                        }
+                    }
+                    if (DateTimeOffset.UtcNow - lastPrune > TimeSpan.FromHours(1))
+                    {
+                        store.CleanupOldDirectLeases();
+                        lastPrune = DateTimeOffset.UtcNow;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "巡检短时直连租约失败。");
+                }
+            }
+            while (await timer.WaitForNextTickAsync(stoppingToken));
         }
     }
     public sealed class AdminPasswordStore

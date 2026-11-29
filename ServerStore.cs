@@ -67,6 +67,14 @@ public sealed class ServerStore(AppOptions options)
                 key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS server_snapshots(
                 server_id TEXT PRIMARY KEY, payload TEXT NOT NULL, checked_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS direct_leases(
+                id TEXT PRIMARY KEY, server_id TEXT NOT NULL, server_name TEXT NOT NULL,
+                host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL,
+                comment_tag TEXT NOT NULL, key_match TEXT NOT NULL, consume_token_hash TEXT NOT NULL,
+                status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+                consumed_at TEXT, revoked_at TEXT, cleaned_at TEXT);
+            CREATE INDEX IF NOT EXISTS direct_leases_cleanup_idx ON direct_leases(cleaned_at, expires_at);
             """;
         cmd.ExecuteNonQuery();
         EnsureColumns(c);
@@ -776,6 +784,142 @@ public sealed class ServerStore(AppOptions options)
     }
 
     private static string HashToken(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+
+    // --- Ephemeral Direct Connection Leases ---
+    public (string PrivateKey, string PublicKey, string MatchToken) GenerateEphemeralEd25519KeyPair(string comment)
+    {
+        var pem = GeneratePrivateKeyPem("ed25519");
+        var meta = InspectPrivateKey(pem, null, comment);
+        var parts = meta.PublicKey.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var matchToken = parts.Length >= 2 ? parts[0] + " " + parts[1] : meta.PublicKey;
+        return (pem, meta.PublicKey, matchToken);
+    }
+
+    public sealed record DirectLeaseRecord(DirectLeaseView View, string KeyMatch, string ConsumeTokenHash);
+
+    public string CreateDirectLease(ServerView server, string leaseId, string commentTag, string keyMatch, string consumeToken, int ttlSeconds, string? note, string expiresAt)
+    {
+        var createdAt = DateTimeOffset.UtcNow.ToString("O");
+        var cleanNote = Optional(note, 200);
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO direct_leases(id,server_id,server_name,host,port,username,comment_tag,key_match,consume_token_hash,status,note,created_at,expires_at)
+            VALUES($id,$sid,$sname,$host,$port,$user,$tag,$match,$hash,'active',$note,$cat,$exp)
+            """;
+        cmd.Parameters.AddWithValue("$id", leaseId);
+        cmd.Parameters.AddWithValue("$sid", server.Id);
+        cmd.Parameters.AddWithValue("$sname", server.Name);
+        cmd.Parameters.AddWithValue("$host", server.Host);
+        cmd.Parameters.AddWithValue("$port", server.Port);
+        cmd.Parameters.AddWithValue("$user", server.Username);
+        cmd.Parameters.AddWithValue("$tag", commentTag);
+        cmd.Parameters.AddWithValue("$match", keyMatch);
+        cmd.Parameters.AddWithValue("$hash", HashToken(consumeToken));
+        cmd.Parameters.AddWithValue("$note", cleanNote);
+        cmd.Parameters.AddWithValue("$cat", createdAt);
+        cmd.Parameters.AddWithValue("$exp", expiresAt);
+        cmd.ExecuteNonQuery();
+        return createdAt;
+    }
+
+    private static DirectLeaseRecord ReadDirectLeaseRecord(SqliteDataReader r) => new(
+        new DirectLeaseView(
+            r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetString(5),
+            r.GetString(6), r.GetString(8), r.GetString(10), r.GetString(11),
+            r.IsDBNull(12) ? null : r.GetString(12),
+            r.IsDBNull(13) ? null : r.GetString(13),
+            r.IsDBNull(14) ? null : r.GetString(14),
+            r.GetString(9)),
+        r.GetString(7),
+        r.GetString(15));
+
+    public DirectLeaseRecord? GetDirectLease(string leaseId)
+    {
+        if (string.IsNullOrWhiteSpace(leaseId) || leaseId.Length > 64) return null;
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id,server_id,server_name,host,port,username,comment_tag,key_match,status,note,created_at,expires_at,consumed_at,revoked_at,cleaned_at,consume_token_hash FROM direct_leases WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", leaseId.Trim());
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadDirectLeaseRecord(r) : null;
+    }
+
+    public bool VerifyDirectLeaseConsumeToken(string leaseId, string bearerToken)
+    {
+        if (string.IsNullOrWhiteSpace(bearerToken) || bearerToken.Length > 256) return false;
+        var rec = GetDirectLease(leaseId);
+        if (rec is null) return false;
+        return Secrets.Equal(rec.ConsumeTokenHash, HashToken(bearerToken.Trim()));
+    }
+
+    public List<DirectLeaseView> ListDirectLeases(string? serverId = null)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        var where = string.IsNullOrWhiteSpace(serverId) ? "" : " WHERE server_id=$sid";
+        cmd.CommandText = "SELECT id,server_id,server_name,host,port,username,comment_tag,key_match,status,note,created_at,expires_at,consumed_at,revoked_at,cleaned_at,consume_token_hash FROM direct_leases" + where + " ORDER BY created_at DESC LIMIT 40";
+        if (!string.IsNullOrWhiteSpace(serverId)) cmd.Parameters.AddWithValue("$sid", serverId.Trim());
+        using var r = cmd.ExecuteReader();
+        var list = new List<DirectLeaseView>();
+        while (r.Read()) list.Add(ReadDirectLeaseRecord(r).View);
+        return list;
+    }
+
+    public List<DirectLeaseRecord> GetPendingCleanupLeases()
+    {
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id,server_id,server_name,host,port,username,comment_tag,key_match,status,note,created_at,expires_at,consumed_at,revoked_at,cleaned_at,consume_token_hash FROM direct_leases WHERE cleaned_at IS NULL AND (status IN ('cleanup_pending','consumed','revoked') OR expires_at <= $now)";
+        cmd.Parameters.AddWithValue("$now", now);
+        using var r = cmd.ExecuteReader();
+        var list = new List<DirectLeaseRecord>();
+        while (r.Read()) list.Add(ReadDirectLeaseRecord(r));
+        return list;
+    }
+
+    public void MarkDirectLeaseCleaned(string leaseId, string status, bool consumed)
+    {
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = """
+            UPDATE direct_leases
+            SET status=$st,
+                consumed_at=COALESCE(consumed_at, $cat),
+                revoked_at=COALESCE(revoked_at, $rat),
+                cleaned_at=$cln
+            WHERE id=$id
+            """;
+        cmd.Parameters.AddWithValue("$st", status);
+        cmd.Parameters.AddWithValue("$cat", consumed ? now : DBNull.Value);
+        cmd.Parameters.AddWithValue("$rat", consumed ? DBNull.Value : now);
+        cmd.Parameters.AddWithValue("$cln", now);
+        cmd.Parameters.AddWithValue("$id", leaseId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void MarkDirectLeaseCleanupPending(string leaseId, bool consumed)
+    {
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = """
+            UPDATE direct_leases
+            SET status='cleanup_pending',
+                consumed_at=COALESCE(consumed_at, $cat),
+                revoked_at=COALESCE(revoked_at, $rat)
+            WHERE id=$id AND cleaned_at IS NULL
+            """;
+        cmd.Parameters.AddWithValue("$cat", consumed ? now : DBNull.Value);
+        cmd.Parameters.AddWithValue("$rat", consumed ? DBNull.Value : now);
+        cmd.Parameters.AddWithValue("$id", leaseId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void CleanupOldDirectLeases()
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-7).ToString("O");
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "DELETE FROM direct_leases WHERE cleaned_at IS NOT NULL AND cleaned_at < $cutoff";
+        cmd.Parameters.AddWithValue("$cutoff", cutoff);
+        cmd.ExecuteNonQuery();
+    }
 
     // --- Snippets ---
     public List<SnippetView> ListSnippets()

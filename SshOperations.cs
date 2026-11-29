@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.WebUtilities;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 using Renci.SshNet.Sftp;
@@ -950,6 +951,112 @@ public sealed class SshOperations : IDisposable
         var items = (await Task.WhenAll(tasks)).ToList();
         var ok = items.Count(x => x.Success);
         return new DeployKeyResult(key.Id, key.Name, items.Count, ok, items.Count - ok, items);
+    }
+
+    // --- Ephemeral One-Time Direct Connection Leases (Burn-after-connect) ---
+    public async Task<DirectLeaseCreatedResult> CreateDirectLeaseAsync(string serverId, int ttlSeconds, string? note, string actor, CancellationToken ct)
+    {
+        if (ttlSeconds is < 15 or > 600)
+            throw new ArgumentException("短时直连有效期应在 15–600 秒之间。");
+        var stored = store.Get(serverId);
+        var leaseId = Guid.NewGuid().ToString("N")[..12];
+        var commentTag = $"sp-temp-{leaseId}";
+        var (privateKey, publicKey, matchToken) = store.GenerateEphemeralEd25519KeyPair(commentTag);
+        var consumeToken = "spd_" + WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(24));
+        var expiresAt = DateTimeOffset.UtcNow.AddSeconds(ttlSeconds).ToString("O");
+
+        var pubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(publicKey));
+        var script = $$"""
+            set -e
+            mkdir -p "$HOME/.ssh"
+            chmod 700 "$HOME/.ssh"
+            auth="$HOME/.ssh/authorized_keys"
+            touch "$auth"
+            chmod 600 "$auth"
+            USE_EXP=0
+            SSH_VER=$(ssh -V 2>&1 | sed -n 's/.*OpenSSH_\([0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -n 1)
+            if [ -n "$SSH_VER" ]; then
+              MAJ=$(echo "$SSH_VER" | awk '{print $1}'); MIN=$(echo "$SSH_VER" | awk '{print $2}')
+              if [ "$MAJ" -gt 7 ] || { [ "$MAJ" -eq 7 ] && [ "$MIN" -ge 7 ]; }; then USE_EXP=1; fi
+            fi
+            EXP_TIME=""
+            if [ "$USE_EXP" = "1" ]; then
+              NOW_S=$(date +%s 2>/dev/null || echo "")
+              if [ -n "$NOW_S" ]; then
+                TARGET_S=$((NOW_S + {{ttlSeconds}}))
+                EXP_TIME=$(date -d "@$TARGET_S" "+%Y%m%d%H%M%S" 2>/dev/null || python3 -c "import time; print(time.strftime('%Y%m%d%H%M%S', time.localtime($TARGET_S)))" 2>/dev/null || echo "")
+              fi
+            fi
+            pub=$(printf '%s' '{{pubB64}}' | base64 -d)
+            if [ -n "$EXP_TIME" ]; then
+              line="expiry-time=\"$EXP_TIME\" $pub"
+              echo "__SP_EXPIRY__=$EXP_TIME"
+            else
+              line="$pub"
+              echo "__SP_EXPIRY__=NONE"
+            fi
+            if [ -s "$auth" ] && [ -n "$(tail -c 1 "$auth" 2>/dev/null)" ]; then printf '\n' >> "$auth"; fi
+            printf '%s\n' "$line" >> "$auth"
+            echo '__SP_LEASE_OK__'
+            """;
+
+        var r = await Logged(stored.View.Id, actor, "direct.create", s => ExecuteCoreAsync(s, script, 25, ct), $"{commentTag} ({ttlSeconds}s)", x => x.ExitCode);
+        if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_OK__", StringComparison.Ordinal))
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "注入临时直连公钥失败。" : r.Stderr.Trim());
+
+        var expirySupported = !r.Stdout.Contains("__SP_EXPIRY__=NONE", StringComparison.Ordinal) && r.Stdout.Contains("__SP_EXPIRY__=", StringComparison.Ordinal);
+        var createdAt = store.CreateDirectLease(stored.View, leaseId, commentTag, matchToken, consumeToken, ttlSeconds, note, expiresAt);
+        return new DirectLeaseCreatedResult(
+            leaseId, stored.View.Id, stored.View.Name, stored.View.Host, stored.View.Port, stored.View.Username,
+            stored.View.HostFingerprint, privateKey, publicKey, commentTag, consumeToken,
+            ttlSeconds, expiresAt, createdAt, expirySupported, "active", (note ?? "").Trim());
+    }
+
+    public async Task<DirectLeaseView> RevokeDirectLeaseAsync(string leaseId, bool consumed, string actor, CancellationToken ct = default, bool isExpiryCleanup = false)
+    {
+        var rec = store.GetDirectLease(leaseId) ?? throw new ArgumentException("找不到指定的直连租约。");
+        if (rec.View.CleanedAt is not null) return rec.View;
+
+        var tagB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(rec.View.CommentTag));
+        var tokB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(rec.KeyMatch));
+        var script = $$"""
+            set -e
+            auth="$HOME/.ssh/authorized_keys"
+            if [ -f "$auth" ]; then
+              tag=$(printf '%s' '{{tagB64}}' | base64 -d)
+              tok=$(printf '%s' '{{tokB64}}' | base64 -d)
+              tmp="$auth.sp.$$"
+              trap 'rm -f "$tmp"' EXIT
+              awk -v tag="$tag" -v tok="$tok" 'index($0, tag)==0 && index($0, tok)==0' "$auth" > "$tmp"
+              chmod 600 "$tmp"
+              mv -f "$tmp" "$auth"
+              trap - EXIT
+            fi
+            echo '__SP_LEASE_REMOVED__'
+            """;
+
+        try
+        {
+            var server = store.Get(rec.View.ServerId);
+            var r = await Logged(server.View.Id, actor, consumed ? "direct.consume" : (isExpiryCleanup ? "direct.expire" : "direct.revoke"),
+                s => ExecuteCoreAsync(s, script, 25, ct), rec.View.CommentTag, x => x.ExitCode);
+            if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_REMOVED__", StringComparison.Ordinal))
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "清理临时直连公钥失败。" : r.Stderr.Trim());
+
+            var finalStatus = consumed ? "consumed" : (isExpiryCleanup ? "expired" : "revoked");
+            store.MarkDirectLeaseCleaned(leaseId, finalStatus, consumed);
+        }
+        catch (ArgumentException)
+        {
+            // Target server was deleted from ServerStore; mark lease orphaned/cleaned so cleanup loop stops retrying
+            store.MarkDirectLeaseCleaned(leaseId, isExpiryCleanup ? "expired" : "revoked", consumed);
+        }
+        catch
+        {
+            store.MarkDirectLeaseCleanupPending(leaseId, consumed);
+            throw;
+        }
+        return store.GetDirectLease(leaseId)!.View;
     }
 
     // --- Staging & Path Validation ---
