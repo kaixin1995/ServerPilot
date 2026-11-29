@@ -219,8 +219,30 @@ public sealed record BackupBundle(
     string? CommandGuardCustomRules = null);
 public sealed record BackupImportResult(int ServersImported, int ServersSkipped, int SharedKeysImported, int SnippetsImported);
 
-// --- WebSSH Control Message ---
-public sealed record TerminalControlMessage(string? Type, int Cols, int Rows);
+// --- WebSSH Control & Workspace Session Models ---
+public sealed record TerminalControlMessage(string? Type, int Cols = 120, int Rows = 32);
+public sealed record TerminalSessionEvent(string Type, string? SessionId = null, bool Resumed = false, string? ServerName = null, string? Title = null);
+public sealed record ManagedTerminalSessionView(
+    string SessionId,
+    string ServerId,
+    string ServerName,
+    string Title,
+    string Host,
+    int Port,
+    string Username,
+    string State,
+    bool IsAttached,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset LastActiveAt,
+    long BufferBytes);
+public sealed record TerminalSessionRenameInput(string Title);
+public sealed record SftpChmodInput(string RemotePath, string Mode);
+public sealed record SftpArchiveInput(string OutputPath, List<string> Paths, string Format = "tar.gz");
+public sealed record SftpExtractInput(string ArchivePath, string TargetDirectory);
+public sealed record DockerActionInput(string Action);
+public sealed record DockerActionResult(bool Ok, string Container, string Action, string Message);
+public sealed record CommandGuardCheckInput(string Command);
+public sealed record CommandGuardCheckResult(bool Blocked, bool RequiresConfirmation, string? Level, string? Rule, string? Reason);
 
 // --- Webhook Payloads (AOT-safe) ---
 public sealed record GenericWebhookPayload(string Source, string Event, string Title, string Message, string Timestamp);
@@ -341,6 +363,17 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(ParsedSshHost))]
 [JsonSerializable(typeof(SshConfigParseResult))]
 [JsonSerializable(typeof(TerminalControlMessage))]
+[JsonSerializable(typeof(TerminalSessionEvent))]
+[JsonSerializable(typeof(ManagedTerminalSessionView))]
+[JsonSerializable(typeof(List<ManagedTerminalSessionView>))]
+[JsonSerializable(typeof(TerminalSessionRenameInput))]
+[JsonSerializable(typeof(SftpChmodInput))]
+[JsonSerializable(typeof(SftpArchiveInput))]
+[JsonSerializable(typeof(SftpExtractInput))]
+[JsonSerializable(typeof(DockerActionInput))]
+[JsonSerializable(typeof(DockerActionResult))]
+[JsonSerializable(typeof(CommandGuardCheckInput))]
+[JsonSerializable(typeof(CommandGuardCheckResult))]
 [JsonSerializable(typeof(GenericWebhookPayload))]
 [JsonSerializable(typeof(FeishuWebhookPayload))]
 [JsonSerializable(typeof(DingTalkWebhookPayload))]

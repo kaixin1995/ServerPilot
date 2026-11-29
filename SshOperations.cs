@@ -1305,6 +1305,104 @@ public sealed class SshOperations : IDisposable
         })), normalized);
     }
 
+    public Task<OkResponse> ChmodRemote(string id, string remotePath, string mode, string actor)
+    {
+        RemotePath(remotePath);
+        var normalized = NormalizeRemote(remotePath);
+        var cleanMode = (mode ?? "").Trim();
+        if (!Regex.IsMatch(cleanMode, @"^[0-7]{3,4}$"))
+            throw new ArgumentException("权限格式无效，请使用三位或四位八进制数字，如 755 或 0644。");
+        var perm = Convert.ToInt16(cleanMode, 8);
+        return Logged(id, actor, "sftp.chmod", s => Task.Run(() => WithSftp(s, sftp =>
+        {
+            AllowedRemotePath(sftp, s.View, normalized);
+            sftp.ChangePermissions(normalized, perm);
+            return new OkResponse(true);
+        })), $"{normalized} -> {cleanMode}");
+    }
+
+    public Task<OkResponse> TouchRemote(string id, string remotePath, string actor)
+    {
+        RemotePath(remotePath);
+        var normalized = NormalizeRemote(remotePath);
+        if (normalized == "/") throw new ArgumentException("无效的文件路径。");
+        return Logged(id, actor, "sftp.touch", s => Task.Run(() => WithSftp(s, sftp =>
+        {
+            AllowedRemotePath(sftp, s.View, normalized);
+            if (sftp.Exists(normalized)) throw new ArgumentException("目标文件或目录已存在。");
+            using var stream = sftp.Open(normalized, FileMode.CreateNew, FileAccess.Write);
+            return new OkResponse(true);
+        })), normalized);
+    }
+
+    public async Task<OkResponse> ArchiveRemote(string id, string outputPath, List<string> paths, string format, string actor, CancellationToken ct)
+    {
+        RemotePath(outputPath);
+        var normOut = NormalizeRemote(outputPath);
+        var fmt = (format ?? "tar.gz").Trim().ToLowerInvariant();
+        if (fmt is not ("tar.gz" or "zip")) throw new ArgumentException("仅支持 tar.gz 或 zip 格式。");
+        if (paths is null || paths.Count == 0 || paths.Count > 200) throw new ArgumentException("请选择 1–200 个待压缩条目。");
+
+        var normPaths = paths.Select(p => { RemotePath(p); return NormalizeRemote(p); }).ToList();
+        if (normPaths.Any(p => p == "/")) throw new ArgumentException("不支持直接压缩根目录 /。");
+
+        string ParentDir(string p) { var ix = p.LastIndexOf('/'); return ix <= 0 ? "/" : p[..ix]; }
+        var baseDir = ParentDir(normPaths[0]);
+        if (normPaths.Any(p => ParentDir(p) != baseDir))
+            throw new ArgumentException("批量打包的项目必须位于同一父目录下。");
+
+        var relNames = normPaths.Select(p => p[(p.LastIndexOf('/') + 1)..]).ToList();
+        return await Logged(id, actor, "sftp.archive", async s =>
+        {
+            await Task.Run(() => WithSftp(s, sftp =>
+            {
+                AllowedRemotePath(sftp, s.View, normOut);
+                if (sftp.Exists(normOut)) throw new ArgumentException("目标压缩包已存在，请换一个名称。");
+                foreach (var p in normPaths) AllowedRemotePath(sftp, s.View, p);
+                return true;
+            }), ct);
+
+            var joined = string.Join(' ', relNames.Select(ShellQuote));
+            var cmd = fmt == "zip"
+                ? $"command -v zip >/dev/null 2>&1 || {{ echo '远端未安装 zip 命令'; exit 1; }}; cd {ShellQuote(baseDir)} && zip -rq {ShellQuote(normOut)} {joined} 2>&1"
+                : $"tar -czf {ShellQuote(normOut)} -C {ShellQuote(baseDir)} {joined} 2>&1";
+            var res = await ExecuteCoreAsync(s, cmd, 300, ct);
+            if (res.ExitCode != 0)
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(res.Stdout) ? "打包压缩失败。" : res.Stdout.Trim());
+            return new OkResponse(true);
+        }, normOut);
+    }
+
+    public async Task<OkResponse> ExtractRemote(string id, string archivePath, string targetDirectory, string actor, CancellationToken ct)
+    {
+        RemotePath(archivePath); RemotePath(targetDirectory);
+        var normArc = NormalizeRemote(archivePath);
+        var normDir = NormalizeRemote(targetDirectory);
+        var lower = normArc.ToLowerInvariant();
+        if (!lower.EndsWith(".zip") && !lower.EndsWith(".tar.gz") && !lower.EndsWith(".tgz") && !lower.EndsWith(".tar"))
+            throw new ArgumentException("目前仅支持解压 .tar.gz、.tgz、.tar 和 .zip 文件。");
+
+        return await Logged(id, actor, "sftp.extract", async s =>
+        {
+            await Task.Run(() => WithSftp(s, sftp =>
+            {
+                AllowedRemotePath(sftp, s.View, normArc);
+                AllowedRemotePath(sftp, s.View, normDir, isDirectoryCheck: true);
+                return true;
+            }), ct);
+
+            var cmd = lower.EndsWith(".zip")
+                ? $"command -v unzip >/dev/null 2>&1 || {{ echo '远端未安装 unzip 命令'; exit 1; }}; unzip -oq {ShellQuote(normArc)} -d {ShellQuote(normDir)} 2>&1"
+                : lower.EndsWith(".tar")
+                    ? $"tar -xf {ShellQuote(normArc)} -C {ShellQuote(normDir)} 2>&1"
+                    : $"tar -xzf {ShellQuote(normArc)} -C {ShellQuote(normDir)} 2>&1";
+            var res = await ExecuteCoreAsync(s, cmd, 300, ct);
+            if (res.ExitCode != 0)
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(res.Stdout) ? "解压失败。" : res.Stdout.Trim());
+            return new OkResponse(true);
+        }, $"{normArc} -> {normDir}");
+    }
+
     public Task<UploadResult> DirectUpload(string id, string remotePath, Stream input, long length, bool overwrite, string actor)
     {
         RemotePath(remotePath);
@@ -1528,6 +1626,21 @@ public sealed class SshOperations : IDisposable
         if (res.ExitCode != 0)
             throw new InvalidOperationException(string.IsNullOrWhiteSpace(res.Stdout) ? "读取容器日志失败。" : res.Stdout.Trim());
         return new DockerLogsResult(store.Get(id).View.Name, cName, lines, res.Stdout, res.OutputTruncated);
+    }
+
+    public async Task<DockerActionResult> DockerContainerAction(string id, string container, string action, string actor, CancellationToken ct = default)
+    {
+        var cName = (container ?? "").Trim();
+        if (!Regex.IsMatch(cName, @"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$"))
+            throw new ArgumentException("容器名称或 ID 格式无效。");
+        var act = (action ?? "").Trim().ToLowerInvariant();
+        if (act is not ("start" or "stop" or "restart"))
+            throw new ArgumentException("仅支持 start、stop 或 restart 操作。");
+        var cmd = $"docker {act} -- {ShellQuote(cName)} 2>&1";
+        var res = await Logged(id, actor, $"docker.{act}", s => ExecuteCoreAsync(s, cmd, 45, ct), cName, r => r.ExitCode);
+        if (res.ExitCode != 0)
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(res.Stdout) ? $"容器 {act} 失败。" : res.Stdout.Trim());
+        return new DockerActionResult(true, cName, act, $"已对容器 {cName} 执行 {act}。");
     }
 
     public async Task<ServiceStatusResult> GetServiceStatus(string id, bool failedOnly, string? unit, string actor, CancellationToken ct = default)

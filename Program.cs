@@ -72,6 +72,7 @@ builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddHostedService<AuditCleanupService>();
 builder.Services.AddSingleton<SshOperations>();
+builder.Services.AddSingleton<TerminalSessionManager>();
 builder.Services.AddSingleton<JobService>();
 builder.Services.AddHostedService<DirectLeaseCleanupService>();
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
@@ -276,97 +277,19 @@ api.MapDelete("/servers/{id}", (string id, ServerStore store) => Safe(() => { st
 api.MapPost("/servers/{id}/test", async (string id, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Test(id, "web"))));
 api.MapPost("/servers/{id}/execute", async (string id, CommandInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.Execute(id, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous))));
 
-// --- WebSSH Interactive Terminal (WebSocket) ---
-api.MapGet("/servers/{id}/terminal", async (string id, SshOperations ssh, HttpContext ctx, int cols = 120, int rows = 32) =>
+// --- WebSSH Interactive Terminal (WebSocket + Persistent Sessions) ---
+api.MapGet("/servers/{id}/terminal", (string id, TerminalSessionManager termMgr, HttpContext ctx, int cols = 120, int rows = 32, string? sessionId = null) =>
+    termMgr.HandleWebSocketAsync(id, cols, rows, sessionId, ctx));
+api.MapGet("/terminal-sessions", (TerminalSessionManager termMgr) => TypedResults.Ok(termMgr.List()));
+api.MapPut("/terminal-sessions/{sessionId}", (string sessionId, TerminalSessionRenameInput input, TerminalSessionManager termMgr) =>
+    Safe(() => TypedResults.Ok(termMgr.Rename(sessionId, input.Title))));
+api.MapDelete("/terminal-sessions/{sessionId}", (string sessionId, TerminalSessionManager termMgr) =>
+    Safe(() => termMgr.CloseSession(sessionId) ? TypedResults.Ok(new OkResponse(true)) : TypedResults.NotFound(new ErrorResponse("终端会话不存在。"))));
+api.MapGet("/terminal-sessions/{sessionId}/log", (string sessionId, TerminalSessionManager termMgr) => Safe(() =>
 {
-    if (!ctx.WebSockets.IsWebSocketRequest)
-    {
-        ctx.Response.StatusCode = 400;
-        await ctx.Response.WriteAsync("WebSocket request required.");
-        return;
-    }
-    using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
-    TerminalSession? session = null;
-    try
-    {
-        session = await Task.Run(() => ssh.OpenTerminal(id, cols, rows, "web"), ctx.RequestAborted);
-    }
-    catch (Exception ex)
-    {
-        var msg = Encoding.UTF8.GetBytes($"\r\n\x1b[31m[连接失败] {Errors.Public(ex)}\x1b[0m\r\n");
-        if (ws.State == WebSocketState.Open)
-        {
-            await ws.SendAsync(msg, WebSocketMessageType.Binary, true, CancellationToken.None);
-            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Connect failed", CancellationToken.None);
-        }
-        return;
-    }
-
-    using (session)
-    {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
-        var sshToWs = Task.Run(async () =>
-        {
-            var buf = new byte[8192];
-            try
-            {
-                while (!cts.IsCancellationRequested && ws.State == WebSocketState.Open)
-                {
-                    var n = await session.Stream.ReadAsync(buf, cts.Token);
-                    if (n <= 0) break;
-                    await ws.SendAsync(buf.AsMemory(0, n), WebSocketMessageType.Binary, true, cts.Token);
-                }
-            }
-            catch { }
-            finally { cts.Cancel(); }
-        }, cts.Token);
-
-        var wsToSsh = Task.Run(async () =>
-        {
-            var buf = new byte[8192];
-            using var msgStream = new MemoryStream();
-            try
-            {
-                while (!cts.IsCancellationRequested && ws.State == WebSocketState.Open)
-                {
-                    msgStream.SetLength(0);
-                    WebSocketReceiveResult result;
-                    do
-                    {
-                        result = await ws.ReceiveAsync(buf, cts.Token);
-                        if (result.MessageType == WebSocketMessageType.Close) return;
-                        if (result.Count > 0) msgStream.Write(buf, 0, result.Count);
-                    } while (!result.EndOfMessage && msgStream.Length < 256 * 1024);
-
-                    var data = msgStream.ToArray();
-                    if (result.MessageType == WebSocketMessageType.Text)
-                    {
-                        try
-                        {
-                            var ctrl = JsonSerializer.Deserialize(data, ApiJsonContext.Default.TerminalControlMessage);
-                            if (ctrl?.Type == "resize") session.Resize(ctrl.Cols, ctrl.Rows);
-                        }
-                        catch { }
-                    }
-                    else if (data.Length > 0)
-                    {
-                        await session.Stream.WriteAsync(data, cts.Token);
-                        await session.Stream.FlushAsync(cts.Token);
-                    }
-                }
-            }
-            catch { }
-            finally { cts.Cancel(); }
-        }, cts.Token);
-
-        await Task.WhenAny(sshToWs, wsToSsh);
-        cts.Cancel();
-        if (ws.State == WebSocketState.Open)
-        {
-            try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Session ended", CancellationToken.None); } catch { }
-        }
-    }
-});
+    var text = termMgr.ExportBufferText(sessionId);
+    return TypedResults.File(Encoding.UTF8.GetBytes(text), "text/plain; charset=utf-8", $"terminal-{sessionId[..Math.Min(8, sessionId.Length)]}.log");
+}));
 
 // --- SFTP Visual File Browser & Patch ---
 api.MapPost("/servers/{id}/sftp/list", async (string id, RemotePathInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.ListDirectory(id, input.RemotePath, "web"))));
@@ -394,6 +317,27 @@ api.MapGet("/servers/{id}/sftp/download", (string id, string path, SshOperations
     return TypedResults.File(stream, "application/octet-stream", fileName);
 }));
 api.MapPost("/servers/{id}/patch-file", async (string id, PatchFileInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.PatchFile(id, input.RemotePath, input.OldText, input.NewText, input.ReplaceAll, "web", input.ExpectedSha256))));
+api.MapPost("/servers/{id}/sftp/chmod", async (string id, SftpChmodInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.ChmodRemote(id, input.RemotePath, input.Mode, "web"))));
+api.MapPost("/servers/{id}/sftp/touch", async (string id, RemotePathInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.TouchRemote(id, input.RemotePath, "web"))));
+api.MapPost("/servers/{id}/sftp/archive", async (string id, SftpArchiveInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.ArchiveRemote(id, input.OutputPath, input.Paths, input.Format, "web", ct))));
+api.MapPost("/servers/{id}/sftp/extract", async (string id, SftpExtractInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.ExtractRemote(id, input.ArchivePath, input.TargetDirectory, "web", ct))));
+
+// --- Docker, systemd & Command Guard Precheck ---
+api.MapGet("/servers/{id}/docker", async (string id, SshOperations ssh, CancellationToken ct, bool includeStopped = true, string? filter = null) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.GetDockerStatus(id, includeStopped, filter, "web", ct))));
+api.MapPost("/servers/{id}/docker/{container}/action", async (string id, string container, DockerActionInput input, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.DockerContainerAction(id, container, input.Action, "web", ct))));
+api.MapGet("/servers/{id}/docker/{container}/logs", async (string id, string container, SshOperations ssh, CancellationToken ct, int lines = 200, string? since = null) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.GetDockerLogs(id, container, lines, since, "web", ct))));
+api.MapGet("/servers/{id}/services", async (string id, SshOperations ssh, CancellationToken ct, bool failedOnly = false, string? unit = null) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.GetServiceStatus(id, failedOnly, unit, "web", ct))));
+api.MapPost("/command-guard/check", (CommandGuardCheckInput input, ServerStore store) => Safe(() =>
+{
+    var match = CommandGuard.Evaluate(input.Command ?? "", store.GetCommandGuardEnabled(), store.GetCommandGuardCustomRules());
+    return match is null
+        ? TypedResults.Ok(new CommandGuardCheckResult(false, false, null, null, null))
+        : TypedResults.Ok(new CommandGuardCheckResult(match.Level == "L1", match.Level == "L2", match.Level, match.Rule, match.Reason));
+}));
 
 // --- Staging & File Transfer ---
 api.MapGet("/files", (SshOperations ssh) => TypedResults.Ok(ssh.ListStaging()));
@@ -479,9 +423,10 @@ app.MapPost("/direct-leases/{leaseId}/consume", async Task<IResult> (string leas
 app.MapMcp("/mcp");
 
 var spaIndexPath = Path.Combine(app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot"), "index.html");
-foreach (var spaRoute in new[] { "/servers", "/keys", "/batch", "/files", "/connect", "/audit", "/settings", "/security" })
+foreach (var spaRoute in new[] { "/servers", "/workspace", "/keys", "/batch", "/files", "/connect", "/audit", "/settings", "/security" })
     app.MapGet(spaRoute, () => TypedResults.PhysicalFile(spaIndexPath, "text/html; charset=utf-8"));
 
+app.Lifetime.ApplicationStopping.Register(() => app.Services.GetRequiredService<TerminalSessionManager>().Dispose());
 app.Run();
 
 static string ClientIp(HttpContext ctx) => ctx.Connection.RemoteIpAddress?.ToString() ?? "";

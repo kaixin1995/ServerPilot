@@ -51,10 +51,11 @@
     <div class="nav-group">
       <div class="nav-label">基础设施</div>
       <nav>
-        <button class="nav-item active" data-view="servers"><span></span>服务器 <b id="nav-count">0</b></button>
-        <button class="nav-item" data-view="keys"><span></span>SSH 密钥 <b id="nav-keys-count">0</b></button>
-        <button class="nav-item" data-view="batch"><span></span>命令与批量</button>
-        <button class="nav-item" data-view="files"><span></span>文件暂存</button>
+        <button class="nav-item active" data-view="servers" title="服务器列表"><span></span>服务器 <b id="nav-count">0</b></button>
+        <button class="nav-item" data-view="workspace" title="WebSSH 多标签工作台"><span></span>终端工作台 <b id="nav-ws-count">0</b></button>
+        <button class="nav-item" data-view="keys" title="SSH 密钥"><span></span>SSH 密钥 <b id="nav-keys-count">0</b></button>
+        <button class="nav-item" data-view="batch" title="命令与批量"><span></span>命令与批量</button>
+        <button class="nav-item" data-view="files" title="文件暂存"><span></span>文件暂存</button>
       </nav>
     </div>
 
@@ -633,6 +634,255 @@
             <button type="submit" class="button secondary">导入并恢复配置</button>
           </form>
         </div>
+      </div>
+    </section>
+
+    <!-- VIEW: Multi-Tab Terminal & Workbench Workspace -->
+    <section id="view-workspace" class="page workspace-page hidden">
+      <div class="ws-topbar">
+        <div class="ws-tabs-scroll">
+          <div id="ws-tab-bar" class="ws-tab-bar" role="tablist"></div>
+          <div class="ws-new-wrap">
+            <button type="button" id="ws-new-btn" class="ws-new-btn" title="打开新主机终端标签">＋ 新建会话</button>
+            <div id="ws-new-menu" class="ws-new-menu hidden">
+              <input id="ws-new-search" placeholder="搜索主机名 / IP / 标签…" autocomplete="off">
+              <div id="ws-new-list" class="ws-new-list"></div>
+            </div>
+          </div>
+        </div>
+        <div class="ws-topbar-right">
+          <div id="ws-preset-group" class="ws-preset-group" role="group" aria-label="布局预设">
+            <button type="button" data-preset="term" title="单终端沉浸模式">单终端</button>
+            <button type="button" data-preset="term-sftp" class="active" title="终端与远程文件同屏">终端+文件</button>
+            <button type="button" data-preset="dual-term" title="同标签左右双终端">双终端</button>
+            <button type="button" data-preset="full" title="终端与实时监控/容器">全能监控</button>
+          </div>
+          <div class="ws-split-tools">
+            <button type="button" id="ws-split-v-btn" class="ws-tool-btn" title="在当前标签内左右拆分终端">◫ 左右分屏</button>
+            <button type="button" id="ws-split-h-btn" class="ws-tool-btn" title="在当前标签内上下拆分终端">⬒ 上下分屏</button>
+            <button type="button" id="ws-unsplit-btn" class="ws-tool-btn hidden" title="关闭副终端分屏">合并单屏</button>
+          </div>
+          <button type="button" id="ws-suspended-btn" class="ws-tool-btn" title="查看与恢复后台持久化会话">后台会话 <b id="ws-suspended-count">0</b></button>
+          <button type="button" id="ws-prefs-btn" class="ws-tool-btn" title="终端主题、字体、高亮与右键设置">设置</button>
+          <button type="button" id="ws-dark-btn" class="ws-tool-btn" title="一键切换工作台全暗沉浸主题">🌙 全暗主题</button>
+          <button type="button" id="ws-collapse-nav-btn" class="ws-tool-btn" title="收起/展开左侧导航栏">⇄ 侧栏</button>
+          <button type="button" id="ws-fullscreen-btn" class="ws-tool-btn" title="切换工作台全屏">全屏</button>
+        </div>
+      </div>
+
+      <div id="ws-stage" class="ws-stage">
+        <div id="ws-empty" class="ws-empty">
+          <div class="ws-empty-card">
+            <div class="eyebrow">WEBSSH WORKBENCH</div>
+            <h2>多标签沉浸式终端工作台</h2>
+            <p>支持断线/关闭标签后台挂载保持运行、同标签左右/上下双终端分屏、SFTP 目录联动与 CodeMirror 6 代码高亮编辑、实时性能折线与 Docker 快捷操控。</p>
+            <div class="toolbar" style="justify-content:center;margin:14px 0 18px">
+              <button type="button" id="ws-empty-pick-btn" class="button primary">＋ 选择主机建立会话</button>
+              <button type="button" id="ws-empty-resume-btn" class="button secondary">查看后台挂起会话</button>
+            </div>
+            <div id="ws-empty-hosts" class="ws-empty-hosts"></div>
+          </div>
+        </div>
+
+        <div id="ws-split-body" class="ws-split-body hidden">
+          <div id="ws-term-col" class="ws-term-col">
+            <div class="ws-pane-bar">
+              <div class="ws-pane-status">
+                <span id="ws-conn-dot" class="ws-dot"></span>
+                <span id="ws-conn-text">未连接</span>
+                <span id="ws-cwd-badge" class="ws-cwd-badge hidden" title="当前终端目录 (OSC 7)"></span>
+              </div>
+              <div class="ws-pane-actions">
+                <button type="button" id="ws-term-find-btn" class="ws-mini-btn" title="在终端缓冲区搜索 (Ctrl+F)">查找</button>
+                <button type="button" id="ws-hl-btn" class="ws-mini-btn active" title="流式语义高亮 (ERROR/WARN/INFO/IP)">高亮</button>
+                <button type="button" id="ws-suspend-btn" class="ws-mini-btn" title="将当前终端会话挂起至后台继续运行">挂起</button>
+                <button type="button" id="ws-export-log-btn" class="ws-mini-btn" title="下载后端 512KB 环形缓冲日志">导出日志</button>
+                <button type="button" id="ws-direct-btn" class="ws-mini-btn" title="生成本地短时直连 SSH/SCP 密钥">⚡ 直连</button>
+                <button type="button" id="ws-clear-btn" class="ws-mini-btn">清屏</button>
+                <button type="button" id="ws-reconnect-btn" class="ws-mini-btn">重连</button>
+              </div>
+            </div>
+
+            <div id="ws-term-search" class="ws-term-search hidden">
+              <input id="ws-search-input" placeholder="在终端历史输出中查找 (Enter 下一个)…" autocomplete="off">
+              <span id="ws-search-count" class="ws-search-count"></span>
+              <button type="button" id="ws-search-case" class="ws-mini-btn" title="区分大小写">Aa</button>
+              <button type="button" id="ws-search-regex" class="ws-mini-btn" title="正则表达式">.*</button>
+              <button type="button" id="ws-search-prev" class="ws-mini-btn" title="上一个">↑</button>
+              <button type="button" id="ws-search-next" class="ws-mini-btn" title="下一个">↓</button>
+              <button type="button" id="ws-search-close" class="ws-mini-btn" title="关闭">✕</button>
+            </div>
+
+            <div id="ws-term-grid" class="ws-term-grid" data-split="none">
+              <div id="ws-pane-a" class="ws-term-pane active-pane" data-pane="a">
+                <div class="ws-pane-tag">主终端</div>
+                <div id="ws-xterm-a" class="ws-xterm-host"></div>
+                <div id="ws-zero-a" class="ws-zero-overlay hidden">等待计算终端视图尺寸…</div>
+                <div id="ws-overlay-a" class="ws-term-overlay hidden">
+                  <div class="ws-overlay-card">
+                    <p id="ws-overlay-msg-a">连接已断开</p>
+                    <button type="button" class="button primary sm" data-pane-reconnect="a">重新连接</button>
+                  </div>
+                </div>
+              </div>
+              <div id="ws-pane-splitter" class="ws-pane-splitter hidden"></div>
+              <div id="ws-pane-b" class="ws-term-pane hidden" data-pane="b">
+                <div class="ws-pane-tag">分屏 2 <button type="button" id="ws-pane-b-close" class="ws-pane-close-x" title="关闭分屏 2">×</button></div>
+                <div id="ws-xterm-b" class="ws-xterm-host"></div>
+                <div id="ws-zero-b" class="ws-zero-overlay hidden">等待计算终端视图尺寸…</div>
+                <div id="ws-overlay-b" class="ws-term-overlay hidden">
+                  <div class="ws-overlay-card">
+                    <p id="ws-overlay-msg-b">分屏连接已断开</p>
+                    <button type="button" class="button primary sm" data-pane-reconnect="b">重新连接</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="ws-mobile-keys" class="ws-mobile-keys" aria-label="快捷虚拟按键">
+              <button type="button" data-vkey="esc">Esc</button>
+              <button type="button" data-vkey="tab">Tab</button>
+              <button type="button" data-vmod="ctrl" id="ws-vkey-ctrl">Ctrl</button>
+              <button type="button" data-vmod="alt" id="ws-vkey-alt">Alt</button>
+              <button type="button" data-vkey="up">↑</button>
+              <button type="button" data-vkey="down">↓</button>
+              <button type="button" data-vkey="left">←</button>
+              <button type="button" data-vkey="right">→</button>
+              <button type="button" data-vkey="home">Home</button>
+              <button type="button" data-vkey="end">End</button>
+              <button type="button" data-vchar="|">|</button>
+              <button type="button" data-vchar="/">/</button>
+              <button type="button" data-vchar="~">~</button>
+              <button type="button" data-vkey="paste">粘贴</button>
+            </div>
+          </div>
+
+          <div id="ws-v-splitter" class="ws-v-splitter" title="拖动调整终端与侧边栏宽度"></div>
+
+          <aside id="ws-side-col" class="ws-side-col">
+            <div class="ws-side-header">
+              <div id="ws-side-tabs" class="ws-side-tabs">
+                <button type="button" data-side="files" class="active">文件与编辑器</button>
+                <button type="button" data-side="monitor">监控与 Docker</button>
+              </div>
+              <button type="button" id="ws-close-side-btn" class="ws-mini-btn" title="收起右侧面板">✕</button>
+            </div>
+
+            <div id="ws-side-files" class="ws-side-panel">
+              <div class="ws-sftp-tools">
+                <div class="ws-sftp-nav">
+                  <button type="button" id="ws-sftp-up" class="ws-mini-btn" title="上级目录">↑</button>
+                  <input id="ws-sftp-path" value="/" spellcheck="false" autocomplete="off">
+                  <button type="button" id="ws-sftp-go" class="ws-mini-btn">跳转</button>
+                  <button type="button" id="ws-sftp-refresh" class="ws-mini-btn" title="刷新目录">↻</button>
+                </div>
+                <div class="ws-sftp-actions">
+                  <button type="button" id="ws-sync-cwd-btn" class="ws-mini-btn active" title="终端切换目录 (OSC 7) 时自动同步 SFTP">跟随终端</button>
+                  <button type="button" id="ws-sftp-cd-btn" class="ws-mini-btn" title="在当前聚焦终端中 cd 到此目录">终端 cd</button>
+                  <button type="button" id="ws-sftp-mkdir-btn" class="ws-mini-btn">+ 目录</button>
+                  <button type="button" id="ws-sftp-touch-btn" class="ws-mini-btn">+ 文件</button>
+                  <button type="button" id="ws-sftp-upload-btn" class="ws-mini-btn primary">上传</button>
+                  <input type="file" id="ws-sftp-file-input" class="hidden" multiple>
+                </div>
+                <div id="ws-sftp-crumbs" class="ws-sftp-crumbs"></div>
+                <div id="ws-sftp-batch-bar" class="ws-sftp-batch-bar hidden">
+                  <span>已选 <b id="ws-sftp-sel-cnt">0</b> 项</span>
+                  <div class="toolbar">
+                    <button type="button" id="ws-batch-tar-btn" class="ws-mini-btn">打包 .tar.gz</button>
+                    <button type="button" id="ws-batch-zip-btn" class="ws-mini-btn">打包 .zip</button>
+                    <button type="button" id="ws-batch-del-btn" class="ws-mini-btn danger">批量删除</button>
+                    <button type="button" id="ws-batch-clear-btn" class="ws-mini-btn">取消</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="ws-sftp-list-wrap" class="ws-sftp-list-wrap">
+                <table class="ws-sftp-table">
+                  <thead>
+                    <tr>
+                      <th style="width:28px"><input type="checkbox" id="ws-sftp-check-all" title="全选"></th>
+                      <th>名称（可拖拽至终端插入路径 / 右键菜单）</th>
+                      <th style="width:68px">大小</th>
+                      <th style="width:76px">权限</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ws-sftp-rows"></tbody>
+                </table>
+              </div>
+
+              <div id="ws-h-splitter" class="ws-h-splitter hidden" title="拖动调整文件列表与编辑器高度"></div>
+
+              <div id="ws-editor-panel" class="ws-editor-panel hidden">
+                <div class="ws-cm-topbar">
+                  <div id="ws-cm-tabs" class="ws-cm-tabs"></div>
+                  <div class="ws-cm-tools">
+                    <button type="button" id="ws-cm-wrap" class="ws-mini-btn" title="切换自动换行">换行</button>
+                    <button type="button" id="ws-cm-find" class="ws-mini-btn" title="编辑器内查找替换">查找</button>
+                    <button type="button" id="ws-cm-save" class="ws-mini-btn primary" title="保存 (Ctrl+S)">保存</button>
+                    <button type="button" id="ws-cm-close" class="ws-mini-btn" title="关闭当前编辑标签">×</button>
+                  </div>
+                </div>
+                <div id="ws-cm-host" class="ws-cm-host"></div>
+                <div id="ws-cm-status" class="ws-cm-status">未打开文件</div>
+              </div>
+            </div>
+
+            <div id="ws-side-monitor" class="ws-side-panel hidden">
+              <div class="ws-mon-toolbar">
+                <span id="ws-mon-updated" class="muted">等待采集…</span>
+                <div class="toolbar">
+                  <button type="button" id="ws-mon-live-btn" class="ws-mini-btn active">实时折线 (3s)</button>
+                  <button type="button" id="ws-mon-refresh-btn" class="ws-mini-btn">立即采集</button>
+                </div>
+              </div>
+              <div class="ws-spark-cards">
+                <div class="ws-spark-card">
+                  <div class="ws-spark-head"><span>CPU 负载与使用率</span><strong id="ws-mon-cpu-val">—</strong></div>
+                  <svg id="ws-spark-cpu" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
+                </div>
+                <div class="ws-spark-card">
+                  <div class="ws-spark-head"><span>内存占用</span><strong id="ws-mon-mem-val">—</strong></div>
+                  <svg id="ws-spark-mem" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
+                </div>
+                <div class="ws-spark-card">
+                  <div class="ws-spark-head"><span>网络实时吞吐 (RX / TX)</span><strong id="ws-mon-net-val">—</strong></div>
+                  <svg id="ws-spark-net" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
+                </div>
+              </div>
+
+              <div id="ws-mon-meta" class="ws-mon-meta"></div>
+
+              <div class="ws-docker-section">
+                <div class="ws-docker-head">
+                  <strong>Docker 容器快捷管理</strong>
+                  <div class="toolbar">
+                    <label class="ws-inline-chk"><input type="checkbox" id="ws-docker-all" checked> 含已停止</label>
+                    <button type="button" id="ws-docker-refresh-btn" class="ws-mini-btn">刷新</button>
+                  </div>
+                </div>
+                <div id="ws-docker-list" class="ws-docker-list"></div>
+                <div id="ws-services-summary" class="ws-services-summary"></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <form id="ws-cmd-bar" class="ws-cmd-bar" autocomplete="off">
+          <div class="ws-cmd-left">
+            <button type="button" id="ws-cmd-target-btn" class="ws-mini-btn" title="选择发送或广播到哪些终端会话">目标: 当前终端</button>
+            <div id="ws-cmd-targets-pop" class="ws-popover hidden"></div>
+          </div>
+          <div class="ws-cmd-input-wrap">
+            <input id="ws-cmd-input" placeholder="输入命令、输入 / 或关键词检索已保存片段 (Enter 发送到选中终端)…" autocomplete="off">
+            <textarea id="ws-cmd-textarea" class="hidden" rows="3" placeholder="多行脚本模式 (Ctrl+Enter 发送到选中终端)…"></textarea>
+            <div id="ws-snippet-suggest" class="ws-snippet-suggest hidden"></div>
+          </div>
+          <div class="ws-cmd-right">
+            <label class="ws-inline-chk" title="发送后自动附加回车执行"><input type="checkbox" id="ws-cmd-exec" checked> 自动回车</label>
+            <button type="button" id="ws-cmd-multiline-btn" class="ws-mini-btn">多行</button>
+            <button type="submit" id="ws-cmd-send-btn" class="ws-mini-btn primary">发送</button>
+          </div>
+        </form>
       </div>
     </section>
   </main>
@@ -1288,9 +1538,180 @@
   </div>
 </dialog>
 
+<div id="ws-tab-ctx" class="row-action-menu hidden" role="menu">
+  <button type="button" data-ws-tab-act="rename">重命名标签</button>
+  <button type="button" data-ws-tab-act="duplicate">复制新建同机标签</button>
+  <button type="button" data-ws-tab-act="suspend">挂起至后台继续运行</button>
+  <button type="button" data-ws-tab-act="troubleshoot">复制排错上下文</button>
+  <button type="button" data-ws-tab-act="reconnect">重新连接</button>
+  <div class="menu-sep"></div>
+  <button type="button" data-ws-tab-act="close-left">关闭左侧标签</button>
+  <button type="button" data-ws-tab-act="close-right">关闭右侧标签</button>
+  <button type="button" data-ws-tab-act="close-others">关闭其他标签</button>
+  <button type="button" data-ws-tab-act="close" class="danger">关闭此标签</button>
+</div>
+
+<div id="ws-term-ctx" class="row-action-menu hidden" role="menu">
+  <button type="button" data-ws-term-act="copy">复制选中文本</button>
+  <button type="button" data-ws-term-act="paste">从剪贴板粘贴</button>
+  <button type="button" data-ws-term-act="troubleshoot">复制排错上下文 (主机/目录/输出)</button>
+  <div class="menu-sep"></div>
+  <button type="button" data-ws-term-act="find">在输出中查找 (Ctrl+F)</button>
+  <button type="button" data-ws-term-act="export">导出后端缓冲区日志</button>
+  <button type="button" data-ws-term-act="clear">清空屏幕</button>
+</div>
+
+<div id="ws-sftp-ctx" class="row-action-menu hidden" role="menu">
+  <button type="button" data-ws-sftp-act="open">打开 / 在线编辑</button>
+  <button type="button" data-ws-sftp-act="download">下载到本地</button>
+  <button type="button" data-ws-sftp-act="cd">在终端 cd 到此目录</button>
+  <button type="button" data-ws-sftp-act="copypath">复制完整路径</button>
+  <div class="menu-sep"></div>
+  <button type="button" data-ws-sftp-act="chmod">修改权限 (chmod)</button>
+  <button type="button" data-ws-sftp-act="rename">重命名</button>
+  <button type="button" data-ws-sftp-act="tar">打包为 .tar.gz</button>
+  <button type="button" data-ws-sftp-act="zip">打包为 .zip</button>
+  <button type="button" data-ws-sftp-act="extract">解压到此目录</button>
+  <div class="menu-sep"></div>
+  <button type="button" data-ws-sftp-act="delete" class="danger">删除</button>
+</div>
+
+<dialog id="ws-suspended-dialog" style="width:min(760px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div>
+      <div class="eyebrow">PERSISTENT SESSIONS</div>
+      <h2>后台挂起终端会话</h2>
+      <p>浏览器刷新、关闭标签或意外断网时，后台仍保持 SSH 会话与 512KB 环形缓冲，最长保留 24 小时。</p>
+    </div>
+    <button type="button" class="close" data-close="ws-suspended-dialog"></button>
+  </div>
+  <div id="ws-suspended-list" class="ws-suspended-list"></div>
+  <div class="dialog-footer">
+    <button type="button" id="ws-suspended-refresh" class="button secondary">↻ 刷新列表</button>
+    <button type="button" class="button secondary" data-close="ws-suspended-dialog">关闭</button>
+  </div>
+</dialog>
+
+<dialog id="ws-prefs-dialog" style="width:min(560px,calc(100vw - 28px))">
+  <form id="ws-prefs-form">
+    <div class="dialog-header">
+      <div>
+        <div class="eyebrow">TERMINAL SETTINGS</div>
+        <h2>终端外观与交互偏好</h2>
+        <p>设置即时生效并保存在本地浏览器配置中。</p>
+      </div>
+      <button type="button" class="close" data-close="ws-prefs-dialog"></button>
+    </div>
+    <div class="form-grid">
+      <label>终端配色方案
+        <select id="ws-pref-theme">
+          <option value="slate">ServerPilot Midnight Slate</option>
+          <option value="nord">Nord Deep</option>
+          <option value="solarized">Solarized Dark</option>
+          <option value="dracula">Dracula Pro</option>
+          <option value="light">Clean Daylight</option>
+        </select>
+      </label>
+      <label>字号 (px)
+        <input id="ws-pref-fontsize" type="number" min="11" max="24" value="14">
+      </label>
+      <label>行高
+        <input id="ws-pref-lineheight" type="number" min="1.0" max="1.8" step="0.05" value="1.25">
+      </label>
+      <label>本地回滚缓冲区行数
+        <input id="ws-pref-scrollback" type="number" min="500" max="20000" step="500" value="5000">
+      </label>
+      <label>右键交互模式
+        <select id="ws-pref-rclick">
+          <option value="menu">增强右键菜单 (复制 / 粘贴 / 排错上下文)</option>
+          <option value="putty">PuTTY 经典模式 (选中自动复制，右键直接粘贴)</option>
+        </select>
+      </label>
+      <label class="check-line" style="align-self:end;margin-bottom:8px">
+        <input id="ws-pref-autocopy" type="checkbox"> 鼠标拖选文本后自动复制到剪贴板
+      </label>
+      <label class="check-line" style="grid-column:1/-1">
+        <input id="ws-pref-highlight" type="checkbox" checked> 启用流式语义着色 (ERROR / WARN / SUCCESS / IPv4 / 服务路径；进入 vim/top 等全屏 TUI 时自动旁路)
+      </label>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="ws-prefs-dialog">取消</button>
+      <button type="submit" class="button primary">保存并应用</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="ws-chmod-dialog" style="width:min(440px,calc(100vw - 28px))">
+  <form id="ws-chmod-form">
+    <div class="dialog-header">
+      <div>
+        <div class="eyebrow">CHMOD PERMISSIONS</div>
+        <h2>修改文件权限</h2>
+        <p id="ws-chmod-path" class="mono"></p>
+      </div>
+      <button type="button" class="close" data-close="ws-chmod-dialog"></button>
+    </div>
+    <div class="ws-chmod-grid">
+      <div><strong>所有者 (Owner)</strong><label><input type="checkbox" data-bit="256"> 读 (4)</label><label><input type="checkbox" data-bit="128"> 写 (2)</label><label><input type="checkbox" data-bit="64"> 执行 (1)</label></div>
+      <div><strong>所属组 (Group)</strong><label><input type="checkbox" data-bit="32"> 读 (4)</label><label><input type="checkbox" data-bit="16"> 写 (2)</label><label><input type="checkbox" data-bit="8"> 执行 (1)</label></div>
+      <div><strong>其他人 (Other)</strong><label><input type="checkbox" data-bit="4"> 读 (4)</label><label><input type="checkbox" data-bit="2"> 写 (2)</label><label><input type="checkbox" data-bit="1"> 执行 (1)</label></div>
+    </div>
+    <label style="margin-top:12px">八进制权限值<input id="ws-chmod-octal" maxlength="4" pattern="[0-7]{3,4}" value="0644" required></label>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="ws-chmod-dialog">取消</button>
+      <button type="submit" class="button primary">应用权限</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="ws-docker-logs-dialog" style="width:min(820px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div>
+      <div class="eyebrow">CONTAINER LOGS</div>
+      <h2 id="ws-dlogs-title">容器日志</h2>
+    </div>
+    <button type="button" class="close" data-close="ws-docker-logs-dialog"></button>
+  </div>
+  <div class="toolbar" style="margin-bottom:10px">
+    <select id="ws-dlogs-lines" style="width:120px">
+      <option value="100">最近 100 行</option>
+      <option value="200" selected>最近 200 行</option>
+      <option value="500">最近 500 行</option>
+    </select>
+    <button type="button" id="ws-dlogs-refresh" class="button secondary sm">↻ 刷新</button>
+    <button type="button" id="ws-dlogs-copy" class="button secondary sm">复制日志</button>
+  </div>
+  <pre id="ws-dlogs-pre" class="code-block" style="max-height:58vh;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  <div class="dialog-footer">
+    <button type="button" class="button secondary" data-close="ws-docker-logs-dialog">关闭</button>
+  </div>
+</dialog>
+
+<dialog id="ws-prompt-dialog" style="width:min(460px,calc(100vw - 28px))">
+  <form id="ws-prompt-form">
+    <div class="dialog-header">
+      <div>
+        <h2 id="ws-prompt-title">输入信息</h2>
+        <p id="ws-prompt-desc"></p>
+      </div>
+      <button type="button" class="close" id="ws-prompt-close"></button>
+    </div>
+    <div id="ws-prompt-fields"></div>
+    <div class="dialog-footer">
+      <button type="button" id="ws-prompt-cancel" class="button secondary">取消</button>
+      <button type="submit" class="button primary">确定</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast" role="status"></div>
 <script src="/vendor/xterm.js" defer></script>
 <script src="/vendor/addon-fit.js" defer></script>
+<script src="/vendor/addon-search.js" defer></script>
+<script src="/vendor/addon-unicode11.js" defer></script>
+<script src="/vendor/addon-web-links.js" defer></script>
+<script src="/vendor/codemirror-lite.js" defer></script>
 <script src="/app.js" defer></script>
+<script src="/workspace.js" defer></script>
 </body>
 </html>

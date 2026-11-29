@@ -3,6 +3,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 
 const iconPaths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  workspace: '<rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7 14 10 11 7 8"/><line x1="13" y1="14" x2="17" y2="14"/>',
   terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
   transfer: '<path d="M4 7h16m-4-4 4 4-4 4M20 17H4m4-4-4 4 4 4"/>',
   document: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h6"/>',
@@ -25,6 +26,7 @@ function lineIcon(name) {
 
 for (const [selector, name] of Object.entries({
   '.nav-item[data-view="servers"]>span': 'grid',
+  '.nav-item[data-view="workspace"]>span': 'workspace',
   '.nav-item[data-view="keys"]>span': 'key',
   '.nav-item[data-view="batch"]>span': 'terminal',
   '.nav-item[data-view="files"]>span': 'transfer',
@@ -267,6 +269,7 @@ function showAuthPanel(isSetup) {
   closeTerminal();
   stopJobPoll();
   stopProbeTimer();
+  window.SPWorkspace?.resetAll?.();
   $$('dialog[open]').forEach(d => d.close());
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
@@ -288,6 +291,7 @@ async function showApp() {
   await Promise.all([loadSharedKeys(), loadServers(), loadCachedSnapshots(), loadTokens(), loadSnippets()]);
   updateMetrics();
   collectMissingSnapshots();
+  await window.SPWorkspace?.bootstrap?.();
   await activateView(initialView, { push: false, replace: location.pathname !== (VIEW_PATHS[initialView] || '/') });
 }
 
@@ -334,6 +338,7 @@ $('#logout').onclick = async () => {
 
 const VIEW_PATHS = {
   servers: '/',
+  workspace: '/workspace',
   keys: '/keys',
   batch: '/batch',
   files: '/files',
@@ -345,6 +350,7 @@ const VIEW_PATHS = {
 function viewFromPath(pathname) {
   const p = (pathname || '/').replace(/\/+$/, '') || '/';
   if (p === '/' || p === '/servers') return 'servers';
+  if (p === '/workspace') return 'workspace';
   if (p === '/keys') return 'keys';
   if (p === '/batch') return 'batch';
   if (p === '/files') return 'files';
@@ -364,10 +370,16 @@ async function activateView(view, { push = true, replace = false } = {}) {
   $('#view-' + targetView).classList.remove('hidden');
   $('#page-title').textContent = b.textContent.trim().replace(/\d+$/, '').trim();
 
+  const inWs = targetView === 'workspace';
+  $('#app').classList.toggle('in-workspace', inWs);
+  $('#app').classList.toggle('nav-collapsed', inWs && !!window.SPWorkspace?.isNavCollapsed?.());
+  $('#app').classList.toggle('ws-immersive-dark', inWs && !!window.SPWorkspace?.isDarkMode?.());
+
   const targetPath = VIEW_PATHS[targetView];
   if (push && location.pathname !== targetPath) history.pushState({ view: targetView }, '', targetPath);
   else if (replace && location.pathname !== targetPath) history.replaceState({ view: targetView }, '', targetPath);
 
+  if (inWs) window.SPWorkspace?.onEnter?.();
   if (targetView === 'keys') await loadSharedKeys();
   if (targetView === 'files') await loadFiles();
   if (targetView === 'audit') await loadAudit(1);
@@ -1266,8 +1278,15 @@ async function runServerAction(s, action, btn = null) {
     if (action === 'snapshot') await collectSnapshots([s.id]);
     if (action === 'direct') openDirectDialog(s);
     if (action === 'edit') editServer(s);
-    if (action === 'terminal') openWorkspace(s, 'terminal');
-    if (action === 'sftp') { currentSftpPath = (s.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || '/'; openWorkspace(s, 'sftp'); }
+    if (action === 'terminal') {
+      if (window.SPWorkspace) window.SPWorkspace.openServer(s, { mode: 'terminal' });
+      else openWorkspace(s, 'terminal');
+    }
+    if (action === 'sftp') {
+      const defPath = (s.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || '/';
+      if (window.SPWorkspace) window.SPWorkspace.openServer(s, { mode: 'sftp', path: defPath });
+      else { currentSftpPath = defPath; openWorkspace(s, 'sftp'); }
+    }
     if (action === 'operate') openWorkspace(s, 'command');
     if (action === 'test') {
       if (btn) btn.disabled = true;
@@ -2914,6 +2933,30 @@ $('#download-direct-key').onclick = () => {
   a.download = `sp-direct-${currentDirectLease.serverName}-${currentDirectLease.id}.key`;
   a.click();
   URL.revokeObjectURL(url);
+};
+
+window.SPCore = {
+  api,
+  toast,
+  copyText,
+  escapeHtml,
+  fmtBytes,
+  fmtRate,
+  fmtCompactBytes,
+  fmtDate,
+  lineIcon,
+  navigateTo,
+  runWithGuard,
+  confirmDangerousCommand,
+  openDirectDialog,
+  openLegacyWorkspace: openWorkspace,
+  editServer,
+  getServers: () => servers,
+  getSnippets: () => snippets,
+  getSnapshots: () => snapshots,
+  setSnapshot: (id, snap) => { snapshots.set(id, snap); },
+  renderServers,
+  updateMetrics
 };
 
 // --- Bootstrap ---
