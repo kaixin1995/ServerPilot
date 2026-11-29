@@ -78,8 +78,13 @@
     <header>
       <div class="breadcrumb">工作区 <span>/</span> <strong id="page-title">服务器</strong></div>
       <div class="header-right">
-        <span class="status"><i></i> 服务运行中</span>
-        <div class="avatar">A</div>
+        <button type="button" id="quick-jump-btn" class="quick-jump-btn" title="快速搜索并直达主机终端 / SFTP (Ctrl+K)">
+          <span class="qk-icon"></span>
+          <span class="qk-label">快速跳转主机…</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
+        <button type="button" id="header-cluster-status" class="status" title="查看集群在线与告警概览"><i></i> <span>服务运行中</span></button>
+        <div class="avatar" title="管理员">A</div>
       </div>
     </header>
 
@@ -100,22 +105,34 @@
 
       <div class="metrics">
         <div class="metric">
-          <small>01 / 主机在线</small>
+          <div class="metric-head">
+            <small>01 / 主机在线</small>
+            <div class="metric-icon" data-metric-icon="server"></div>
+          </div>
           <strong id="metric-online" class="ok">—</strong>
           <p id="metric-online-sub">共 <span id="metric-total">0</span> 台 · 点击刷新采集</p>
         </div>
         <div class="metric">
-          <small>02 / 集群算力</small>
+          <div class="metric-head">
+            <small>02 / 集群算力</small>
+            <div class="metric-icon" data-metric-icon="grid"></div>
+          </div>
           <strong id="metric-capacity">—</strong>
           <p id="metric-capacity-sub">在线主机总核心与总内存</p>
         </div>
         <div class="metric">
-          <small>03 / 实时吞吐与预警</small>
-          <strong id="metric-net" style="font-size:19px">—</strong>
+          <div class="metric-head">
+            <small>03 / 实时吞吐与预警</small>
+            <div class="metric-icon" data-metric-icon="transfer"></div>
+          </div>
+          <strong id="metric-net" class="metric-net-val">—</strong>
           <p id="metric-alerts-sub">告警主机：<span id="metric-alerts" class="ok">0</span> 台</p>
         </div>
         <div class="metric">
-          <small>04 / 独立 MCP 令牌</small>
+          <div class="metric-head">
+            <small>04 / 独立 MCP 令牌</small>
+            <div class="metric-icon" data-metric-icon="connect"></div>
+          </div>
           <strong id="metric-tokens">0</strong>
           <p>支持只读巡检与按标签隔离权限</p>
         </div>
@@ -139,8 +156,18 @@
               <button type="button" id="view-mode-cards" class="active">卡片</button>
               <button type="button" id="view-mode-table">列表</button>
             </div>
-            <button id="refresh-servers" class="icon-button" title="刷新列表"></button>
+            <button id="refresh-servers" class="icon-button" title="同步服务器列表与缓存快照"></button>
           </div>
+        </div>
+        <div id="server-filter-strip" class="filter-strip">
+          <div id="server-status-pills" class="filter-group">
+            <button type="button" class="filter-pill active" data-srv-status="all">全部 <b id="cnt-status-all">0</b></button>
+            <button type="button" class="filter-pill" data-srv-status="online">在线 <b id="cnt-status-online">0</b></button>
+            <button type="button" class="filter-pill" data-srv-status="offline">离线 <b id="cnt-status-offline">0</b></button>
+            <button type="button" class="filter-pill" data-srv-status="alert">预警 <b id="cnt-status-alert">0</b></button>
+          </div>
+          <div class="filter-sep" id="server-tag-sep"></div>
+          <div id="server-tag-pills" class="filter-group"></div>
         </div>
         <div id="server-cards" class="probe-grid"></div>
         <div id="server-table-wrap" class="table-wrap hidden">
@@ -374,6 +401,8 @@
       </div>
 
       <div class="panel padded">
+        <h2 style="margin-bottom:4px">端点与客户端接入</h2>
+        <p class="footnote" style="margin-top:0;margin-bottom:14px">在 AI 客户端填入 Streamable HTTP 地址与上方签发的独立 Bearer 令牌，接入后会自动读取服务说明与工具描述。</p>
         <div class="field-title" style="margin-top:0">Streamable HTTP 端点地址</div>
         <div class="copyline">
           <code id="mcp-url"></code>
@@ -388,19 +417,20 @@
         <pre id="mcp-snippet-codex" class="code-block"></pre>
         <pre id="mcp-snippet-claude" class="code-block hidden"></pre>
 
-        <div class="field-title">AI 是如何知道怎么使用这些工具的？</div>
-        <div class="hint" style="margin-bottom:14px">
+        <div class="hint" style="margin-top:16px">
           <div>
-            <strong>接入即自动识别（无需手动教）</strong>
-            <p>ServerPilot 在 MCP 握手阶段（<code>ServerInstructions</code>）和 <code>tools/list</code> 接口中，已经向 Codex / Claude Code / Antigravity 等 AI 客户端自动注入了工具说明、参数含义、只读/读写权限边界以及安全协作规范（如优先用只读巡检工具、修改文本前校验 SHA-256 防并发覆盖）。你只需在 AI 客户端配好上方的地址和令牌，直接用自然语言指挥即可。</p>
+            <strong>AI 是如何自动学会使用的？</strong>
+            <p>ServerPilot 在 MCP 握手阶段（<code>ServerInstructions</code>）和 <code>tools/list</code> 接口中，已经向 Codex / Claude Code / Antigravity 等 AI 客户端自动注入了工具说明、参数含义、只读/读写权限边界、Command Guard 防误删说明与 SHA-256 并发修改校验规则。</p>
           </div>
         </div>
+      </div>
 
-        <div class="field-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div class="panel padded">
+        <div class="field-title" style="margin-top:0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
           <span>可选：补充到项目 AGENTS.md / CLAUDE.md 的习惯约定</span>
           <button type="button" id="copy-mcp-prompt" class="button secondary sm">复制规范提示词</button>
         </div>
-        <pre id="mcp-ai-guide" class="code-block" style="margin-bottom:18px"></pre>
+        <pre id="mcp-ai-guide" class="code-block" style="margin-bottom:20px"></pre>
 
         <div class="field-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
           <span>已开放 MCP 工具详细说明（22 项）</span>
@@ -413,7 +443,7 @@
             <button type="button" class="button sm secondary" data-tool-cat="file">文件与文本</button>
           </div>
         </div>
-        <div class="table-wrap" style="border:1px solid var(--line);border-radius:10px;margin-top:8px">
+        <div class="mcp-tools-scroll">
           <table>
             <thead>
               <tr><th>工具命令</th><th>权限</th><th>功能说明与使用场景</th><th>关键参数</th></tr>
@@ -430,7 +460,7 @@
         <div>
           <div class="eyebrow">ACTIVITY &amp; AUDIT</div>
           <h1>操作记录</h1>
-          <p>保留最近 30 天记录，支持筛选、命令/路径脱敏详情与导出。</p>
+          <p>严格仅保留最近 30 天记录（服务启动、每小时后台及查询导出前自动清理），点击详情可展开完整命令与源 IP。</p>
         </div>
         <div class="page-actions">
           <a id="export-audit-csv" class="button secondary" href="/api/audit/export?format=csv">导出 CSV</a>
@@ -482,7 +512,86 @@
         </div>
       </div>
 
-      <div class="settings-grid">
+      <form id="settings-form" class="settings-form-grid">
+        <div class="settings-stack">
+          <div class="panel padded">
+            <h2>审计与 MCP 访问策略</h2>
+            <p class="footnote" style="margin-bottom:14px">控制操作详情脱敏留存与 MCP 鉴权隔离边界。</p>
+            <label class="check-line">
+              <input id="set-audit-details" type="checkbox">
+              记录命令与文件路径详情（自动脱敏）
+              <small>开启后操作记录将保留截断并脱敏后的命令摘要与路径，便于排查 AI 与运维操作。</small>
+            </label>
+            <label class="check-line" style="margin-bottom:0">
+              <input id="set-admin-mcp" type="checkbox">
+              允许管理员密码直接作为 MCP Bearer 令牌
+              <small>建议签发独立 MCP 令牌后关闭此项，以实现最小权限隔离。</small>
+            </label>
+          </div>
+
+          <div class="panel padded">
+            <h2>敏感命令安全防护 (Command Guard)</h2>
+            <p class="footnote" style="margin-bottom:14px">两级防误删 / 磁盘与断网防火墙；WebSSH 交互终端按键流不受影响。</p>
+            <label class="check-line">
+              <input id="set-guard-enabled" type="checkbox">
+              启用敏感命令两级保护
+              <small>L1 毁灭性命令（如 rm -rf /、mkfs、dd 写块设备、Fork 炸弹）始终强制拦截；L2 高危命令将弹窗确认或拦截。</small>
+            </label>
+            <label class="check-line">
+              <input id="set-guard-mcp-block" type="checkbox">
+              默认拦截 AI (MCP) 发起的 L2 高危命令并推送通知
+              <small>开启后 MCP 执行非 /tmp 递归删除、关机、清空防火墙等高危命令将被拒绝并审计；关闭后 L2 仅发告警通知并放行（L1 仍始终拦截）。</small>
+            </label>
+            <label style="margin-bottom:0">自定义拦截规则（每行一条关键词或 <code>/正则/</code>，可选 <code>L1:</code> 或 <code>L2:</code> 前缀，<code>#</code> 开头为注释）
+              <textarea id="set-guard-custom" rows="3" placeholder="# 示例（默认 L2 二次确认，前缀 L1: 为强制拦截）：&#10;DROP DATABASE&#10;L1: /rm\s+.*prod-data/i"></textarea>
+            </label>
+          </div>
+        </div>
+
+        <div class="panel padded" style="height:100%;display:flex;flex-direction:column">
+          <h2>事件通知推送</h2>
+          <p class="footnote" style="margin-bottom:14px">当发生登录、改密、告警、高危命令拦截或后台任务事件时即时推送。</p>
+          <label class="check-line">
+            <input id="set-notify-enabled" type="checkbox">
+            启用事件通知推送
+          </label>
+          <div class="form-grid">
+            <label>通知渠道
+              <select id="set-notify-channel">
+                <option value="generic">通用 Webhook (JSON)</option>
+                <option value="feishu">飞书机器人</option>
+                <option value="dingtalk">钉钉机器人</option>
+                <option value="wecom">企业微信机器人</option>
+                <option value="telegram">Telegram Bot</option>
+              </select>
+            </label>
+            <label id="notify-url-wrap">Webhook 地址
+              <input id="set-notify-url" placeholder="https://...">
+            </label>
+          </div>
+          <div id="notify-tg-wrap" class="form-grid hidden">
+            <label>Telegram Bot Token
+              <input id="set-tg-token" type="password" autocomplete="new-password" placeholder="留空表示保留原 Token">
+            </label>
+            <label>Telegram Chat ID
+              <input id="set-tg-chatid" placeholder="例如 -1001234567890">
+            </label>
+          </div>
+          <div class="field-title" style="margin-top:6px">触发事件范围</div>
+          <div class="toolbar" style="margin-bottom:18px">
+            <label class="target-chip"><input id="set-notify-login" type="checkbox"> 管理员登录</label>
+            <label class="target-chip"><input id="set-notify-pwd" type="checkbox"> 修改密码</label>
+            <label class="target-chip"><input id="set-notify-alert" type="checkbox"> 告警与高危命令拦截</label>
+            <label class="target-chip"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
+          </div>
+          <div class="toolbar" style="margin-top:auto;padding-top:12px;border-top:1px solid var(--line)">
+            <button type="submit" class="button primary">保存全部系统设置</button>
+            <button type="button" id="test-notify-btn" class="button secondary">发送测试通知</button>
+          </div>
+        </div>
+      </form>
+
+      <div class="settings-bottom-grid">
         <div class="panel padded">
           <h2>修改管理员密码</h2>
           <p class="footnote">密码需 8–1024 个非空白 ASCII 字符。修改后会立即使所有旧网页会话失效。</p>
@@ -496,78 +605,8 @@
         </div>
 
         <div class="panel padded">
-          <h2>全局安全与通知推送</h2>
-          <form id="settings-form">
-            <label class="check-line">
-              <input id="set-audit-details" type="checkbox">
-              记录命令与文件路径详情（自动脱敏）
-              <small>开启后操作记录将保留截断并脱敏后的命令摘要与路径，便于排查 AI 与运维操作。</small>
-            </label>
-            <label class="check-line">
-              <input id="set-admin-mcp" type="checkbox">
-              允许管理员密码直接作为 MCP Bearer 令牌
-              <small>建议签发独立 MCP 令牌后关闭此项，以实现最小权限隔离。</small>
-            </label>
-
-            <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
-            <h3 style="margin:0 0 10px;font-size:15px">敏感命令安全防护 (Command Guard)</h3>
-            <label class="check-line">
-              <input id="set-guard-enabled" type="checkbox">
-              启用敏感命令两级保护（防误删 / 磁盘与断网防护）
-              <small>L1 毁灭性命令（如 rm -rf /、mkfs、dd 写块设备、Fork 炸弹）始终强制拦截；L2 高危命令将弹窗确认或拦截。WebSSH 交互终端按键流不受影响。</small>
-            </label>
-            <label class="check-line">
-              <input id="set-guard-mcp-block" type="checkbox">
-              默认拦截 AI (MCP) 发起的 L2 高危命令并推送通知
-              <small>开启后 MCP 执行非 /tmp 递归删除、关机、清空防火墙等高危命令将被拒绝并审计；关闭后 L2 仅发告警通知并放行（L1 仍始终拦截）。</small>
-            </label>
-            <label style="margin-bottom:14px">自定义拦截规则（每行一条关键词或 <code>/正则/</code>，可选 <code>L1:</code> 或 <code>L2:</code> 前缀，<code>#</code> 开头为注释）
-              <textarea id="set-guard-custom" rows="3" placeholder="# 示例（默认 L2 二次确认，前缀 L1: 为强制拦截）：&#10;DROP DATABASE&#10;L1: /rm\s+.*prod-data/i"></textarea>
-            </label>
-
-            <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
-            <label class="check-line">
-              <input id="set-notify-enabled" type="checkbox">
-              启用事件通知推送
-            </label>
-            <div class="form-grid">
-              <label>通知渠道
-                <select id="set-notify-channel">
-                  <option value="generic">通用 Webhook (JSON)</option>
-                  <option value="feishu">飞书机器人</option>
-                  <option value="dingtalk">钉钉机器人</option>
-                  <option value="wecom">企业微信机器人</option>
-                  <option value="telegram">Telegram Bot</option>
-                </select>
-              </label>
-              <label id="notify-url-wrap">Webhook 地址
-                <input id="set-notify-url" placeholder="https://...">
-              </label>
-            </div>
-            <div id="notify-tg-wrap" class="form-grid hidden">
-              <label>Telegram Bot Token
-                <input id="set-tg-token" type="password" autocomplete="new-password" placeholder="留空表示保留原 Token">
-              </label>
-              <label>Telegram Chat ID
-                <input id="set-tg-chatid" placeholder="例如 -1001234567890">
-              </label>
-            </div>
-            <div class="toolbar" style="margin-bottom:14px">
-              <label class="target-chip"><input id="set-notify-login" type="checkbox"> 管理员登录</label>
-              <label class="target-chip"><input id="set-notify-pwd" type="checkbox"> 修改密码</label>
-              <label class="target-chip"><input id="set-notify-alert" type="checkbox"> 告警与高危命令拦截</label>
-              <label class="target-chip"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
-            </div>
-            <div class="toolbar">
-              <button type="submit" class="button primary">保存系统设置</button>
-              <button type="button" id="test-notify-btn" class="button secondary">发送测试通知</button>
-            </div>
-          </form>
-        </div>
-
-        <div class="panel padded">
           <h2>导出加密配置备份</h2>
-          <p class="footnote">使用你指定的口令通过 AES-256-GCM 加密导出所有服务器、凭据、共享私钥与命令片段，用于备份或迁移。</p>
+          <p class="footnote">使用指定口令通过 AES-256-GCM 加密导出所有服务器、凭据、共享私钥、片段与安全策略。</p>
           <form id="backup-export-form">
             <label>备份加密口令（至少 8 位）
               <input id="backup-export-pass" type="password" minlength="8" maxlength="1024" required placeholder="请牢记此口令，恢复时需要">
@@ -578,7 +617,7 @@
 
         <div class="panel padded">
           <h2>恢复加密配置备份</h2>
-          <p class="footnote">导入由 ServerPilot 导出的 `.spbak.json` 加密备份文件，数据会自动用当前实例密钥重新加密存储。</p>
+          <p class="footnote">导入 `.spbak.json` 加密备份文件，数据会自动用当前实例密钥重新加密存储。</p>
           <form id="backup-import-form">
             <label>选择备份文件
               <input id="backup-import-file" type="file" accept=".json,.spbak.json" required>
@@ -611,68 +650,78 @@
       <button type="button" class="close" data-close="server-dialog"></button>
     </div>
     <input type="hidden" name="id">
-    <div class="form-grid">
-      <label>服务器名称 <em>*</em><input name="name" required maxlength="80" placeholder="例如 production-web"></label>
-      <label>标签<input name="tags" placeholder="例如 生产, Web（逗号分隔）"></label>
-      <label>服务器地址 <em>*</em><input name="host" required placeholder="IP 地址或域名"></label>
-      <label>SSH 端口 <em>*</em><input name="port" type="number" min="1" max="65535" value="22" required></label>
-      <label>SSH 用户名 <em>*</em><input name="username" required placeholder="例如 deploy"></label>
-      <label>认证方式 <em>*</em>
-        <select name="authType">
-          <option value="privateKey">SSH 私钥</option>
-          <option value="password">SSH 密码</option>
-        </select>
-      </label>
-    </div>
-
-    <div id="key-fields">
-      <label>选择共享密钥（引用绑定，推荐）
-        <small>选择密钥库中的密钥后，服务器会引用该密钥；后续在“SSH 密钥”页更新/轮换私钥时，本主机将自动生效。</small>
-        <div class="toolbar" style="margin-top:6px">
-          <select id="shared-key-select" name="sharedKeyId" style="flex:1;margin:0"><option value="">不使用密钥库（手动填写本机专用私钥）</option></select>
-          <button type="button" id="goto-keys-page" class="button secondary sm">管理密钥 →</button>
-        </div>
-      </label>
-      <div id="manual-key-fields">
-        <label>SSH 私钥 <em class="new-required">*</em><textarea name="privateKey" rows="3" autocomplete="off" placeholder="粘贴私钥内容，仅在服务器端加密保存"></textarea></label>
-        <label>私钥口令 <small>如有</small><input name="passphrase" type="password" autocomplete="new-password" placeholder="私钥未加密可留空"></label>
+    <div class="form-section">
+      <div class="form-section-title">01 · 基础连接信息</div>
+      <div class="form-grid">
+        <label>服务器名称 <em>*</em><input name="name" required maxlength="80" placeholder="例如 production-web"></label>
+        <label>标签<input name="tags" placeholder="例如 生产, Web（逗号分隔）"></label>
+        <label>服务器地址 <em>*</em><input name="host" required placeholder="IP 地址或域名"></label>
+        <label>SSH 端口 <em>*</em><input name="port" type="number" min="1" max="65535" value="22" required></label>
+        <label>SSH 用户名 <em>*</em><input name="username" required placeholder="例如 deploy"></label>
+        <label>认证方式 <em>*</em>
+          <select name="authType">
+            <option value="privateKey">SSH 私钥</option>
+            <option value="password">SSH 密码</option>
+          </select>
+        </label>
       </div>
     </div>
 
-    <div id="password-fields" class="hidden">
-      <label>SSH 密码 <em class="new-required">*</em><input name="password" type="password" autocomplete="new-password" placeholder="仅在服务器端加密保存"></label>
-    </div>
+    <div class="form-section">
+      <div class="form-section-title">02 · 认证凭据与主机指纹校验</div>
+      <div id="key-fields">
+        <label>选择共享密钥（引用绑定，推荐）
+          <small>选择密钥库中的密钥后，服务器会引用该密钥；后续在“SSH 密钥”页更新/轮换私钥时，本主机将自动生效。</small>
+          <div class="toolbar" style="margin-top:6px">
+            <select id="shared-key-select" name="sharedKeyId" style="flex:1;margin:0"><option value="">不使用密钥库（手动填写本机专用私钥）</option></select>
+            <button type="button" id="goto-keys-page" class="button secondary sm">管理密钥 →</button>
+          </div>
+        </label>
+        <div id="manual-key-fields">
+          <label>SSH 私钥 <em class="new-required">*</em><textarea name="privateKey" rows="3" autocomplete="off" placeholder="粘贴私钥内容，仅在服务器端加密保存"></textarea></label>
+          <label>私钥口令 <small>如有</small><input name="passphrase" type="password" autocomplete="new-password" placeholder="私钥未加密可留空"></label>
+        </div>
+      </div>
 
-    <div class="form-grid">
-      <label>跳板机（Bastion / ProxyJump）
-        <select id="jump-server-select" name="jumpServerId">
-          <option value="">直连（不使用跳板机）</option>
-        </select>
+      <div id="password-fields" class="hidden">
+        <label>SSH 密码 <em class="new-required">*</em><input name="password" type="password" autocomplete="new-password" placeholder="仅在服务器端加密保存"></label>
+      </div>
+
+      <label class="check-line"><input name="tryKeyboard" type="checkbox"> 启用键盘交互认证（2FA / MFA）<small>验证码由环境变量 SERVERPILOT_2FA_CODE 提供。</small></label>
+      <label class="check-line"><input name="useServiceKey" type="checkbox"> 使用服务端 SSH 密钥文件认证<small>密钥路径由 SERVERPILOT_SERVICE_KEY_PATH 配置。</small></label>
+
+      <label style="margin-bottom:8px">SSH 主机 SHA256 指纹 <em>*</em>
+        <input name="hostFingerprint" required placeholder="SHA256:...">
+        <small>点击下方获取候选指纹，通过可信渠道核对无误后填入。</small>
       </label>
-      <label>SSH 连接代理（可选）
-        <input name="proxy" placeholder="socks5://[user:pass@]127.0.0.1:1080">
+      <div class="toolbar" style="margin-bottom:8px">
+        <button type="button" id="probe-host" class="button secondary sm">获取候选指纹</button>
+        <button type="button" id="apply-probe-fp" class="button secondary sm hidden">填入上方输入框</button>
+      </div>
+      <p id="probe-result" class="footnote"></p>
+    </div>
+
+    <div class="form-section">
+      <div class="form-section-title">03 · 网络跳板、代理与路径权限</div>
+      <div class="form-grid">
+        <label>跳板机（Bastion / ProxyJump）
+          <select id="jump-server-select" name="jumpServerId">
+            <option value="">直连（不使用跳板机）</option>
+          </select>
+        </label>
+        <label>SSH 连接代理（可选）
+          <input name="proxy" placeholder="socks5://[user:pass@]127.0.0.1:1080">
+        </label>
+      </div>
+      <p class="footnote" style="margin-top:-8px;margin-bottom:10px">支持 socks5://、socks4://、http:// 代理（含认证凭据，凭据加密存储并脱敏展示）。</p>
+      <label>允许的远端路径（可选，每行一个绝对路径，留空不限制）
+        <textarea name="allowedRemotePaths" rows="2" placeholder="/var/www&#10;/home/deploy"></textarea>
       </label>
+      <label>备注<input name="notes" maxlength="1000" placeholder="可选"></label>
     </div>
-    <p class="footnote" style="margin-top:-8px">支持 socks5://、socks4://、http:// 代理（含认证凭据，凭据加密存储并脱敏展示）。</p>
 
-    <label class="check-line"><input name="tryKeyboard" type="checkbox"> 启用键盘交互认证（2FA / MFA）<small>验证码由环境变量 SERVERPILOT_2FA_CODE 提供。</small></label>
-    <label class="check-line"><input name="useServiceKey" type="checkbox"> 使用服务端 SSH 密钥文件认证<small>密钥路径由 SERVERPILOT_SERVICE_KEY_PATH 配置。</small></label>
-
-    <label>SSH 主机 SHA256 指纹 <em>*</em>
-      <input name="hostFingerprint" required placeholder="SHA256:...">
-      <small>点击下方获取候选指纹，通过可信渠道核对无误后填入。</small>
-    </label>
-    <div class="toolbar" style="margin-bottom:10px">
-      <button type="button" id="probe-host" class="button secondary sm">获取候选指纹</button>
-      <button type="button" id="apply-probe-fp" class="button secondary sm hidden">填入上方输入框</button>
-    </div>
-    <p id="probe-result" class="footnote"></p>
-
-    <label>允许的远端路径（可选，每行一个绝对路径，留空不限制）
-      <textarea name="allowedRemotePaths" rows="2" placeholder="/var/www&#10;/home/deploy"></textarea>
-    </label>
     <details id="asset-details" class="shared-key-manager">
-      <summary>VPS 资产与流量配额（可选，用于探针与到期提醒）</summary>
+      <summary>04 · VPS 资产与流量配额（可选，用于探针与到期提醒）</summary>
       <div class="form-grid">
         <label>服务商<input name="provider" maxlength="80" placeholder="例如 阿里云 / DMIT / 华为云"></label>
         <label>地区 / 节点<input name="region" maxlength="80" placeholder="例如 上海 / 洛杉矶 / LAN"></label>
@@ -694,7 +743,6 @@
         <label>每月流量重置日 (1-31)<input name="trafficResetDay" type="number" min="1" max="31" placeholder="例如 1"></label>
       </div>
     </details>
-    <label>备注<input name="notes" maxlength="1000" placeholder="可选"></label>
     <p id="server-error" class="error"></p>
     <div class="dialog-footer">
       <button type="button" class="button secondary" data-close="server-dialog">取消</button>
@@ -744,11 +792,13 @@
               <button type="button" id="term-paste" class="term-btn" title="粘贴命令到终端（在终端中按 Ctrl+V 可直接粘贴）">粘贴</button>
               <button type="button" id="term-clear" class="term-btn">清屏</button>
               <button type="button" id="term-font-dec" class="term-btn" title="缩小字号">A-</button>
+              <span id="term-font-label" class="term-font-label">14px</span>
               <button type="button" id="term-font-inc" class="term-btn" title="放大字号">A+</button>
             </div>
             <div class="term-bar-right">
               <select id="term-snippet-select" class="term-select"><option value="">插入命令片段…</option></select>
               <button type="button" id="term-send-snippet" class="term-btn">发送</button>
+              <button type="button" id="term-help-btn" class="term-btn" title="终端复制/粘贴快捷键说明">?</button>
             </div>
           </div>
           <div class="term-stage">
@@ -1195,6 +1245,46 @@
   <div class="dialog-footer">
     <button type="button" id="guard-cancel-btn" class="button secondary">取消执行</button>
     <button type="button" id="guard-approve-btn" class="button danger-btn">确认风险并继续执行</button>
+  </div>
+</dialog>
+
+<div id="row-action-menu" class="row-action-menu hidden" role="menu">
+  <button type="button" data-row-menu="operate">打开完整工作台</button>
+  <button type="button" data-row-menu="test">测试 SSH 连接</button>
+  <button type="button" data-row-menu="edit">编辑服务器配置</button>
+  <div class="menu-sep"></div>
+  <button type="button" data-row-menu="delete" class="danger">删除服务器</button>
+</div>
+
+<dialog id="quick-jump-dialog" style="width:min(580px,calc(100vw - 28px))">
+  <div class="dialog-header" style="margin-bottom:10px">
+    <div>
+      <div class="eyebrow">QUICK JUMP</div>
+      <h2>快速跳转主机</h2>
+      <p>输入名称、IP、标签或地区，回车即可直达终端（Esc 关闭）。</p>
+    </div>
+    <button type="button" class="close" data-close="quick-jump-dialog"></button>
+  </div>
+  <input id="quick-jump-input" placeholder="输入主机名、IP、标签搜索…" autocomplete="off">
+  <div id="quick-jump-list" class="quick-jump-list"></div>
+</dialog>
+
+<dialog id="audit-detail-dialog" style="width:min(640px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div>
+      <div class="eyebrow">AUDIT RECORD</div>
+      <h2>操作记录详情</h2>
+    </div>
+    <button type="button" class="close" data-close="audit-detail-dialog"></button>
+  </div>
+  <div id="audit-detail-meta" class="audit-meta-grid"></div>
+  <div class="field-title" style="margin-top:0;display:flex;justify-content:space-between;align-items:center">
+    <span>完整详情（已脱敏）</span>
+    <button type="button" id="copy-audit-detail" class="button secondary sm">复制详情</button>
+  </div>
+  <pre id="audit-detail-text" class="code-block" style="max-height:260px;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  <div class="dialog-footer">
+    <button type="button" class="button secondary" data-close="audit-detail-dialog">关闭</button>
   </div>
 </dialog>
 

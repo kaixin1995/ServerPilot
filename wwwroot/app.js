@@ -15,7 +15,8 @@ const iconPaths = {
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   file: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="14 3 14 9 20 9"/>',
   server: '<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><line x1="7" y1="7" x2="7.01" y2="7"/><line x1="7" y1="17" x2="7.01" y2="17"/>',
-  key: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>'
+  key: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
+  search: '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/>'
 };
 
 function lineIcon(name) {
@@ -34,11 +35,17 @@ for (const [selector, name] of Object.entries({
   '#empty-keys .empty-icon': 'key',
   '#empty-files .empty-icon': 'transfer',
   '#workspace-server-icon': 'server',
+  '#quick-jump-btn .qk-icon': 'search',
   '.hint>span': 'shield'
 })) {
   const el = $(selector);
   if (el) el.innerHTML = lineIcon(name);
 }
+
+$$('[data-metric-icon]').forEach(el => {
+  const k = el.dataset.metricIcon;
+  if (iconPaths[k]) el.innerHTML = lineIcon(k);
+});
 
 $('#refresh-servers').innerHTML = lineIcon('refresh');
 $('#refresh-keys').innerHTML = lineIcon('refresh');
@@ -51,6 +58,9 @@ let sharedKeys = [];
 let snapshots = new Map();
 const collectingSnapshots = new Set();
 let serverViewMode = localStorage.getItem('sp_view_mode') === 'table' ? 'table' : 'cards';
+let serverStatusFilter = 'all';
+let serverTagFilter = '';
+let activeRowMenuServerId = null;
 let currentView = 'servers';
 let probeTimer = null;
 let snippets = [];
@@ -63,6 +73,7 @@ let textIncomplete = false;
 let lastProbeFp = '';
 let parsedImportHosts = [];
 let auditPage = 1, auditPages = 1;
+let lastAuditItems = [];
 
 // WebSSH state
 let xterm = null, fitAddon = null, termWs = null, termResizeObserver = null;
@@ -391,6 +402,29 @@ function barClass(pct) {
   return '';
 }
 
+function updateHeaderClusterStatus(snaps, onlineCount, alertsCount) {
+  const btn = $('#header-cluster-status');
+  if (!btn) return;
+  const txt = btn.querySelector('span');
+  if (!servers.length) {
+    btn.className = 'status';
+    txt.textContent = '服务运行中';
+    return;
+  }
+  if (!snaps.length) {
+    btn.className = 'status';
+    txt.textContent = `${servers.length} 台待采探针`;
+    return;
+  }
+  if (alertsCount > 0) {
+    btn.className = onlineCount === 0 ? 'status danger' : 'status warn';
+    txt.textContent = `${onlineCount}/${servers.length} 在线 · ${alertsCount} 预警`;
+  } else {
+    btn.className = 'status';
+    txt.textContent = `${onlineCount}/${servers.length} 在线`;
+  }
+}
+
 function updateMetrics() {
   $('#nav-count').textContent = servers.length;
 
@@ -405,6 +439,7 @@ function updateMetrics() {
     $('#metric-net').textContent = '—';
     $('#metric-alerts').textContent = String(expiringAlerts);
     $('#metric-alerts').className = expiringAlerts > 0 ? 'danger' : 'ok';
+    updateHeaderClusterStatus([], 0, expiringAlerts);
   } else {
     const onlineSnaps = snaps.filter(x => x.online);
     const online = onlineSnaps.length;
@@ -420,12 +455,13 @@ function updateMetrics() {
 
     const rxRate = onlineSnaps.reduce((a, x) => a + (x.netRxBytesPerSec || 0), 0);
     const txRate = onlineSnaps.reduce((a, x) => a + (x.netTxBytesPerSec || 0), 0);
-    $('#metric-net').textContent = `↓ ${fmtRate(rxRate)} · ↑ ${fmtRate(txRate)}`;
+    $('#metric-net').innerHTML = `<span class="down">↓ ${fmtRate(rxRate)}</span><span class="up">↑ ${fmtRate(txRate)}</span>`;
 
     const resAlerts = snaps.filter(x => !x.online || (x.memPercent ?? 0) >= 85 || (x.diskPercent ?? 0) >= 85).length;
     const alerts = resAlerts + expiringAlerts;
     $('#metric-alerts').textContent = String(alerts);
     $('#metric-alerts').className = alerts > 0 ? 'danger' : 'ok';
+    updateHeaderClusterStatus(snaps, online, alerts);
   }
 
   const activeTokens = tokens.filter(t => !t.revoked && (!t.expiresAt || new Date(t.expiresAt) > new Date())).length;
@@ -585,13 +621,69 @@ function collectMissingSnapshots() {
   if (missing.length) collectSnapshots(missing, { silent: true });
 }
 
+function isServerAlert(s, snap) {
+  const exp = getExpiryInfo(s.expiresAt);
+  if (exp && exp.days <= 7) return true;
+  if (!snap) return false;
+  return !snap.online || (snap.memPercent ?? 0) >= 85 || (snap.diskPercent ?? 0) >= 85 || (snap.failedServices || 0) > 0;
+}
+
+function renderServerFilters() {
+  let onlineCnt = 0, offlineCnt = 0, alertCnt = 0;
+  const tagMap = new Map();
+  for (const s of servers) {
+    const snap = snapshots.get(s.id);
+    if (snap?.online) onlineCnt++;
+    else if (snap && !snap.online) offlineCnt++;
+    if (isServerAlert(s, snap)) alertCnt++;
+    for (const raw of (s.tags || '').split(',')) {
+      const t = raw.trim();
+      if (t) tagMap.set(t, (tagMap.get(t) || 0) + 1);
+    }
+  }
+  $('#cnt-status-all').textContent = servers.length;
+  $('#cnt-status-online').textContent = onlineCnt;
+  $('#cnt-status-offline').textContent = offlineCnt;
+  $('#cnt-status-alert').textContent = alertCnt;
+  $$('[data-srv-status]').forEach(b => b.classList.toggle('active', b.dataset.srvStatus === serverStatusFilter));
+
+  const tags = [...tagMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
+  if (serverTagFilter && !tagMap.has(serverTagFilter)) serverTagFilter = '';
+  $('#server-tag-sep').classList.toggle('hidden', tags.length === 0);
+  $('#server-tag-pills').classList.toggle('hidden', tags.length === 0);
+  $('#server-tag-pills').innerHTML = tags.map(([tag, cnt]) =>
+    `<button type="button" class="filter-pill${serverTagFilter === tag ? ' active' : ''}" data-srv-tag="${escapeHtml(tag)}"># ${escapeHtml(tag)} <b>${cnt}</b></button>`
+  ).join('');
+}
+
 function renderServers() {
+  hideRowActionMenu();
   const q = $('#search').value.trim().toLowerCase();
   const byId = new Map(servers.map(s => [s.id, s.name]));
   const keyById = new Map(sharedKeys.map(k => [k.id, k.name]));
-  const filtered = servers.filter(s => [s.name, s.host, s.tags, s.notes, s.provider, s.region].some(v => (v || '').toLowerCase().includes(q)));
+  renderServerFilters();
+
+  const filtered = servers.filter(s => {
+    const snap = snapshots.get(s.id);
+    if (serverStatusFilter === 'online' && !snap?.online) return false;
+    if (serverStatusFilter === 'offline' && !(snap && !snap.online)) return false;
+    if (serverStatusFilter === 'alert' && !isServerAlert(s, snap)) return false;
+    if (serverTagFilter) {
+      const tagList = (s.tags || '').split(',').map(x => x.trim().toLowerCase());
+      if (!tagList.includes(serverTagFilter.toLowerCase())) return false;
+    }
+    if (!q) return true;
+    return [s.name, s.host, s.tags, s.notes, s.provider, s.region].some(v => (v || '').toLowerCase().includes(q));
+  });
+
   $('#empty-servers').classList.toggle('hidden', servers.length > 0);
   applyViewMode(serverViewMode);
+
+  if (servers.length > 0 && filtered.length === 0) {
+    $('#server-cards').innerHTML = '<div class="empty" style="grid-column:1/-1;padding:34px 20px"><strong>没有匹配当前筛选条件的主机</strong><p style="margin:6px 0 0">尝试清空搜索关键词，或切换回“全部”状态查看。</p></div>';
+    $('#server-rows').innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px">没有匹配当前筛选条件的主机</td></tr>';
+    return;
+  }
 
   $('#server-cards').innerHTML = filtered.map(s => {
     const snap = snapshots.get(s.id);
@@ -603,12 +695,29 @@ function renderServers() {
     const latencyBadge = snap?.online
       ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
       : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : '');
-    const tagsHtml = (s.tags || '').split(',').filter(Boolean).map(t => `<span class="badge">${escapeHtml(t.trim())}</span>`).join('');
+
     const osLine = snap?.online
       ? [snap.osName, snap.uptime ? `运行 ${snap.uptime}` : ''].filter(Boolean).join(' · ')
       : (s.notes || 'SSH 主机');
-    const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
+
+    // Clean low-noise asset metadata line (separated from alert/tag badges)
+    const metaParts = [];
+    const authLabel = sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '独立私钥');
+    metaParts.push(authLabel);
+    if (s.provider || s.region) metaParts.push([s.provider, s.region].filter(Boolean).join(' · '));
+    const cycle = fmtBillingCycle(s.billingCycle);
+    if (s.renewalPrice || cycle) metaParts.push([s.renewalPrice, cycle].filter(Boolean).join('/'));
+    if (s.useServiceKey) metaParts.push('服务端密钥');
+    if (s.proxy) metaParts.push('代理');
+    const assetLineHtml = metaParts.map(x => `<span class="probe-asset-pill">${escapeHtml(x)}</span>`).join('');
+
+    // Semantic badges: expiry alerts, service failures, and custom tags only
+    const exp = getExpiryInfo(s.expiresAt);
+    const expBadge = exp ? `<span class="badge ${exp.cls}" title="到期日: ${escapeHtml(s.expiresAt)}">${escapeHtml(exp.text)}</span>` : '';
+    const tagsHtml = (s.tags || '').split(',').filter(Boolean).map(t => `<span class="badge">${escapeHtml(t.trim())}</span>`).join('');
     const failMeta = snap?.online && snap.failedServices > 0 ? `<span class="badge danger">异常服务 ${snap.failedServices}</span>` : '';
+    const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
+
     return `<article class="probe-card${snap && !snap.online ? ' offline' : ''}">
       <div class="probe-head">
         <div class="probe-head-left">
@@ -624,25 +733,17 @@ function renderServers() {
           <button type="button" class="link-button secondary-action" style="padding:2px 6px;font-size:11px" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>
         </div>
       </div>
-      <div class="probe-badges">
-        ${sharedKeyName ? `<span class="badge blue">密钥: ${escapeHtml(sharedKeyName)}</span>` : `<span class="badge key">${s.authType === 'password' ? '密码' : '独立私钥'}</span>`}
-        ${s.useServiceKey ? '<span class="badge">服务端密钥</span>' : ''}
-        ${s.proxy ? '<span class="badge">代理</span>' : ''}
-        ${renderAssetBadges(s)}
-        ${tagsHtml}
-      </div>
+      <div class="probe-asset-line">${assetLineHtml}</div>
+      ${(expBadge || failMeta || tagsHtml) ? `<div class="probe-badges">${expBadge}${failMeta}${tagsHtml}</div>` : ''}
       <div class="probe-metrics">${renderResBars(snap, s.id)}</div>
       ${renderNetStrip(s, snap)}
       <div class="probe-foot">
-        <div class="probe-meta-line">${dockerMeta}${failMeta}${!dockerMeta && !failMeta && s.notes ? `<span>${escapeHtml(s.notes)}</span>` : ''}</div>
+        <div class="probe-meta-line">${dockerMeta}${!dockerMeta && s.notes ? `<span>${escapeHtml(s.notes)}</span>` : ''}</div>
         <div class="row-actions">
           <button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
           <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
           <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
-          <button class="link-button secondary-action" data-action="operate" data-id="${s.id}">工作台</button>
-          <button class="link-button secondary-action" data-action="test" data-id="${s.id}">测试</button>
-          <button class="link-button secondary-action" data-action="edit" data-id="${s.id}">编辑</button>
-          <button class="link-button danger" data-action="delete" data-id="${s.id}">删除</button>
+          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 删除）">···</button>
         </div>
       </div>
     </article>`;
@@ -684,15 +785,26 @@ function renderServers() {
           <button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
           <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
           <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
-          <button class="link-button secondary-action" data-action="operate" data-id="${s.id}">工作台</button>
-          <button class="link-button secondary-action" data-action="test" data-id="${s.id}">测试</button>
-          <button class="link-button secondary-action" data-action="edit" data-id="${s.id}">编辑</button>
-          <button class="link-button danger" data-action="delete" data-id="${s.id}">删除</button>
+          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>
         </div>
       </td>
     </tr>`;
   }).join('');
 }
+
+$('#server-status-pills').onclick = e => {
+  const b = e.target.closest('[data-srv-status]');
+  if (!b) return;
+  serverStatusFilter = b.dataset.srvStatus;
+  renderServers();
+};
+$('#server-tag-pills').onclick = e => {
+  const b = e.target.closest('[data-srv-tag]');
+  if (!b) return;
+  const tag = b.dataset.srvTag;
+  serverTagFilter = serverTagFilter === tag ? '' : tag;
+  renderServers();
+};
 
 $('#search').oninput = renderServers;
 $('#view-mode-cards').onclick = () => applyViewMode('cards');
@@ -1125,38 +1237,169 @@ $('#toggle-workspace-fullscreen').onclick = e => {
   setTimeout(fitTerminal, 80);
 };
 
-async function handleServerAction(e) {
-  const b = e.target.closest('button');
-  if (!b) return;
-  const s = servers.find(x => x.id === b.dataset.id);
-  if (!s) return;
+function hideRowActionMenu() {
+  activeRowMenuServerId = null;
+  $('#row-action-menu')?.classList.add('hidden');
+}
+
+function showRowActionMenu(btn, serverId) {
+  const menu = $('#row-action-menu');
+  if (activeRowMenuServerId === serverId && !menu.classList.contains('hidden')) {
+    hideRowActionMenu();
+    return;
+  }
+  activeRowMenuServerId = serverId;
+  menu.classList.remove('hidden');
+  const bRect = btn.getBoundingClientRect();
+  const mRect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(bRect.right - mRect.width, window.innerWidth - mRect.width - 8));
+  const fitsBelow = bRect.bottom + 6 + mRect.height <= window.innerHeight - 8;
+  const top = fitsBelow ? bRect.bottom + 6 : Math.max(8, bRect.top - mRect.height - 6);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+}
+
+async function runServerAction(s, action, btn = null) {
+  if (!s || !action) return;
   try {
-    if (b.dataset.action === 'snapshot') await collectSnapshots([s.id]);
-    if (b.dataset.action === 'direct') openDirectDialog(s);
-    if (b.dataset.action === 'edit') editServer(s);
-    if (b.dataset.action === 'terminal') openWorkspace(s, 'terminal');
-    if (b.dataset.action === 'sftp') { currentSftpPath = s.allowedRemotePaths.split('\n').filter(Boolean)[0] || '/'; openWorkspace(s, 'sftp'); }
-    if (b.dataset.action === 'operate') openWorkspace(s, 'command');
-    if (b.dataset.action === 'test') {
-      b.disabled = true;
+    if (action === 'snapshot') await collectSnapshots([s.id]);
+    if (action === 'direct') openDirectDialog(s);
+    if (action === 'edit') editServer(s);
+    if (action === 'terminal') openWorkspace(s, 'terminal');
+    if (action === 'sftp') { currentSftpPath = (s.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || '/'; openWorkspace(s, 'sftp'); }
+    if (action === 'operate') openWorkspace(s, 'command');
+    if (action === 'test') {
+      if (btn) btn.disabled = true;
       const r = await api(`/api/servers/${s.id}/test`, { method: 'POST' });
       toast(`连接成功，延迟 ${r.latencyMs}ms，主机指纹匹配`);
     }
-    if (b.dataset.action === 'delete' && confirm(`确认删除服务器「${s.name}」？此操作不会影响远端主机。`)) {
+    if (action === 'delete' && confirm(`确认删除服务器「${s.name}」？此操作不会影响远端主机。`)) {
       await api(`/api/servers/${s.id}`, { method: 'DELETE' });
       snapshots.delete(s.id);
       await Promise.all([loadServers(), loadSharedKeys()]);
       toast('服务器已删除');
     }
   } catch (err) { toast(err.message); }
-  finally { b.disabled = false; }
+  finally { if (btn) btn.disabled = false; }
+}
+
+function handleServerAction(e) {
+  const moreBtn = e.target.closest('button[data-row-more]');
+  if (moreBtn) {
+    e.stopPropagation();
+    showRowActionMenu(moreBtn, moreBtn.dataset.rowMore);
+    return;
+  }
+  const b = e.target.closest('button[data-action]');
+  if (!b) return;
+  const s = servers.find(x => x.id === b.dataset.id);
+  runServerAction(s, b.dataset.action, b);
 }
 
 $('#server-rows').onclick = handleServerAction;
 $('#server-cards').onclick = handleServerAction;
+$('#row-action-menu').onclick = e => {
+  const btn = e.target.closest('[data-row-menu]');
+  if (!btn) return;
+  const s = servers.find(x => x.id === activeRowMenuServerId);
+  const action = btn.dataset.rowMenu;
+  hideRowActionMenu();
+  runServerAction(s, action);
+};
+document.addEventListener('pointerdown', e => {
+  const menu = $('#row-action-menu');
+  if (menu && !menu.classList.contains('hidden') && !menu.contains(e.target) && !e.target.closest('[data-row-more]')) {
+    hideRowActionMenu();
+  }
+});
+window.addEventListener('resize', hideRowActionMenu);
+window.addEventListener('scroll', hideRowActionMenu, true);
+$('#header-cluster-status').onclick = () => navigateTo('servers');
+
+// --- Quick Jump Palette (Ctrl+K) ---
+function renderQuickJumpList(query = '') {
+  const q = query.trim().toLowerCase();
+  const list = servers.filter(s => !q || [s.name, s.host, s.tags, s.provider, s.region].some(v => (v || '').toLowerCase().includes(q)));
+  if (!list.length) {
+    $('#quick-jump-list').innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px">未匹配到任何主机</div>';
+    return;
+  }
+  $('#quick-jump-list').innerHTML = list.map((s, idx) => {
+    const snap = snapshots.get(s.id);
+    const statusDot = snap ? (snap.online ? '<span class="badge ok">在线</span>' : '<span class="badge danger">离线</span>') : '';
+    return `<div class="quick-jump-item${idx === 0 ? ' active' : ''}" data-qj-id="${s.id}">
+      <div style="min-width:0">
+        <div class="server-name">${escapeHtml(s.name)} ${statusDot}</div>
+        <div class="server-sub mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}${s.region ? ' · ' + escapeHtml(s.region) : ''}</div>
+      </div>
+      <div class="quick-jump-actions">
+        <button type="button" class="button primary sm" data-qj-act="terminal" data-qj-id="${s.id}">终端</button>
+        <button type="button" class="button secondary sm" data-qj-act="sftp" data-qj-id="${s.id}">文件</button>
+        <button type="button" class="button secondary sm" data-qj-act="direct" data-qj-id="${s.id}">直连</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function openQuickJump() {
+  if ($('#app').classList.contains('hidden')) return;
+  const dlg = $('#quick-jump-dialog');
+  $('#quick-jump-input').value = '';
+  renderQuickJumpList('');
+  dlg.showModal();
+  $('#quick-jump-input').focus();
+}
+
+$('#quick-jump-btn').onclick = openQuickJump;
+$('#quick-jump-input').oninput = e => renderQuickJumpList(e.target.value);
+$('#quick-jump-input').addEventListener('keydown', e => {
+  const items = $$('#quick-jump-list .quick-jump-item');
+  if (!items.length) return;
+  let curIdx = items.findIndex(el => el.classList.contains('active'));
+  if (curIdx < 0) curIdx = 0;
+
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    items[curIdx]?.classList.remove('active');
+    const nextIdx = e.key === 'ArrowDown' ? (curIdx + 1) % items.length : (curIdx - 1 + items.length) % items.length;
+    items[nextIdx].classList.add('active');
+    items[nextIdx].scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const target = items[curIdx] || items[0];
+    if (target) {
+      const s = servers.find(x => x.id === target.dataset.qjId);
+      $('#quick-jump-dialog').close();
+      runServerAction(s, 'terminal');
+    }
+  }
+});
+$('#quick-jump-list').onclick = e => {
+  const btn = e.target.closest('[data-qj-act]');
+  const row = e.target.closest('.quick-jump-item');
+  const id = btn?.dataset.qjId || row?.dataset.qjId;
+  const action = btn?.dataset.qjAct || 'terminal';
+  if (!id) return;
+  const s = servers.find(x => x.id === id);
+  $('#quick-jump-dialog').close();
+  runServerAction(s, action);
+};
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || '').toLowerCase() === 'k') {
+    if ($('#app').classList.contains('hidden')) return;
+    const openDlgs = document.querySelectorAll('dialog[open]');
+    if (openDlgs.length && openDlgs[0].id !== 'quick-jump-dialog') return;
+    e.preventDefault();
+    if ($('#quick-jump-dialog').open) $('#quick-jump-dialog').close();
+    else openQuickJump();
+  }
+});
 
 // --- WebSSH Terminal (xterm.js + WebSocket) ---
-let termFontSize = 14;
+let termFontSize = Math.min(20, Math.max(11, Number(localStorage.getItem('sp_term_font_size')) || 14));
+if ($('#term-font-label')) $('#term-font-label').textContent = termFontSize + 'px';
 
 function setTermStatus(text, cls = '') {
   const el = $('#term-status');
@@ -1416,11 +1659,19 @@ $('#term-reconnect').onclick = connectTerminal;
 $('#term-clear').onclick = () => xterm?.clear();
 $('#term-font-dec').onclick = () => {
   termFontSize = Math.max(11, termFontSize - 1);
+  localStorage.setItem('sp_term_font_size', String(termFontSize));
+  $('#term-font-label').textContent = termFontSize + 'px';
   if (xterm) { xterm.options.fontSize = termFontSize; fitTerminal(); }
 };
 $('#term-font-inc').onclick = () => {
   termFontSize = Math.min(20, termFontSize + 1);
+  localStorage.setItem('sp_term_font_size', String(termFontSize));
+  $('#term-font-label').textContent = termFontSize + 'px';
   if (xterm) { xterm.options.fontSize = termFontSize; fitTerminal(); }
+};
+$('#term-help-btn').onclick = () => {
+  toast('复制：划选后按 Ctrl+C / 右键；粘贴：Ctrl+V 或点“粘贴”；中断：未选中按 Ctrl+C');
+  xterm?.focus();
 };
 $('#term-send-snippet').onclick = () => {
   const cmd = $('#term-snippet-select').value;
@@ -2243,8 +2494,9 @@ async function loadAudit(page = auditPage) {
     const res = await api('/api/audit?' + params.toString());
     auditPage = res.page;
     auditPages = res.totalPages;
+    lastAuditItems = res.items || [];
     $('#empty-audit').classList.toggle('hidden', res.total > 0);
-    $('#audit-rows').innerHTML = res.items.map(r => {
+    $('#audit-rows').innerHTML = lastAuditItems.map((r, idx) => {
       const badgeCls = r.result === 'success' ? 'ok' : (r.result === 'blocked' ? 'warn' : 'danger');
       const badgeText = r.result === 'success' ? '成功' : (r.result === 'blocked' ? '已拦截' : '失败');
       return `<tr>
@@ -2253,7 +2505,7 @@ async function loadAudit(page = auditPage) {
       <td>${escapeHtml(r.server)}</td>
       <td class="mono" style="font-size:12px">${escapeHtml(r.action)}</td>
       <td style="white-space:nowrap;font-size:12px">${r.durationMs != null ? r.durationMs + 'ms' : '—'}${r.exitCode != null ? ' · rc=' + r.exitCode : ''}</td>
-      <td class="audit-detail-cell" title="${escapeHtml(r.detail || '')}">${escapeHtml(r.detail || '—')}</td>
+      <td><button type="button" class="audit-detail-btn" data-audit-idx="${idx}" title="点击查看完整记录详情"><span>${escapeHtml(r.detail || '—')}</span></button></td>
       <td><span class="badge ${badgeCls}">${badgeText}</span></td>
     </tr>`;
     }).join('');
@@ -2262,6 +2514,22 @@ async function loadAudit(page = auditPage) {
     $('#audit-next').disabled = auditPage >= auditPages;
   } catch (e) { toast(e.message); }
 }
+
+$('#audit-rows').onclick = e => {
+  const btn = e.target.closest('[data-audit-idx]');
+  if (!btn) return;
+  const r = lastAuditItems[Number(btn.dataset.auditIdx)];
+  if (!r) return;
+  const resText = r.result === 'success' ? '成功' : (r.result === 'blocked' ? '已拦截' : '失败');
+  $('#audit-detail-meta').innerHTML = `
+    <div class="audit-meta-item"><small>时间</small><strong>${escapeHtml(fmtDate(r.at))}</strong></div>
+    <div class="audit-meta-item"><small>来源 / 客户端 IP</small><strong>${escapeHtml(r.actor)}${r.clientIp ? ' · ' + escapeHtml(r.clientIp) : ''}</strong></div>
+    <div class="audit-meta-item"><small>服务器与操作</small><strong class="mono">${escapeHtml(r.server)} · ${escapeHtml(r.action)}</strong></div>
+    <div class="audit-meta-item"><small>执行结果 / 耗时</small><strong>${resText}${r.durationMs != null ? ' · ' + r.durationMs + 'ms' : ''}${r.exitCode != null ? ' · rc=' + r.exitCode : ''}</strong></div>`;
+  $('#audit-detail-text').textContent = r.detail || '（无详细命令或路径记录；可在“安全与设置”中开启详情记录）';
+  $('#audit-detail-dialog').showModal();
+};
+$('#copy-audit-detail').onclick = () => copyText($('#audit-detail-text').textContent, '已复制详情');
 
 $('#audit-prev').onclick = () => loadAudit(auditPage - 1);
 $('#audit-next').onclick = () => loadAudit(auditPage + 1);
