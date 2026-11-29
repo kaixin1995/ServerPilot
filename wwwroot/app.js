@@ -677,6 +677,7 @@ function renderServers() {
   });
 
   $('#empty-servers').classList.toggle('hidden', servers.length > 0);
+  $('#server-filter-strip')?.classList.toggle('hidden', servers.length === 0);
   applyViewMode(serverViewMode);
 
   if (servers.length > 0 && filtered.length === 0) {

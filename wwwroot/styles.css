@@ -905,7 +905,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--primary); outli
 }
 
 /* Reorganized Security & Settings Layout */
-.settings-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; margin-bottom: 20px; }
+.settings-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: stretch; margin-bottom: 20px; }
 .settings-stack { display: flex; flex-direction: column; gap: 20px; }
 .settings-form-grid .panel, .settings-bottom-grid .panel { margin-bottom: 0; }
 .settings-bottom-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; align-items: stretch; }
