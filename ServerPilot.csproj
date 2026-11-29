@@ -9,9 +9,9 @@
     <FileVersion>1.0.0.1</FileVersion>
   </PropertyGroup>
   <ItemGroup>
-    <Content Remove="data\**;harness\**;testdata\**" />
-    <None Remove="data\**;harness\**;testdata\**" />
-    <Compile Remove="data\**;harness\**;testdata\**" />
+    <Content Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**" />
+    <None Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**" />
+    <Compile Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.21" />

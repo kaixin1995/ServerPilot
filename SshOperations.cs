@@ -1364,8 +1364,8 @@ public sealed class SshOperations : IDisposable
 
             var joined = string.Join(' ', relNames.Select(ShellQuote));
             var cmd = fmt == "zip"
-                ? $"command -v zip >/dev/null 2>&1 || {{ echo '远端未安装 zip 命令'; exit 1; }}; cd {ShellQuote(baseDir)} && zip -rq {ShellQuote(normOut)} {joined} 2>&1"
-                : $"tar -czf {ShellQuote(normOut)} -C {ShellQuote(baseDir)} {joined} 2>&1";
+                ? $"command -v zip >/dev/null 2>&1 || {{ echo '远端未安装 zip 命令'; exit 1; }}; cd {ShellQuote(baseDir)} && zip -rq {ShellQuote(normOut)} -- {joined} 2>&1"
+                : $"tar -czf {ShellQuote(normOut)} -C {ShellQuote(baseDir)} -- {joined} 2>&1";
             var res = await ExecuteCoreAsync(s, cmd, 300, ct);
             if (res.ExitCode != 0)
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(res.Stdout) ? "打包压缩失败。" : res.Stdout.Trim());

@@ -171,7 +171,9 @@
     const host = $('#ws-prompt-fields');
     host.innerHTML = fields.map((f, idx) => `
       <label style="margin-bottom:10px">${C().escapeHtml(f.label)}
-        <input data-prompt-idx="${idx}" value="${C().escapeHtml(f.value ?? '')}" placeholder="${C().escapeHtml(f.placeholder ?? '')}" ${f.required === false ? '' : 'required'}>
+        ${f.multiline
+          ? `<textarea data-prompt-idx="${idx}" rows="4" placeholder="${C().escapeHtml(f.placeholder ?? '')}" ${f.required === false ? '' : 'required'}>${C().escapeHtml(f.value ?? '')}</textarea>`
+          : `<input data-prompt-idx="${idx}" value="${C().escapeHtml(f.value ?? '')}" placeholder="${C().escapeHtml(f.placeholder ?? '')}" ${f.required === false ? '' : 'required'}>`}
       </label>`).join('');
 
     return new Promise(resolve => {
@@ -195,7 +197,7 @@
         done(vals);
       };
       dlg.showModal();
-      setTimeout(() => host.querySelector('input')?.focus(), 20);
+      setTimeout(() => host.querySelector('input, textarea')?.focus(), 20);
     });
   }
 
@@ -236,33 +238,40 @@
     refitActiveTab();
   }
 
-  function applyLayoutPreset(preset) {
-    layout.preset = preset;
-    saveLayout();
-    $$('#ws-preset-group button').forEach(b => b.classList.toggle('active', b.dataset.preset === preset));
-
-    const tab = getActiveTab();
+  function syncSideVisibility(tab) {
+    $$('#ws-preset-group button').forEach(b => b.classList.toggle('active', b.dataset.preset === layout.preset));
     const splitBody = $('#ws-split-body');
     const sideCol = $('#ws-side-col');
     if (!splitBody || !sideCol) return;
 
+    const showSide = layout.preset === 'term-sftp' || layout.preset === 'full';
+    splitBody.classList.toggle('hide-side', !showSide);
+    if (showSide) {
+      sideCol.style.width = `${layout.sideRatio}%`;
+      sideCol.style.flexBasis = `${layout.sideRatio}%`;
+      const activeSide = tab ? tab.sideTab : layout.sideTab;
+      $$('#ws-side-tabs button').forEach(b => b.classList.toggle('active', b.dataset.side === activeSide));
+      $('#ws-side-files')?.classList.toggle('hidden', activeSide !== 'files');
+      $('#ws-side-monitor')?.classList.toggle('hidden', activeSide !== 'monitor');
+    }
+  }
+
+  function applyLayoutPreset(preset) {
+    layout.preset = preset;
+    saveLayout();
+    const tab = getActiveTab();
     if (preset === 'term') {
-      splitBody.classList.add('hide-side');
       if (tab && tab.splitMode !== 'none') setTabSplit(tab, 'none');
     } else if (preset === 'dual-term') {
-      splitBody.classList.add('hide-side');
       if (tab && tab.splitMode === 'none') setTabSplit(tab, 'vertical');
     } else if (preset === 'term-sftp') {
-      splitBody.classList.remove('hide-side');
-      sideCol.style.width = `${layout.sideRatio}%`;
-      sideCol.style.flexBasis = `${layout.sideRatio}%`;
-      if (tab) switchSideTab(tab, 'files');
+      if (tab) { tab.sideTab = 'files'; layout.sideTab = 'files'; saveLayout(); }
     } else if (preset === 'full') {
-      splitBody.classList.remove('hide-side');
-      sideCol.style.width = `${layout.sideRatio}%`;
-      sideCol.style.flexBasis = `${layout.sideRatio}%`;
-      if (tab) switchSideTab(tab, 'monitor');
+      if (tab) { tab.sideTab = 'monitor'; layout.sideTab = 'monitor'; saveLayout(); }
     }
+    syncSideVisibility(tab);
+    if (tab && preset === 'term-sftp' && !tab.sftpLoaded) loadSftpDir(tab, tab.sftpPath);
+    if (tab && preset === 'full') { renderMonitor(tab); refreshMonitorOnce(tab, false); }
     refitActiveTab();
   }
 
@@ -359,6 +368,7 @@
       connectWanted: false,
       inReplay: false,
       altScreen: false,
+      hadOutput: false,
       escCarry: '',
       cwd: '',
       status: 'idle', // idle | connecting | live | detached | error | closed
@@ -485,9 +495,13 @@
           C().copyText(term.getSelection(), '已复制选中文本');
           return false;
         }
-        if ((ev.ctrlKey || ev.metaKey) && (k === 'v')) {
+        if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && k === 'v') {
           ev.preventDefault();
           pasteClipboardToPane(pane);
+          return false;
+        }
+        if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && k === 'v') {
+          // Stop xterm from emitting ^V while allowing native browser paste event (works over plain HTTP too)
           return false;
         }
         return true;
@@ -534,6 +548,7 @@
 
   function writeToPane(pane, text) {
     if (!text) return;
+    pane.hadOutput = true;
     if (pane.opened && pane.term) {
       pane.term.write(text);
     } else {
@@ -547,17 +562,31 @@
     pane.ws.send(textEncoder.encode(str));
   }
 
+  function pasteToPane(pane, txt) {
+    if (!pane || !txt || pane.ws?.readyState !== WebSocket.OPEN) return C().toast('终端尚未连接');
+    if (pane.term?.paste) pane.term.paste(txt);
+    else sendRawToPane(pane, txt);
+    pane.term?.focus();
+  }
+
   async function pasteClipboardToPane(pane) {
+    if (!pane || pane.ws?.readyState !== WebSocket.OPEN) return C().toast('终端尚未连接');
     try {
-      if (navigator.clipboard && window.isSecureContext) {
+      if (navigator.clipboard?.readText && window.isSecureContext) {
         const txt = await navigator.clipboard.readText();
-        if (txt) sendRawToPane(pane, txt);
+        if (txt) pasteToPane(pane, txt);
         else C().toast('剪贴板为空');
         pane.term?.focus();
         return;
       }
     } catch {}
-    C().toast('当前浏览器环境限制剪贴板读取，请使用页面下方命令栏粘贴或 Shift+Insert');
+    const vals = await openPrompt({
+      title: '粘贴文本到终端',
+      desc: '当前浏览环境不支持静默读取剪贴板，请按 Ctrl+V 或右键粘贴到下方确认发送：',
+      fields: [{ label: '待发送内容', value: '', placeholder: '在此粘贴文本或命令…', multiline: true }]
+    });
+    if (vals?.[0]) pasteToPane(pane, vals[0]);
+    else pane.term?.focus();
   }
 
   function applyVKeyMods(data) {
@@ -630,6 +659,8 @@
             if (msg.resumed) {
               pane.inReplay = true;
               pane.term?.reset();
+            } else if (pane.hadOutput) {
+              writeToPane(pane, '\r\n\x1b[2m─── 原后台会话已结束，已建立新 Shell ───\x1b[0m\r\n');
             }
             saveTabsState();
             refreshSuspendedSessions(true);
@@ -691,8 +722,29 @@
   }
 
   // --- Tabs Management ---
-  function createTab(server, { initialCwd = null, mode = 'terminal', sessionIdA = null, sessionIdB = null, title = null, activate = true } = {}) {
+  function closePaneConnection(pane, suspend = false) {
+    if (!pane) return;
+    if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+      try {
+        pane.ws.onclose = null;
+        pane.ws.send(JSON.stringify({ type: suspend ? 'suspend' : 'close' }));
+        pane.ws.close(1000, suspend ? 'Suspended' : 'Closed');
+      } catch {}
+    } else if (!suspend && pane.sessionId) {
+      C().api(`/api/terminal-sessions/${pane.sessionId}`, { method: 'DELETE' }).catch(() => {});
+    }
+    pane.ws = null;
+    if (!suspend) {
+      pane.sessionId = null;
+      pane.connectWanted = false;
+      pane.status = 'idle';
+      pane.statusText = '未连接';
+    }
+  }
+
+  function createTab(server, { initialCwd = null, mode = 'terminal', sessionIdA = null, sessionIdB = null, splitMode = null, title = null, activate = true } = {}) {
     const startPath = initialCwd || (server.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || '/';
+    const resolvedSplit = splitMode || (sessionIdB ? 'vertical' : 'none');
     const tab = {
       id: uid(),
       serverId: server.id,
@@ -702,8 +754,10 @@
       sftpPath: startPath,
       sftpEntries: [],
       sftpSelected: new Set(),
+      sftpLoaded: false,
+      sftpLoadingPath: null,
       sideTab: mode === 'sftp' ? 'files' : (mode === 'monitor' ? 'monitor' : layout.sideTab),
-      splitMode: 'none',
+      splitMode: resolvedSplit,
       splitRatio: 50,
       activePane: 'a',
       panes: {},
@@ -718,6 +772,8 @@
     };
     tab.panes.a = createPaneState(tab, 'a');
     tab.panes.b = createPaneState(tab, 'b');
+    tab.panes.a.sessionId = sessionIdA || null;
+    tab.panes.b.sessionId = sessionIdB || null;
     tabs.push(tab);
 
     if (mode === 'sftp' && (layout.preset === 'term' || layout.preset === 'dual-term')) {
@@ -726,15 +782,8 @@
     }
 
     if (activate) activateTab(tab.id);
-    openPaneWebSocket(tab, tab.panes.a, sessionIdA);
-    if (sessionIdB) {
-      setTabSplit(tab, 'vertical');
-      openPaneWebSocket(tab, tab.panes.b, sessionIdB);
-    }
-    if (mode === 'sftp') {
-      switchSideTab(tab, 'files');
-      loadSftpDir(tab, startPath);
-    }
+    openPaneWebSocket(tab, tab.panes.a, tab.panes.a.sessionId);
+    if (resolvedSplit !== 'none') openPaneWebSocket(tab, tab.panes.b, tab.panes.b.sessionId);
     updateCounts();
     saveTabsState();
     return tab;
@@ -770,25 +819,20 @@
     applySplitRatio(tab);
     focusPane(tab, tab.activePane, { skipTermFocus: true });
     renderPaneStatusBar(tab);
-    applyLayoutPreset(layout.preset);
+    syncSideVisibility(tab);
 
-    const activePane = getActivePane(tab);
-    if (activePane.ws || activePane.status === 'live') hidePaneOverlay(tab, tab.panes.a);
-    else if (activePane.status === 'error' || activePane.status === 'closed' || activePane.status === 'detached') {
-      showPaneOverlay(tab, activePane, activePane.statusText);
-    }
-    hidePaneOverlay(tab, tab.panes[tab.activePane === 'a' ? 'b' : 'a']);
-    if (tab.panes.a.status !== 'live' && tab.panes.a.status !== 'busy' && tab.panes.a.status !== 'idle') {
-      showPaneOverlay(tab, tab.panes.a, tab.panes.a.statusText);
-    }
-    if (tab.splitMode !== 'none' && tab.panes.b.status !== 'live' && tab.panes.b.status !== 'busy' && tab.panes.b.status !== 'idle') {
-      showPaneOverlay(tab, tab.panes.b, tab.panes.b.statusText);
+    for (const slot of ['a', 'b']) {
+      const p = tab.panes[slot];
+      const dead = p.status === 'error' || p.status === 'closed' || p.status === 'detached';
+      if (dead && (slot === 'a' || tab.splitMode !== 'none')) showPaneOverlay(tab, p, p.statusText);
+      else hidePaneOverlay(tab, p);
     }
 
-    if (tab.sideTab === 'files' && layout.preset !== 'term' && layout.preset !== 'dual-term') {
-      if (tab.sftpEntries.length === 0) loadSftpDir(tab, tab.sftpPath);
+    const sideVisible = layout.preset === 'term-sftp' || layout.preset === 'full';
+    if (sideVisible && tab.sideTab === 'files') {
+      if (!tab.sftpLoaded) loadSftpDir(tab, tab.sftpPath);
       else renderSftpTable(tab);
-    } else if (tab.sideTab === 'monitor') {
+    } else if (sideVisible && tab.sideTab === 'monitor') {
       renderMonitor(tab);
       refreshMonitorOnce(tab, false);
     }
@@ -813,6 +857,8 @@
       openPaneWebSocket(tab, tab.panes.b, tab.panes.b.sessionId);
     }
     if (mode === 'none') {
+      closePaneConnection(tab.panes.b, false);
+      hidePaneOverlay(tab, tab.panes.b);
       tab.activePane = 'a';
       focusPane(tab, 'a');
     }
@@ -835,11 +881,16 @@
 
   function focusPane(tab, slot, { skipTermFocus = false } = {}) {
     tab.activePane = slot;
+    const p = tab.panes[slot];
+    if (p?.cwd) tab.cwd = p.cwd;
     if (tab.id === activeTabId) {
       $('#ws-pane-a')?.classList.toggle('active-pane', slot === 'a');
       $('#ws-pane-b')?.classList.toggle('active-pane', slot === 'b');
       renderPaneStatusBar(tab);
-      if (!skipTermFocus) tab.panes[slot]?.term?.focus();
+      if (p?.cwd && tab.syncCwd && tab.sideTab === 'files' && layout.preset !== 'term' && layout.preset !== 'dual-term' && tab.sftpPath !== p.cwd) {
+        loadSftpDir(tab, p.cwd, { silent: true });
+      }
+      if (!skipTermFocus) p?.term?.focus();
     }
   }
 
@@ -866,15 +917,7 @@
     clearTimeout(tab.cwdSyncTimer);
     for (const slot of ['a', 'b']) {
       const p = tab.panes[slot];
-      if (p.ws && p.ws.readyState === WebSocket.OPEN) {
-        try {
-          p.ws.onclose = null;
-          p.ws.send(JSON.stringify({ type: suspend ? 'suspend' : 'close' }));
-          p.ws.close(1000, suspend ? 'Suspended' : 'Closed');
-        } catch {}
-      } else if (!suspend && p.sessionId) {
-        C().api(`/api/terminal-sessions/${p.sessionId}`, { method: 'DELETE' }).catch(() => {});
-      }
+      closePaneConnection(p, suspend);
       p.resizeObserver?.disconnect();
       p.term?.dispose();
       p.box.remove();
@@ -967,14 +1010,15 @@
   function copyTroubleshootContext(tab, pane) {
     const srv = C().getServers().find(s => s.id === tab.serverId);
     const buf = pane.term?.buffer?.active;
-    const lines = [];
+    const tailLines = [];
     if (buf) {
-      const start = Math.max(0, buf.length - 40);
-      for (let i = start; i < buf.length; i++) {
+      let i = buf.length - 1;
+      while (i >= 0 && !(buf.getLine(i)?.translateToString(true) || '').trim()) i--;
+      for (; i >= 0 && tailLines.length < 40; i--) {
         const line = buf.getLine(i)?.translateToString(true);
-        if (line !== undefined) lines.push(line);
+        if (line !== undefined) tailLines.push(line);
       }
-      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      tailLines.reverse();
     }
     const md = [
       `### 主机排错上下文`,
@@ -983,7 +1027,7 @@
       `- 连接状态：${pane.statusText}`,
       ``,
       '```text',
-      lines.slice(-40).join('\n') || '(当前缓冲区为空)',
+      tailLines.join('\n') || '(当前缓冲区为空)',
       '```'
     ].join('\n');
     C().copyText(md, '已复制主机/目录与最近 40 行排错上下文');
@@ -993,12 +1037,11 @@
   function switchSideTab(tab, side) {
     tab.sideTab = side;
     layout.sideTab = side;
+    layout.preset = side === 'monitor' ? 'full' : 'term-sftp';
     saveLayout();
-    $$('#ws-side-tabs button').forEach(b => b.classList.toggle('active', b.dataset.side === side));
-    $('#ws-side-files')?.classList.toggle('hidden', side !== 'files');
-    $('#ws-side-monitor')?.classList.toggle('hidden', side !== 'monitor');
+    syncSideVisibility(tab);
     if (side === 'files') {
-      if (!tab.sftpEntries.length) loadSftpDir(tab, tab.sftpPath);
+      if (!tab.sftpLoaded) loadSftpDir(tab, tab.sftpPath);
       else renderSftpTable(tab);
       syncEditorHostToTab(tab);
     } else {
@@ -1009,6 +1052,8 @@
 
   async function loadSftpDir(tab, path, { silent = false } = {}) {
     const targetPath = normalizePath(path || tab.sftpPath || '/');
+    if (tab.sftpLoadingPath === targetPath) return;
+    tab.sftpLoadingPath = targetPath;
     try {
       const res = await C().api(`/api/servers/${tab.serverId}/sftp/list`, {
         method: 'POST',
@@ -1017,10 +1062,13 @@
       tab.sftpPath = res.path || targetPath;
       tab.sftpEntries = res.entries || [];
       tab.sftpSelected.clear();
+      tab.sftpLoaded = true;
       if (tab.id === activeTabId) renderSftpTable(tab);
       saveTabsState();
     } catch (err) {
       if (!silent) C().toast(err.message);
+    } finally {
+      if (tab.sftpLoadingPath === targetPath) tab.sftpLoadingPath = null;
     }
   }
 
@@ -1673,14 +1721,16 @@
       const rec = suspendedSessions.find(x => x.sessionId === sid);
       if (!sid || !rec) return;
       if (b.dataset.sact === 'kill') {
-        await C().api(`/api/terminal-sessions/${sid}`, { method: 'DELETE' });
-        for (const t of tabs) {
-          if (t.panes.a.sessionId === sid) { t.panes.a.sessionId = null; t.panes.a.connectWanted = false; }
-          if (t.panes.b.sessionId === sid) { t.panes.b.sessionId = null; t.panes.b.connectWanted = false; }
-        }
-        saveTabsState();
-        await refreshSuspendedSessions();
-        C().toast('已彻底销毁后台会话');
+        try {
+          await C().api(`/api/terminal-sessions/${sid}`, { method: 'DELETE' });
+          for (const t of tabs) {
+            if (t.panes.a.sessionId === sid) { t.panes.a.sessionId = null; t.panes.a.connectWanted = false; }
+            if (t.panes.b.sessionId === sid) { t.panes.b.sessionId = null; t.panes.b.connectWanted = false; }
+          }
+          saveTabsState();
+          await refreshSuspendedSessions();
+          C().toast('已彻底销毁后台会话');
+        } catch (err) { C().toast(err.message); }
       } else if (b.dataset.sact === 'attach') {
         const srv = C().getServers().find(s => s.id === rec.serverId);
         if (!srv) return C().toast('对应服务器记录已不存在');
@@ -1855,8 +1905,10 @@
       if (!res?.[0]) return;
       const name = res[0].trim();
       const full = t.sftpPath === '/' ? '/' + name : t.sftpPath + '/' + name;
-      await C().api(`/api/servers/${t.serverId}/sftp/mkdir`, { method: 'POST', body: { remotePath: full } });
-      loadSftpDir(t, t.sftpPath);
+      try {
+        await C().api(`/api/servers/${t.serverId}/sftp/mkdir`, { method: 'POST', body: { remotePath: full } });
+        loadSftpDir(t, t.sftpPath);
+      } catch (err) { C().toast(err.message); }
     };
 
     $('#ws-sftp-touch-btn').onclick = async () => {
@@ -1866,10 +1918,12 @@
       if (!res?.[0]) return;
       const name = res[0].trim();
       const full = t.sftpPath === '/' ? '/' + name : t.sftpPath + '/' + name;
-      await C().api(`/api/servers/${t.serverId}/sftp/touch`, { method: 'POST', body: { remotePath: full } });
-      await loadSftpDir(t, t.sftpPath);
-      const entry = t.sftpEntries.find(x => x.fullPath === full);
-      if (entry) sftpOpenFileInEditor(t, entry);
+      try {
+        await C().api(`/api/servers/${t.serverId}/sftp/touch`, { method: 'POST', body: { remotePath: full } });
+        await loadSftpDir(t, t.sftpPath);
+        const entry = t.sftpEntries.find(x => x.fullPath === full);
+        if (entry) sftpOpenFileInEditor(t, entry);
+      } catch (err) { C().toast(err.message); }
     };
 
     $('#ws-sftp-crumbs').onclick = e => {
@@ -1937,6 +1991,16 @@
       showContextMenu('#ws-sftp-ctx', e.clientX, e.clientY);
     });
 
+    const permsToOctal = p => {
+      if (/^\d{3,4}$/.test(p || '')) return p.padStart(4, '0');
+      const s = (p || '').replace(/^[-dl]/, '');
+      if (s.length !== 9) return '0644';
+      const bits = [256, 128, 64, 32, 16, 8, 4, 2, 1];
+      let sum = 0;
+      for (let i = 0; i < 9; i++) if (s[i] !== '-') sum |= bits[i];
+      return sum.toString(8).padStart(4, '0');
+    };
+
     // Batch SFTP Archive/Delete
     const runArchive = async (tab, paths, format) => {
       const ext = format === 'zip' ? '.zip' : '.tar.gz';
@@ -1944,11 +2008,13 @@
       const outDefault = `${tab.sftpPath === '/' ? '' : tab.sftpPath}/${base}${ext}`;
       const res = await openPrompt({ title: `打包为 ${ext}`, fields: [{ label: '输出压缩包路径', value: outDefault }] });
       if (!res?.[0]) return;
-      await C().api(`/api/servers/${tab.serverId}/sftp/archive`, {
-        method: 'POST', body: { outputPath: res[0].trim(), paths, format }
-      });
-      C().toast('打包压缩完成');
-      loadSftpDir(tab, tab.sftpPath);
+      try {
+        await C().api(`/api/servers/${tab.serverId}/sftp/archive`, {
+          method: 'POST', body: { outputPath: res[0].trim(), paths, format }
+        });
+        C().toast('打包压缩完成');
+        loadSftpDir(tab, tab.sftpPath);
+      } catch (err) { C().toast(err.message); }
     };
     $('#ws-batch-tar-btn').onclick = () => { const t = getActiveTab(); if (t && t.sftpSelected.size) runArchive(t, [...t.sftpSelected], 'tar.gz'); };
     $('#ws-batch-zip-btn').onclick = () => { const t = getActiveTab(); if (t && t.sftpSelected.size) runArchive(t, [...t.sftpSelected], 'zip'); };
@@ -1988,29 +2054,35 @@
         C().copyText(entry.fullPath, '已复制路径');
       } else if (act === 'chmod') {
         $('#ws-chmod-path').textContent = entry.fullPath;
-        const oct = /^\d{3,4}$/.test(entry.permissions) ? entry.permissions : '0644';
+        const oct = permsToOctal(entry.permissions);
         $('#ws-chmod-octal').value = oct;
         syncChmodCheckboxes(oct);
         $('#ws-chmod-dialog').showModal();
       } else if (act === 'rename') {
         const res = await openPrompt({ title: '重命名 / 移动', fields: [{ label: '目标路径', value: entry.fullPath }] });
         if (res?.[0] && res[0].trim() !== entry.fullPath) {
-          await C().api(`/api/servers/${t.serverId}/sftp/rename`, { method: 'POST', body: { oldPath: entry.fullPath, newPath: res[0].trim() } });
-          loadSftpDir(t, t.sftpPath);
+          try {
+            await C().api(`/api/servers/${t.serverId}/sftp/rename`, { method: 'POST', body: { oldPath: entry.fullPath, newPath: res[0].trim() } });
+            loadSftpDir(t, t.sftpPath);
+          } catch (err) { C().toast(err.message); }
         }
       } else if (act === 'tar') await runArchive(t, [entry.fullPath], 'tar.gz');
       else if (act === 'zip') await runArchive(t, [entry.fullPath], 'zip');
       else if (act === 'extract') {
         const res = await openPrompt({ title: '解压压缩包', fields: [{ label: '解压到目录', value: t.sftpPath }] });
         if (res?.[0]) {
-          await C().api(`/api/servers/${t.serverId}/sftp/extract`, { method: 'POST', body: { archivePath: entry.fullPath, targetDirectory: res[0].trim() } });
-          C().toast('解压完成');
-          loadSftpDir(t, t.sftpPath);
+          try {
+            await C().api(`/api/servers/${t.serverId}/sftp/extract`, { method: 'POST', body: { archivePath: entry.fullPath, targetDirectory: res[0].trim() } });
+            C().toast('解压完成');
+            loadSftpDir(t, t.sftpPath);
+          } catch (err) { C().toast(err.message); }
         }
       } else if (act === 'delete') {
         if (confirm(`确定删除「${entry.name}」？`)) {
-          await C().api(`/api/servers/${t.serverId}/sftp/delete`, { method: 'POST', body: { remotePath: entry.fullPath } });
-          loadSftpDir(t, t.sftpPath);
+          try {
+            await C().api(`/api/servers/${t.serverId}/sftp/delete`, { method: 'POST', body: { remotePath: entry.fullPath } });
+            loadSftpDir(t, t.sftpPath);
+          } catch (err) { C().toast(err.message); }
         }
       }
     };
@@ -2035,10 +2107,15 @@
       const t = tabs.find(x => x.id === ctxTarget.tabId) || getActiveTab();
       const remotePath = $('#ws-chmod-path').textContent;
       const mode = $('#ws-chmod-octal').value.trim();
-      await C().api(`/api/servers/${t.serverId}/sftp/chmod`, { method: 'POST', body: { remotePath, mode } });
-      $('#ws-chmod-dialog').close();
-      C().toast(`权限已更新为 ${mode}`);
-      loadSftpDir(t, t.sftpPath);
+      const subBtn = e.submitter;
+      if (subBtn) subBtn.disabled = true;
+      try {
+        await C().api(`/api/servers/${t.serverId}/sftp/chmod`, { method: 'POST', body: { remotePath, mode } });
+        $('#ws-chmod-dialog').close();
+        C().toast(`权限已更新为 ${mode}`);
+        loadSftpDir(t, t.sftpPath);
+      } catch (err) { C().toast(err.message); }
+      finally { if (subBtn) subBtn.disabled = false; }
     };
 
     // CodeMirror Editor Controls
@@ -2320,11 +2397,12 @@
               title: st.title,
               sessionIdA: st.sessionIdA && liveIds.has(st.sessionIdA) ? st.sessionIdA : null,
               sessionIdB: st.sessionIdB && liveIds.has(st.sessionIdB) ? st.sessionIdB : null,
+              splitMode: st.splitMode && st.splitMode !== 'none' ? st.splitMode : 'none',
               activate: false
             });
             created.syncCwd = st.syncCwd !== false;
+            if (st.sideTab) created.sideTab = st.sideTab;
             if (st.splitRatio) created.splitRatio = st.splitRatio;
-            if (st.splitMode && st.splitMode !== 'none') setTabSplit(created, st.splitMode);
           }
           if (tabs.length) {
             const matchActive = tabs.find(t => t.id === saved.activeTabId) || tabs[0];
@@ -2339,7 +2417,7 @@
     onEnter() {
       renderEmptyHosts();
       applyThemeAndNav();
-      applyLayoutPreset(layout.preset);
+      syncSideVisibility(getActiveTab());
       refitActiveTab();
       refreshSuspendedSessions(true);
     },
