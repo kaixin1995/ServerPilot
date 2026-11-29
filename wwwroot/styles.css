@@ -507,6 +507,7 @@ dialog.workspace-dialog.fullscreen {
 
 /* CRITICAL: padding goes on .term-stage, NOT on #xterm-container so FitAddon measures exact size */
 .term-stage {
+  position: relative;
   flex: 1;
   min-height: 0;
   padding: 12px 14px;
@@ -529,12 +530,85 @@ dialog.workspace-dialog.fullscreen {
   overflow: hidden;
 }
 #xterm-container .xterm-helper-textarea {
-  width: 0 !important;
-  height: 0 !important;
   padding: 0 !important;
   margin: 0 !important;
   border: 0 !important;
 }
+.term-ctx-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 210px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #172338;
+  border: 1px solid #2e4063;
+  box-shadow: 0 14px 36px rgba(2, 6, 23, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.term-ctx-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #e2ecfb;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.term-ctx-menu button:hover:not(:disabled) { background: #263959; color: #fff; }
+.term-ctx-menu button:disabled { opacity: 0.42; cursor: not-allowed; }
+.term-ctx-menu button span.kbd { color: #8da2c4; font-size: 11px; font-family: ui-monospace, monospace; }
+.term-ctx-sep { height: 1px; background: #273754; margin: 4px 2px; }
+.term-paste-box {
+  position: absolute;
+  right: 18px;
+  top: 14px;
+  z-index: 1100;
+  width: min(440px, calc(100% - 36px));
+  background: #162136;
+  border: 1px solid #354b73;
+  border-radius: 12px;
+  padding: 12px;
+  box-shadow: 0 16px 40px rgba(2, 6, 23, 0.55);
+}
+.term-paste-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  color: #e2ecfb;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.term-paste-box textarea {
+  width: 100%;
+  min-height: 86px;
+  max-height: 200px;
+  resize: vertical;
+  background: #0b1220;
+  color: #e2ecfb;
+  border: 1px solid #2b3b5a;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}
+.term-paste-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.term-paste-tip { color: #8da2c4; font-size: 11.5px; }
 #xterm-container .xterm-viewport {
   background-color: var(--term-bg) !important;
   overflow-x: hidden !important;

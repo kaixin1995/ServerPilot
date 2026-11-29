@@ -134,8 +134,32 @@ function toast(text) {
 }
 
 async function copyText(text, msg = '已复制') {
-  try { await navigator.clipboard.writeText(text); toast(msg); }
-  catch { toast('请手动复制'); }
+  if (!text) return false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(msg);
+      return true;
+    } catch {}
+  }
+  const prevFocus = document.activeElement;
+  const openDialogs = document.querySelectorAll('dialog[open]');
+  const host = openDialogs.length ? openDialogs[openDialogs.length - 1] : document.body;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+  host.appendChild(ta);
+  ta.focus({ preventScroll: true });
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  ta.remove();
+  if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+    try { prevFocus.focus({ preventScroll: true }); } catch {}
+  }
+  toast(ok ? msg : '复制失败，请手动 Ctrl+C');
+  return ok;
 }
 
 async function api(path, { method = 'GET', body } = {}) {
@@ -1147,7 +1171,71 @@ function fitTerminal() {
   });
 }
 
+function hideTermContextMenu() {
+  $('#term-context-menu')?.classList.add('hidden');
+}
+
+function hideTermPasteBox() {
+  const box = $('#term-paste-box');
+  if (box && !box.classList.contains('hidden')) {
+    box.classList.add('hidden');
+    $('#term-paste-input').value = '';
+    xterm?.focus();
+  }
+}
+
+function openTermPasteBox() {
+  hideTermContextMenu();
+  const box = $('#term-paste-box');
+  const ta = $('#term-paste-input');
+  box.classList.remove('hidden');
+  ta.value = '';
+  ta.focus();
+}
+
+function pasteTextToTerminal(text) {
+  if (!text) return;
+  if (!xterm || !termWs || termWs.readyState !== WebSocket.OPEN) {
+    toast('终端尚未连接');
+    return;
+  }
+  xterm.paste(text);
+  xterm.focus();
+}
+
+async function copyTerminalSelection() {
+  if (!xterm || !xterm.hasSelection()) {
+    toast('请先用鼠标在终端内划选要复制的文本');
+    return;
+  }
+  const sel = xterm.getSelection();
+  await copyText(sel, '已复制选中内容');
+  xterm.clearSelection();
+  xterm.focus();
+}
+
+async function pasteToTerminalFromUi() {
+  if (!termWs || termWs.readyState !== WebSocket.OPEN) return toast('终端尚未连接');
+  if (navigator.clipboard?.readText && window.isSecureContext) {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        pasteTextToTerminal(text);
+        return;
+      }
+      toast('剪贴板为空');
+      xterm?.focus();
+      return;
+    } catch {}
+  }
+  // Over plain HTTP (non-localhost LAN IP) browsers block programmatic clipboard readText();
+  // open an inline focused textarea where native right-click Paste or Ctrl+V always works.
+  openTermPasteBox();
+}
+
 function closeTerminal() {
+  hideTermContextMenu();
+  hideTermPasteBox();
   if (termResizeObserver) { termResizeObserver.disconnect(); termResizeObserver = null; }
   if (termWs) { try { termWs.close(); } catch {} termWs = null; }
   if (xterm) { try { xterm.dispose(); } catch {} xterm = null; fitAddon = null; }
@@ -1189,6 +1277,26 @@ function connectTerminal() {
   xterm.open(container);
   try { fitAddon.fit(); } catch {}
 
+  xterm.attachCustomKeyEventHandler(ev => {
+    const key = (ev.key || '').toLowerCase();
+    const isCtrl = ev.ctrlKey && !ev.altKey && !ev.metaKey;
+    const isCmd = ev.metaKey && !ev.ctrlKey && !ev.altKey;
+
+    if ((isCtrl && ev.shiftKey && key === 'c') || (isCmd && key === 'c') || (isCtrl && !ev.shiftKey && key === 'c' && xterm?.hasSelection())) {
+      if (ev.type === 'keydown') {
+        ev.preventDefault();
+        copyTerminalSelection();
+      }
+      return false;
+    }
+
+    if ((isCtrl || isCmd) && key === 'v') {
+      // Returning false stops xterm from emitting ^V and lets the browser fire its native paste event.
+      return false;
+    }
+    return true;
+  });
+
   const cols = xterm.cols || 120;
   const rows = xterm.rows || 32;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1223,6 +1331,71 @@ function connectTerminal() {
   termResizeObserver.observe(container);
   setTimeout(fitTerminal, 80);
 }
+
+$('#xterm-container').addEventListener('contextmenu', e => {
+  if (!xterm) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const menu = $('#term-context-menu');
+  const copyBtn = menu.querySelector('[data-term-menu="copy"]');
+  const sigintBtn = menu.querySelector('[data-term-menu="sigint"]');
+  copyBtn.disabled = !xterm.hasSelection();
+  sigintBtn.disabled = !termWs || termWs.readyState !== WebSocket.OPEN;
+  menu.classList.remove('hidden');
+  const rect = menu.getBoundingClientRect();
+  const x = Math.min(e.clientX, window.innerWidth - rect.width - 8);
+  const y = Math.min(e.clientY, window.innerHeight - rect.height - 8);
+  menu.style.left = Math.max(8, x) + 'px';
+  menu.style.top = Math.max(8, y) + 'px';
+}, true);
+
+$('#operation-dialog').addEventListener('cancel', e => {
+  const menuOpen = !$('#term-context-menu').classList.contains('hidden');
+  const pasteOpen = !$('#term-paste-box').classList.contains('hidden');
+  if (menuOpen || pasteOpen) {
+    e.preventDefault();
+    hideTermContextMenu();
+    hideTermPasteBox();
+  }
+});
+
+document.addEventListener('pointerdown', e => {
+  const menu = $('#term-context-menu');
+  if (menu && !menu.classList.contains('hidden') && !menu.contains(e.target)) {
+    hideTermContextMenu();
+  }
+});
+
+$('#term-context-menu').onclick = async e => {
+  const btn = e.target.closest('[data-term-menu]');
+  if (!btn || btn.disabled) return;
+  const action = btn.dataset.termMenu;
+  hideTermContextMenu();
+  if (action === 'copy') await copyTerminalSelection();
+  else if (action === 'paste') await pasteToTerminalFromUi();
+  else if (action === 'select-all') { xterm?.selectAll(); xterm?.focus(); }
+  else if (action === 'sigint') {
+    if (termWs && termWs.readyState === WebSocket.OPEN) termWs.send(textEncoder.encode('\x03'));
+    xterm?.focus();
+  } else if (action === 'clear') { xterm?.clear(); xterm?.focus(); }
+};
+
+$('#term-copy').onclick = copyTerminalSelection;
+$('#term-paste').onclick = pasteToTerminalFromUi;
+$('#term-paste-close').onclick = hideTermPasteBox;
+$('#term-paste-cancel').onclick = hideTermPasteBox;
+$('#term-paste-confirm').onclick = () => {
+  const text = $('#term-paste-input').value;
+  hideTermPasteBox();
+  if (text) pasteTextToTerminal(text);
+};
+$('#term-paste-input').addEventListener('keydown', e => {
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideTermPasteBox(); }
+  else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    $('#term-paste-confirm').click();
+  }
+});
 
 $('#term-reconnect').onclick = connectTerminal;
 $('#term-clear').onclick = () => xterm?.clear();
