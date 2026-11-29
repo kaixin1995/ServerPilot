@@ -1255,11 +1255,113 @@ public sealed class ServerStore(AppOptions options)
         return res.Length > 64 ? res[..64] : res;
     }
 
-    public byte[] ExportKeysZip(string passphrase, List<string>? keyIds, bool includeHistory)
+    private static string NormalizePrivateKeyText(string raw)
+    {
+        var text = (raw ?? "").Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').TrimEnd('\n', ' ', '\t');
+        return text.Length == 0 ? "" : text + "\n";
+    }
+
+    public (byte[] Bytes, string ContentType, string FileName) ExportSingleKeyFile(string id, bool fromHistory, string format, string? zipPassphrase = null)
+    {
+        var fmt = (format ?? "key").Trim().ToLowerInvariant();
+        if (fmt is not ("key" or "pem" or "pub" or "zip"))
+            throw new ArgumentException("不支持的下载格式，仅支持 key、pem、pub 或 zip。");
+
+        string name, alg, fp, pubKey, encCred;
+        bool hasPass;
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = fromHistory
+                ? "SELECT name,algorithm,fingerprint,public_key,has_passphrase,credential FROM shared_key_history WHERE id=$id"
+                : "SELECT name,algorithm,fingerprint,public_key,has_passphrase,credential FROM shared_keys WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", id);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) throw new ArgumentException(fromHistory ? "找不到指定的历史密钥记录。" : "找不到指定的共享私钥。");
+            name = r.GetString(0);
+            alg = r.GetString(1);
+            fp = r.GetString(2);
+            pubKey = r.GetString(3);
+            hasPass = r.GetInt32(4) != 0;
+            encCred = r.GetString(5);
+        }
+
+        var stem = SanitizeArchiveFileName(name) + (fromHistory ? "-history" : "");
+        var srcLabel = fromHistory ? "历史归档密钥" : "活跃密钥";
+
+        if (fmt == "pub")
+        {
+            if (string.IsNullOrWhiteSpace(pubKey)) throw new InvalidOperationException("该密钥缺少可用公钥。");
+            Audit("web", "-", "key.download", "success", $"下载公钥（.pub）· {srcLabel}：{name} · 算法：{alg} · 指纹：{fp}", alwaysRecordDetail: true);
+            return (Encoding.UTF8.GetBytes(pubKey.Trim() + "\n"), "text/plain; charset=utf-8", stem + ".pub");
+        }
+
+        var cred = Decrypt(encCred);
+        var pem = NormalizePrivateKeyText(cred.PrivateKey ?? "");
+        if (string.IsNullOrWhiteSpace(pem)) throw new InvalidOperationException("该密钥缺少可用私钥内容。");
+
+        if (fmt is "key" or "pem")
+        {
+            var ext = fmt == "pem" ? ".pem" : ".key";
+            Audit("web", "-", "key.download", "success", $"下载私钥文件（{ext}）· {srcLabel}：{name} · 算法：{alg} · 指纹：{fp}", alwaysRecordDetail: true);
+            return (Encoding.UTF8.GetBytes(pem), "application/x-pem-file", stem + ext);
+        }
+
+        // fmt == "zip": standard .key + .pub (+ README), optionally WinZip AES-256 protected
+        var useZipPass = !string.IsNullOrWhiteSpace(zipPassphrase);
+        if (useZipPass && zipPassphrase!.Length is < 8 or > 1024)
+            throw new ArgumentException("ZIP 解压密码长度应在 8–1024 个字符之间（留空则导出无解压密码的压缩包）。");
+
+        using var ms = new MemoryStream();
+        using (var zw = new WinZipAes256Writer(ms, leaveOpen: true))
+        {
+            var keyBytes = Encoding.UTF8.GetBytes(pem);
+            try
+            {
+                if (useZipPass) zw.AddAes256Entry($"{stem}.key", keyBytes, zipPassphrase!);
+                else zw.AddPlainEntry($"{stem}.key", keyBytes);
+            }
+            finally { CryptographicOperations.ZeroMemory(keyBytes); }
+
+            if (!string.IsNullOrWhiteSpace(pubKey))
+                zw.AddPlainEntry($"{stem}.pub", Encoding.UTF8.GetBytes(pubKey.Trim() + "\n"));
+
+            if (!string.IsNullOrEmpty(cred.Passphrase) && useZipPass)
+            {
+                var ppBytes = Encoding.UTF8.GetBytes(cred.Passphrase);
+                try { zw.AddAes256Entry($"{stem}.passphrase.txt", ppBytes, zipPassphrase!); }
+                finally { CryptographicOperations.ZeroMemory(ppBytes); }
+            }
+
+            var readme = $"""
+                ServerPilot SSH 密钥导出包
+                ======================================
+                密钥名称: {name}
+                算法: {alg}
+                指纹: {fp}
+                自带私钥口令: {(hasPass ? "是（导入 SSH 工具时需输入该私钥原口令）" : "否")}
+                ZIP 加密方式: {(useZipPass ? "WinZip AES-256（请使用 7-Zip / WinRAR / Bandizip / macOS 输入解压密码解压）" : "未加密（请妥善保管后删除临时压缩包）")}
+
+                【导入本地 SSH 工具】
+                - Xshell / Termius / FinalShell / MobaXterm / WindTerm / Tabby：
+                  直接导入解压后的 {stem}.key 即可使用。
+                - OpenSSH 命令行（Windows / Linux / macOS）：
+                  Linux / macOS 先执行：chmod 600 {stem}.key
+                  然后连接：ssh -i {stem}.key <用户名>@<主机IP>
+                """;
+            zw.AddPlainEntry("README.txt", Encoding.UTF8.GetBytes(readme));
+        }
+
+        Audit("web", "-", "key.download", "success", $"下载密钥压缩包（.zip{(useZipPass ? " · AES-256加密" : "")}）· {srcLabel}：{name} · 算法：{alg} · 指纹：{fp}", alwaysRecordDetail: true);
+        return (ms.ToArray(), "application/zip", $"{stem}-ssh-key.zip");
+    }
+
+    public byte[] ExportKeysZip(string passphrase, List<string>? keyIds, bool includeHistory, string? mode = "zip_aes256")
     {
         if (string.IsNullOrWhiteSpace(passphrase) || passphrase.Length is < 8 or > 1024)
             throw new ArgumentException("导出加密口令长度应在 8–1024 个字符之间。");
 
+        var exportMode = string.Equals(mode?.Trim(), "openssl", StringComparison.OrdinalIgnoreCase) ? "openssl" : "zip_aes256";
         var bundle = BuildKeyVaultBundle(keyIds, includeHistory);
         if (bundle.Keys.Count == 0 && bundle.History.Count == 0)
             throw new ArgumentException("没有可导出的 SSH 密钥。");
@@ -1302,8 +1404,75 @@ public sealed class ServerStore(AppOptions options)
             return candidate;
         }
 
-        using (var archive = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true, Encoding.UTF8))
+        if (exportMode == "zip_aes256")
         {
+            using var zw = new WinZipAes256Writer(zipMs, leaveOpen: true);
+            zw.AddPlainEntry("vault.spkeys.enc", vaultBytes);
+
+            foreach (var k in bundle.Keys)
+            {
+                var stem = UniqueBase("keys", k.Name);
+                var pubPath = stem + ".pub";
+                var keyPath = stem + ".key";
+                zw.AddPlainEntry(pubPath, Encoding.UTF8.GetBytes((k.PublicKey ?? "").Trim() + "\n"));
+                var pkBytes = Encoding.UTF8.GetBytes(NormalizePrivateKeyText(k.Credential.PrivateKey ?? ""));
+                try { zw.AddAes256Entry(keyPath, pkBytes, passphrase); }
+                finally { CryptographicOperations.ZeroMemory(pkBytes); }
+                if (!string.IsNullOrEmpty(k.Credential.Passphrase))
+                {
+                    var ppBytes = Encoding.UTF8.GetBytes(k.Credential.Passphrase);
+                    try { zw.AddAes256Entry(stem + ".passphrase.txt", ppBytes, passphrase); }
+                    finally { CryptographicOperations.ZeroMemory(ppBytes); }
+                }
+                manifestItems.Add(new(k.Name, k.Algorithm, k.Fingerprint, pubPath, keyPath, k.HasPassphrase, false, "", boundMap.GetValueOrDefault(k.Id) ?? []));
+            }
+
+            foreach (var h in bundle.History)
+            {
+                var stamp = DateTimeOffset.TryParse(h.ArchivedAt, out var dt) ? dt.UtcDateTime.ToString("yyyyMMdd-HHmmss") : "archive";
+                var stem = UniqueBase("history", $"{h.Name}-{stamp}");
+                var pubPath = stem + ".pub";
+                var keyPath = stem + ".key";
+                zw.AddPlainEntry(pubPath, Encoding.UTF8.GetBytes((h.PublicKey ?? "").Trim() + "\n"));
+                var pkBytes = Encoding.UTF8.GetBytes(NormalizePrivateKeyText(h.Credential.PrivateKey ?? ""));
+                try { zw.AddAes256Entry(keyPath, pkBytes, passphrase); }
+                finally { CryptographicOperations.ZeroMemory(pkBytes); }
+                if (!string.IsNullOrEmpty(h.Credential.Passphrase))
+                {
+                    var ppBytes = Encoding.UTF8.GetBytes(h.Credential.Passphrase);
+                    try { zw.AddAes256Entry(stem + ".passphrase.txt", ppBytes, passphrase); }
+                    finally { CryptographicOperations.ZeroMemory(ppBytes); }
+                }
+                manifestItems.Add(new(h.Name, h.Algorithm, h.Fingerprint, pubPath, keyPath, h.HasPassphrase, true, h.ArchivedAt, []));
+            }
+
+            var manifest = new KeyVaultManifest(1, bundle.ExportedAt, "WinZip AES-256 (AE-2) + AES-256-GCM (vault.spkeys.enc)", "PBKDF2-HMAC-SHA1 (WinZip AES) / PBKDF2-HMAC-SHA256 (vault)", 150_000, manifestItems);
+            zw.AddPlainEntry("MANIFEST.json", JsonSerializer.SerializeToUtf8Bytes(manifest, StorageJsonContext.Default.KeyVaultManifest));
+
+            var readme = $"""
+                ServerPilot SSH 密钥加密备份包（标准密码 ZIP · 解压即得可用 .key 文件）
+                ======================================================================
+                导出时间 (UTC): {bundle.ExportedAt}
+                活跃密钥数量: {bundle.Keys.Count}
+                历史归档密钥数量: {bundle.History.Count}
+
+                ⚠️ 安全提示：压缩包内绝不包含任何明文私钥或口令！
+                所有 .key / .passphrase.txt 均以标准 WinZip AES-256 加密，vault.spkeys.enc 以 AES-256-GCM 加密。
+
+                【方式一：解压并直接导入本地 SSH 工具（推荐）】
+                1. 使用 7-Zip / WinRAR / Bandizip / macOS 归档工具解压本 ZIP，输入导出时设置的加密口令；
+                2. 解压后 keys/（和 history/）目录内即为标准 OpenSSH / PEM 格式的 <密钥名>.key 和 <密钥名>.pub；
+                3. 直接将 .key 文件导入 Xshell / Termius / FinalShell / MobaXterm / WindTerm / Tabby，
+                   或在终端执行：chmod 600 <密钥名>.key && ssh -i <密钥名>.key <用户名>@<主机IP>
+
+                【方式二：在 ServerPilot 网页端一键恢复全部密钥与历史】
+                打开 ServerPilot「SSH 密钥管理」→「恢复加密备份」→ 直接上传本 .zip 并输入同一口令即可。
+                """;
+            zw.AddPlainEntry("README.txt", Encoding.UTF8.GetBytes(readme));
+        }
+        else
+        {
+            using var archive = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true, Encoding.UTF8);
             static void WriteEntry(ZipArchive z, string entryName, byte[] data)
             {
                 var e = z.CreateEntry(entryName, CompressionLevel.Optimal);
@@ -1319,7 +1488,7 @@ public sealed class ServerStore(AppOptions options)
                 var pubPath = stem + ".pub";
                 var keyEncPath = stem + ".key.enc";
                 WriteEntry(archive, pubPath, Encoding.UTF8.GetBytes((k.PublicKey ?? "").Trim() + "\n"));
-                var pkBytes = Encoding.UTF8.GetBytes(k.Credential.PrivateKey ?? "");
+                var pkBytes = Encoding.UTF8.GetBytes(NormalizePrivateKeyText(k.Credential.PrivateKey ?? ""));
                 try { WriteEntry(archive, keyEncPath, EncryptOpenSslAes256Cbc(pkBytes, passphrase)); }
                 finally { CryptographicOperations.ZeroMemory(pkBytes); }
                 if (!string.IsNullOrEmpty(k.Credential.Passphrase))
@@ -1338,7 +1507,7 @@ public sealed class ServerStore(AppOptions options)
                 var pubPath = stem + ".pub";
                 var keyEncPath = stem + ".key.enc";
                 WriteEntry(archive, pubPath, Encoding.UTF8.GetBytes((h.PublicKey ?? "").Trim() + "\n"));
-                var pkBytes = Encoding.UTF8.GetBytes(h.Credential.PrivateKey ?? "");
+                var pkBytes = Encoding.UTF8.GetBytes(NormalizePrivateKeyText(h.Credential.PrivateKey ?? ""));
                 try { WriteEntry(archive, keyEncPath, EncryptOpenSslAes256Cbc(pkBytes, passphrase)); }
                 finally { CryptographicOperations.ZeroMemory(pkBytes); }
                 if (!string.IsNullOrEmpty(h.Credential.Passphrase))
@@ -1354,7 +1523,7 @@ public sealed class ServerStore(AppOptions options)
             WriteEntry(archive, "MANIFEST.json", JsonSerializer.SerializeToUtf8Bytes(manifest, StorageJsonContext.Default.KeyVaultManifest));
 
             var readme = $"""
-                ServerPilot SSH 密钥加密备份包
+                ServerPilot SSH 密钥加密备份包（OpenSSL 逐文件加密模式）
                 ============================================
                 导出时间 (UTC): {bundle.ExportedAt}
                 活跃密钥数量: {bundle.Keys.Count}
@@ -1365,7 +1534,7 @@ public sealed class ServerStore(AppOptions options)
 
                 【方式一：在 ServerPilot 网页端一键恢复（推荐）】
                 1. 打开 ServerPilot「SSH 密钥管理」页面；
-                2. 点击「从加密备份恢复」，直接上传本 .zip 文件（或解压出的 vault.spkeys.enc）；
+                2. 点击「恢复加密备份」，直接上传本 .zip 文件（或解压出的 vault.spkeys.enc）；
                 3. 输入导出时设置的加密口令即可恢复全部密钥及历史记录。
 
                 【方式二：脱离 ServerPilot 离线恢复单把私钥（OpenSSL）】
@@ -1382,7 +1551,7 @@ public sealed class ServerStore(AppOptions options)
             WriteEntry(archive, "README.txt", Encoding.UTF8.GetBytes(readme));
         }
 
-        Audit("web", "-", "key.export_zip", "success", $"批量加密导出密钥压缩包 · 活跃 {bundle.Keys.Count} 把 · 历史 {bundle.History.Count} 把", alwaysRecordDetail: true);
+        Audit("web", "-", "key.export_zip", "success", $"批量加密导出密钥压缩包（{(exportMode == "zip_aes256" ? "WinZip AES-256" : "OpenSSL 逐文件")}）· 活跃 {bundle.Keys.Count} 把 · 历史 {bundle.History.Count} 把", alwaysRecordDetail: true);
         return zipMs.ToArray();
     }
 

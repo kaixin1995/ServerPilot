@@ -936,6 +936,7 @@ function renderSharedKeys() {
       <td>
         <div class="row-actions">
           <button type="button" class="link-button pill-primary" data-key-copy="${k.id}">复制公钥</button>
+          <button type="button" class="link-button" data-key-dl="${k.id}">下载</button>
           <button type="button" class="link-button" data-key-deploy="${k.id}">下发公钥</button>
           <button type="button" class="link-button secondary-action" data-key-edit="${k.id}">编辑 / 轮换</button>
           <button type="button" class="link-button danger" data-key-del="${k.id}">删除</button>
@@ -971,6 +972,7 @@ function renderSharedKeyHistory() {
       <td>
         <div class="row-actions">
           <button type="button" class="link-button" data-kh-copy="${h.id}">复制公钥</button>
+          <button type="button" class="link-button" data-kh-dl="${h.id}">下载</button>
           <button type="button" class="link-button pill-primary" data-kh-restore="${h.id}">恢复到密钥库</button>
           <button type="button" class="link-button danger" data-kh-del="${h.id}">永久清理</button>
         </div>
@@ -1002,6 +1004,12 @@ $('#key-history-rows').onclick = async e => {
     if (h?.publicKey) copyText(h.publicKey, `已复制历史密钥「${h.name}」的公钥`);
     return;
   }
+  const dlBtn = e.target.closest('[data-kh-dl]');
+  if (dlBtn) {
+    const h = sharedKeyHistory.find(x => x.id === dlBtn.dataset.khDl);
+    if (h) openDownloadKeyDialog(h, true);
+    return;
+  }
   const resBtn = e.target.closest('[data-kh-restore]');
   if (resBtn) {
     const h = sharedKeyHistory.find(x => x.id === resBtn.dataset.khRestore);
@@ -1029,9 +1037,35 @@ $('#key-history-rows').onclick = async e => {
   }
 };
 
+function triggerBlobDownload(blob, fallbackName, contentDisposition = '') {
+  const m = (contentDisposition || '').match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
+  const filename = m ? decodeURIComponent(m[1].replace(/"/g, '')) : fallbackName;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return filename;
+}
+
+function updateExportZipModeDesc() {
+  const mode = $('#export-zip-mode')?.value || 'zip_aes256';
+  const desc = $('#export-zip-mode-desc');
+  if (!desc) return;
+  desc.innerHTML = mode === 'zip_aes256'
+    ? '使用标准 <strong>WinZip AES-256</strong> 对压缩包内的 <code>.key</code> 私钥加密（7-Zip / WinRAR / Bandizip / macOS 输入密码解压后即可直接导入本地 SSH 工具），同时内置 <code>vault.spkeys.enc</code> 供本系统一键恢复。'
+    : 'ZIP 外层无解压密码（兼容 Windows 自带解压），包内每把私钥独立采用标准 OpenSSL AES-256-CBC（<code>.key.enc</code>）加密，附带 <code>vault.spkeys.enc</code> 与 <code>openssl</code> 解密命令说明。';
+}
+$('#export-zip-mode')?.addEventListener('change', updateExportZipModeDesc);
+
 $('#open-export-keys-zip').onclick = () => {
   if (!sharedKeys.length && !sharedKeyHistory.length) return toast('当前没有可导出的 SSH 密钥');
   $('#key-export-zip-form').reset();
+  if ($('#export-zip-mode')) $('#export-zip-mode').value = 'zip_aes256';
+  updateExportZipModeDesc();
   $('#export-zip-include-history').checked = true;
   $('#export-zip-error').textContent = '';
   $('#export-zip-scope-text').textContent = selectedKeyIds.size > 0
@@ -1046,6 +1080,7 @@ $('#key-export-zip-form').onsubmit = async e => {
   const pass = $('#export-zip-pass').value;
   const pass2 = $('#export-zip-pass2').value;
   const includeHistory = $('#export-zip-include-history').checked;
+  const mode = $('#export-zip-mode')?.value || 'zip_aes256';
   $('#export-zip-error').textContent = '';
   if (pass.length < 8) { $('#export-zip-error').textContent = '加密口令长度至少需要 8 位。'; return; }
   if (pass !== pass2) { $('#export-zip-error').textContent = '两次输入的加密口令不一致。'; return; }
@@ -1055,7 +1090,7 @@ $('#key-export-zip-form').onsubmit = async e => {
     const res = await fetch('/api/keys/export-zip', {
       method: 'POST',
       headers: { 'X-ServerPilot': '1', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ passphrase: pass, keyIds, includeHistory })
+      body: JSON.stringify({ passphrase: pass, keyIds, includeHistory, mode })
     });
     if (!res.ok) {
       let msg = `导出失败 (${res.status})`;
@@ -1063,22 +1098,73 @@ $('#key-export-zip-form').onsubmit = async e => {
       throw new Error(msg);
     }
     const blob = await res.blob();
-    const cd = res.headers.get('content-disposition') || '';
-    const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
-    const filename = m ? decodeURIComponent(m[1].replace(/"/g, '')) : `serverpilot-ssh-keys-${Date.now()}.zip`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    const filename = triggerBlobDownload(blob, `serverpilot-ssh-keys-${Date.now()}.zip`, res.headers.get('content-disposition'));
     $('#key-export-zip-dialog').close();
     $('#key-export-zip-form').reset();
     toast(`已导出加密压缩包：${filename}`);
   } catch (err) {
     $('#export-zip-error').textContent = err.message;
+  } finally { b.disabled = false; }
+};
+
+function updateDownloadKeyFields() {
+  const fmt = $('#dl-key-format')?.value || 'key';
+  const needAuth = fmt !== 'pub';
+  $('#dl-key-auth-box')?.classList.toggle('hidden', !needAuth);
+  if ($('#dl-key-admin-pass')) $('#dl-key-admin-pass').required = needAuth;
+  $('#dl-key-zip-pass-box')?.classList.toggle('hidden', fmt !== 'zip');
+}
+$('#dl-key-format')?.addEventListener('change', updateDownloadKeyFields);
+
+function openDownloadKeyDialog(item, fromHistory = false) {
+  $('#key-download-form').reset();
+  $('#dl-key-id').value = item.id;
+  $('#dl-key-from-history').value = fromHistory ? '1' : '';
+  $('#dl-key-subtitle').textContent = `${fromHistory ? '[历史归档] ' : ''}${item.name} (${item.algorithm || 'SSH'} · ${item.fingerprint || '—'})`;
+  $('#dl-key-passphrase-warn').classList.toggle('hidden', !item.hasPassphrase);
+  $('#dl-key-error').textContent = '';
+  $('#dl-key-format').value = 'key';
+  updateDownloadKeyFields();
+  $('#key-download-dialog').showModal();
+  setTimeout(() => $('#dl-key-admin-pass')?.focus(), 50);
+}
+
+$('#key-download-form').onsubmit = async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  const id = $('#dl-key-id').value;
+  const fromHistory = $('#dl-key-from-history').value === '1';
+  const format = $('#dl-key-format').value || 'key';
+  const adminPassword = $('#dl-key-admin-pass').value || '';
+  const zipPassphrase = $('#dl-key-zip-pass').value || '';
+  $('#dl-key-error').textContent = '';
+  if (format !== 'pub' && !adminPassword) {
+    $('#dl-key-error').textContent = '请输入当前管理员密码以确认下载私钥。';
+    return;
+  }
+  if (format === 'zip' && zipPassphrase && zipPassphrase.length < 8) {
+    $('#dl-key-error').textContent = 'ZIP 解压密码至少需要 8 位（或留空不设密码）。';
+    return;
+  }
+  b.disabled = true;
+  try {
+    const res = await fetch(`/api/keys/${encodeURIComponent(id)}/download`, {
+      method: 'POST',
+      headers: { 'X-ServerPilot': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminPassword, format, fromHistory, zipPassphrase: format === 'zip' ? (zipPassphrase || null) : null })
+    });
+    if (!res.ok) {
+      let msg = `下载失败 (${res.status})`;
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const filename = triggerBlobDownload(blob, `ssh-key.${format}`, res.headers.get('content-disposition'));
+    $('#key-download-dialog').close();
+    $('#key-download-form').reset();
+    toast(`已下载：${filename}`);
+  } catch (err) {
+    $('#dl-key-error').textContent = err.message;
   } finally { b.disabled = false; }
 };
 
@@ -1126,6 +1212,7 @@ function showNewKeyBanner(k) {
 }
 
 $('#copy-new-key-pub').onclick = () => { if (lastCreatedKey?.publicKey) copyText(lastCreatedKey.publicKey, '公钥已复制'); };
+$('#download-new-key-btn')?.addEventListener('click', () => { if (lastCreatedKey) openDownloadKeyDialog(lastCreatedKey, false); });
 $('#deploy-new-key-btn').onclick = () => { if (lastCreatedKey) openDeployKeyDialog(lastCreatedKey); };
 
 function openGenerateKeyDialog() {
@@ -1248,6 +1335,12 @@ $('#key-rows').onclick = async e => {
   if (copyBtn) {
     const k = sharedKeys.find(x => x.id === copyBtn.dataset.keyCopy);
     if (k?.publicKey) copyText(k.publicKey, `已复制「${k.name}」的公钥`);
+    return;
+  }
+  const dlBtn = e.target.closest('[data-key-dl]');
+  if (dlBtn) {
+    const k = sharedKeys.find(x => x.id === dlBtn.dataset.keyDl);
+    if (k) openDownloadKeyDialog(k, false);
     return;
   }
   const depBtn = e.target.closest('[data-key-deploy]');

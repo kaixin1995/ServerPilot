@@ -147,7 +147,8 @@ public sealed record DeployKeyResult(string KeyId, string KeyName, int Total, in
 public sealed record SharedKeyHistoryView(string Id, string OriginalKeyId, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, string Reason, string ArchivedAt);
 public sealed record ServerCredentialHistoryView(string Id, string ServerId, string ServerName, string AuthType, string SharedKeyId, string SharedKeyName, string Summary, string Reason, string ArchivedAt);
 public sealed record KeyBackupStatusView(int AutoBackupCount, string? LatestBackupAt, string DirectoryHint, int ActiveKeyCount, int HistoryKeyCount);
-public sealed record KeyExportZipInput(string? Passphrase, List<string>? KeyIds = null, bool IncludeHistory = true);
+public sealed record KeyExportZipInput(string? Passphrase, List<string>? KeyIds = null, bool IncludeHistory = true, string? Mode = "zip_aes256");
+public sealed record KeyDownloadInput(string? AdminPassword, string? Format = "key", bool FromHistory = false, string? ZipPassphrase = null);
 public sealed record KeyRestoreResult(int KeysImported, int KeysSkipped, int HistoryImported);
 public sealed record KeyHistoryRestoreInput(string? Name = null);
 
@@ -351,6 +352,7 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(List<ServerCredentialHistoryView>))]
 [JsonSerializable(typeof(KeyBackupStatusView))]
 [JsonSerializable(typeof(KeyExportZipInput))]
+[JsonSerializable(typeof(KeyDownloadInput))]
 [JsonSerializable(typeof(KeyRestoreResult))]
 [JsonSerializable(typeof(KeyHistoryRestoreInput))]
 [JsonSerializable(typeof(SnippetView))]

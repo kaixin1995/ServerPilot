@@ -224,6 +224,7 @@
           <code id="new-key-pub" style="font-size:12px"></code>
           <div class="toolbar" style="flex:none">
             <button type="button" id="copy-new-key-pub" class="button primary sm">复制公钥</button>
+            <button type="button" id="download-new-key-btn" class="button secondary sm">⬇ 下载私钥</button>
             <button type="button" id="deploy-new-key-btn" class="button secondary sm">下发到服务器</button>
           </div>
         </div>
@@ -1479,9 +1480,15 @@
     <div class="hint" style="margin-bottom:14px">
       <div>
         <strong id="export-zip-scope-text">将导出全部活跃密钥</strong>
-        <p>ZIP 包内同时包含 <code>vault.spkeys.enc</code>（AES-256-GCM，可一键导入恢复）以及每把密钥独立的 <code>.pub</code> 与 <code>.key.enc</code>（标准 OpenSSL AES-256-CBC + PBKDF2-SHA256，脱离本系统也可离线解密）和 <code>README.txt</code>。</p>
+        <p id="export-zip-mode-desc">使用标准 <strong>WinZip AES-256</strong> 对压缩包内的 <code>.key</code> 私钥加密（7-Zip / WinRAR / Bandizip / macOS 输入密码解压后即可直接导入本地 SSH 工具），同时内置 <code>vault.spkeys.enc</code> 供本系统一键恢复。</p>
       </div>
     </div>
+    <label>压缩包格式与加密方式
+      <select id="export-zip-mode">
+        <option value="zip_aes256">标准密码加密 ZIP（推荐 · 解压即得可用 .key / .pub 导入本地 SSH 工具）</option>
+        <option value="openssl">OpenSSL 逐文件加密 ZIP（外层无密码，解压后用 openssl 离线解密）</option>
+      </select>
+    </label>
     <label>设置导出加密口令（至少 8 位）<em>*</em>
       <input id="export-zip-pass" type="password" required minlength="8" maxlength="1024" autocomplete="new-password" placeholder="请牢记此口令，忘记将无法解密备份包">
     </label>
@@ -1526,6 +1533,57 @@
     <div class="dialog-footer">
       <button type="button" class="button secondary" data-close="key-import-zip-dialog">取消</button>
       <button type="submit" class="button primary">开始解密恢复 ↑</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- DIALOG: Download Single SSH Key File -->
+<dialog id="key-download-dialog">
+  <form id="key-download-form">
+    <div class="dialog-header">
+      <div>
+        <div class="eyebrow">DOWNLOAD SSH KEY</div>
+        <h2>下载 SSH 密钥文件</h2>
+        <p id="dl-key-subtitle"></p>
+      </div>
+      <button type="button" class="close" data-close="key-download-dialog"></button>
+    </div>
+    <input type="hidden" id="dl-key-id">
+    <input type="hidden" id="dl-key-from-history">
+    <label>选择下载文件格式
+      <select id="dl-key-format">
+        <option value="key">标准 SSH 私钥 (.key) — 推荐，OpenSSH / Xshell / Termius / FinalShell / MobaXterm 通用</option>
+        <option value="pem">PEM 私钥文件 (.pem) — 适配要求 .pem 后缀的客户端</option>
+        <option value="zip">私钥 + 公钥压缩包 (.zip) — 含 .key / .pub / 使用说明</option>
+        <option value="pub">仅公钥文件 (.pub) — 免输密码直接下载</option>
+      </select>
+    </label>
+    <div id="dl-key-passphrase-warn" class="hint hidden" style="margin-bottom:12px;background:var(--warn-bg);border-color:#fde68a;color:#92400e">
+      <div>
+        <strong>该私钥本身带有私钥保护口令</strong>
+        <p style="color:#92400e">导入本地 SSH 工具连接时，需要输入该私钥原本的口令。</p>
+      </div>
+    </div>
+    <div id="dl-key-auth-box">
+      <label>验证管理员密码（下载私钥需二次确认）<em>*</em>
+        <input id="dl-key-admin-pass" type="password" autocomplete="current-password" placeholder="请输入当前 ServerPilot 管理员密码">
+      </label>
+    </div>
+    <div id="dl-key-zip-pass-box" class="hidden">
+      <label>ZIP 解压密码（可选，留空则不设解压密码）
+        <input id="dl-key-zip-pass" type="password" maxlength="1024" autocomplete="new-password" placeholder="填写至少 8 位则使用 WinZip AES-256 加密压缩包内私钥">
+      </label>
+    </div>
+    <div class="hint" style="margin-bottom:12px">
+      <div>
+        <strong>导入本地 SSH 工具说明</strong>
+        <p>导出的私钥已规范化为标准纯 LF (UTF-8 无 BOM) 格式：Windows 下可直接导入 Xshell / Termius / FinalShell / WindTerm / MobaXterm / Tabby；Linux / macOS 使用前请执行 <code>chmod 600 文件名.key</code>，再运行 <code>ssh -i 文件名.key user@host</code>。</p>
+      </div>
+    </div>
+    <p id="dl-key-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="key-download-dialog">取消</button>
+      <button type="submit" class="button primary">确认并下载 ↓</button>
     </div>
   </form>
 </dialog>

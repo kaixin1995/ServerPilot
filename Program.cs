@@ -409,10 +409,23 @@ api.MapGet("/keys/backup-status", (ServerStore store) => Safe(() => TypedResults
 api.MapGet("/keys/history", (ServerStore store) => Safe(() => TypedResults.Ok(store.ListSharedKeyHistory())));
 api.MapPost("/keys/history/{id}/restore", (string id, KeyHistoryRestoreInput? input, ServerStore store) => Safe(() => TypedResults.Ok(store.RestoreSharedKeyFromHistory(id, input?.Name))));
 api.MapDelete("/keys/history/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteSharedKeyHistory(id); return TypedResults.Ok(new OkResponse(true)); }));
-api.MapPost("/keys/export-zip", (KeyExportZipInput input, ServerStore store) => Safe(() =>
+api.MapPost("/keys/export-zip", (KeyExportZipInput input, ServerStore store, HttpContext ctx) => Safe(() =>
 {
-    var bytes = store.ExportKeysZip(input.Passphrase ?? "", input.KeyIds, input.IncludeHistory);
+    var bytes = store.ExportKeysZip(input.Passphrase ?? "", input.KeyIds, input.IncludeHistory, input.Mode);
+    ctx.Response.Headers.CacheControl = "no-store";
     return TypedResults.File(bytes, "application/zip", $"serverpilot-ssh-keys-{DateTime.UtcNow:yyyyMMdd-HHmmss}.zip");
+}));
+api.MapPost("/keys/{id}/download", (string id, KeyDownloadInput input, AdminPasswordStore passwords, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    var fmt = (input.Format ?? "key").Trim().ToLowerInvariant();
+    if (fmt != "pub" && !passwords.Verify(input.AdminPassword ?? ""))
+    {
+        store.Audit("web", "-", "key.download", "failed", $"尝试下载私钥（.{fmt}）时管理员密码校验失败", alwaysRecordDetail: true);
+        return TypedResults.BadRequest(new ErrorResponse("管理员密码不正确，已拒绝下载私钥。"));
+    }
+    var (bytes, contentType, fileName) = store.ExportSingleKeyFile(id, input.FromHistory, fmt, input.ZipPassphrase);
+    ctx.Response.Headers.CacheControl = "no-store";
+    return TypedResults.File(bytes, contentType, fileName);
 }));
 api.MapPost("/keys/import-zip", async (HttpRequest req, ServerStore store, CancellationToken ct) => await SafeAsync(async () =>
 {
