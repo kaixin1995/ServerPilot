@@ -214,9 +214,9 @@ public sealed record BackupBundle(
     List<SnippetView> Snippets,
     bool AuditRecordDetails,
     bool AllowAdminPasswordForMcp,
-    bool CommandGuardEnabled = true,
-    bool CommandGuardBlockMcpHighRisk = true,
-    string CommandGuardCustomRules = "");
+    bool? CommandGuardEnabled = null,
+    bool? CommandGuardBlockMcpHighRisk = null,
+    string? CommandGuardCustomRules = null);
 public sealed record BackupImportResult(int ServersImported, int ServersSkipped, int SharedKeysImported, int SnippetsImported);
 
 // --- WebSSH Control Message ---

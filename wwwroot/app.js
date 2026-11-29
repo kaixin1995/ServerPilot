@@ -127,11 +127,18 @@ function fmtDate(iso) {
 let toastTimer;
 function toast(text) {
   const t = $('#toast');
+  const openDialogs = document.querySelectorAll('dialog[open]');
+  const mount = openDialogs.length ? openDialogs[openDialogs.length - 1] : document.body;
+  if (t.parentElement !== mount) mount.appendChild(t);
   t.textContent = text;
   t.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
 }
+$$('dialog').forEach(d => d.addEventListener('close', () => {
+  const t = $('#toast');
+  if (t && t.parentElement === d) document.body.appendChild(t);
+}));
 
 async function copyText(text, msg = '已复制') {
   if (!text) return false;
@@ -1093,6 +1100,8 @@ function openWorkspace(s, initialTab = 'terminal') {
 }
 
 function switchWorkspaceTab(tab) {
+  hideTermContextMenu();
+  hideTermPasteBox();
   if (tab !== 'jobs') stopJobPoll();
   $$('[data-tab]').forEach(x => x.classList.toggle('active', x.dataset.tab === tab));
   ['terminal', 'sftp', 'command', 'jobs', 'snapshot', 'transfer'].forEach(t =>
@@ -1332,19 +1341,25 @@ function connectTerminal() {
   setTimeout(fitTerminal, 80);
 }
 
+$('#xterm-container').parentElement.addEventListener('mousedown', e => {
+  if (e.target === e.currentTarget) xterm?.focus();
+});
+
 $('#xterm-container').addEventListener('contextmenu', e => {
   if (!xterm) return;
   e.preventDefault();
   e.stopPropagation();
   const menu = $('#term-context-menu');
+  const stage = $('#xterm-container').parentElement;
   const copyBtn = menu.querySelector('[data-term-menu="copy"]');
   const sigintBtn = menu.querySelector('[data-term-menu="sigint"]');
   copyBtn.disabled = !xterm.hasSelection();
   sigintBtn.disabled = !termWs || termWs.readyState !== WebSocket.OPEN;
   menu.classList.remove('hidden');
-  const rect = menu.getBoundingClientRect();
-  const x = Math.min(e.clientX, window.innerWidth - rect.width - 8);
-  const y = Math.min(e.clientY, window.innerHeight - rect.height - 8);
+  const sRect = stage.getBoundingClientRect();
+  const mRect = menu.getBoundingClientRect();
+  const x = Math.min(e.clientX - sRect.left, sRect.width - mRect.width - 8);
+  const y = Math.min(e.clientY - sRect.top, sRect.height - mRect.height - 8);
   menu.style.left = Math.max(8, x) + 'px';
   menu.style.top = Math.max(8, y) + 'px';
 }, true);

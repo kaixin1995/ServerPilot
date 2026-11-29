@@ -1292,8 +1292,8 @@ public sealed class ServerStore(AppOptions options)
         tx.Commit();
         SetSetting("audit_record_details", bundle.AuditRecordDetails ? "1" : "0");
         SetSetting("allow_admin_password_mcp", bundle.AllowAdminPasswordForMcp ? "1" : "0");
-        SetSetting("command_guard_enabled", bundle.CommandGuardEnabled ? "1" : "0");
-        SetSetting("command_guard_block_mcp", bundle.CommandGuardBlockMcpHighRisk ? "1" : "0");
+        SetSetting("command_guard_enabled", (bundle.CommandGuardEnabled ?? true) ? "1" : "0");
+        SetSetting("command_guard_block_mcp", (bundle.CommandGuardBlockMcpHighRisk ?? true) ? "1" : "0");
         SetSetting("command_guard_custom_rules", bundle.CommandGuardCustomRules ?? "");
         foreach (var s in bundle.Servers) ServerChanged?.Invoke(s.View.Id);
         Audit("web", "-", "backup.import", "success", $"servers={serversImported},keys={keysImported},snippets={snippetsImported}");

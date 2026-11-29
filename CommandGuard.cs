@@ -45,7 +45,7 @@ public static class CommandGuard
             new(@"\bshred\b[^;&|\n]*/dev/(?:sd|vd|xvd|hd|nvme|mmcblk|loop|dm-|md|nbd|mapper/)", RxOpts, RxTimeout)),
 
         ("根目录递归改权", "检测到对根目录 / 执行递归权限或属主修改。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:chmod|chown)\b[^;&|\n]*\s-(?:[a-zA-Z]*R[a-zA-Z]*|-recursive)\b[^;&|\n]*\s/(?:\s|$|[;&|\)'""`])", RegexOptions.CultureInvariant, RxTimeout)),
+            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:chmod|chown)\b[^;&|\n]*\s-(?:[a-zA-Z]*R[a-zA-Z]*|-recursive)\b[^;&|\n]*\s/(?:\*)?(?:\s|$|[;&|\)'""`])", RegexOptions.CultureInvariant, RxTimeout)),
     ];
 
     private static readonly (string Rule, string Reason, Regex Pattern)[] L2Patterns =
@@ -235,20 +235,22 @@ public static class CommandGuard
         var tokens = TokenizeShellSegment(segment);
         if (tokens.Count == 0) return null;
 
-        // Skip common command prefixes like sudo, env, command, nice, ionice, etc.
+        // Skip common command prefixes like sudo, env, command, nice, xargs, etc.
         var idx = 0;
+        var viaXargs = false;
         while (idx < tokens.Count)
         {
             var cmdToken = UnquoteToken(tokens[idx]);
-            if (cmdToken is "sudo" or "env" or "command" or "nice" or "ionice" or "nohup" or "timeout")
+            if (cmdToken is "sudo" or "env" or "command" or "nice" or "ionice" or "nohup" or "timeout" or "xargs")
             {
+                if (cmdToken == "xargs") viaXargs = true;
                 idx++;
-                // Skip simple wrapper options like sudo -u root or timeout 30
+                // Skip wrapper flags and common parameterized wrapper options
                 while (idx < tokens.Count && (tokens[idx].StartsWith('-') || int.TryParse(tokens[idx], out _)))
                 {
                     var opt = tokens[idx];
                     idx++;
-                    if (opt is "-u" or "-g" or "-s" && idx < tokens.Count) idx++;
+                    if (opt is "-u" or "-g" or "-s" or "-n" or "-P" or "-I" or "-d" or "-L" && idx < tokens.Count) idx++;
                 }
                 continue;
             }
@@ -298,6 +300,8 @@ public static class CommandGuard
             return new("L1", "根目录强制删除选项", "检测到 rm --no-preserve-root 参数。");
 
         if (!hasRecursive && !hasForce) return null;
+        if (viaXargs && targets.Count == 0)
+            return new("L2", "管道批量删除命令", "检测到通过 xargs 批量调用 rm -r/-f，可能触发范围外文件删除。");
         if (targets.Count == 0) return null;
 
         CommandGuardMatch? bestL2 = null;

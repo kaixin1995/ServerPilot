@@ -535,7 +535,7 @@ dialog.workspace-dialog.fullscreen {
   border: 0 !important;
 }
 .term-ctx-menu {
-  position: fixed;
+  position: absolute;
   z-index: 1200;
   min-width: 210px;
   padding: 6px;
