@@ -6,8 +6,8 @@
   const $$ = s => [...document.querySelectorAll(s)];
 
   const PREFS_KEY = 'sp_ws_prefs_v1';
-  const LAYOUT_KEY = 'sp_ws_layout_v1';
-  const STATE_KEY = 'sp_ws_state_v1';
+  const LAYOUT_KEY = 'sp_ws_layout_v2';
+  const STATE_KEY = 'sp_ws_state_v2';
   const HISTORY_KEY = 'sp_ws_cmd_history_v1';
   const MAX_HISTORY = 50;
   const MAX_SPARK_POINTS = 60;
@@ -75,17 +75,17 @@
     highlight: true, rightClick: 'menu', autoCopy: false
   });
   let layout = loadJson(LAYOUT_KEY, {
-    preset: 'term-sftp', sideTab: 'files', sideRatio: 42, editorRatio: 48,
-    dark: false, navCollapsed: true
+    leftWidth: 268, filesRatio: 44, showLeft: true, showFiles: true,
+    leftTab: 'status', dark: false, navCollapsed: true
   });
   let cmdHistory = loadArray(HISTORY_KEY);
 
   let tabs = [];
   let activeTabId = null;
-  let broadcastTargets = null; // null => focused active pane; Set<string> => 'tabId:a'
+  let broadcastTargets = null; // null => active tab terminal; Set<tabId>
   let vkeyMods = { ctrl: false, alt: false };
   let searchState = { caseSensitive: false, regex: false };
-  let ctxTarget = { tabId: null, paneSlot: 'a', sftpEntry: null };
+  let ctxTarget = { tabId: null, sftpEntry: null };
   let cmInstance = null;
   let suppressCmChange = false;
   let monTimer = null;
@@ -98,30 +98,19 @@
   const ANSI_SPLIT_RX = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])/g;
   const OSC7_RX = /^\x1b\]7;file:\/\/[^/]*(\/[^\x07\x1b]*)/;
 
-  // --- Persistence Helpers ---
-  function savePrefs() { try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {} }
-  function saveLayout() { try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch {} }
-  function saveHistory() { try { localStorage.setItem(HISTORY_KEY, JSON.stringify(cmdHistory.slice(0, MAX_HISTORY))); } catch {} }
+  const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {} };
+  const saveLayout = () => { try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch {} };
+  const saveHistory = () => { try { localStorage.setItem(HISTORY_KEY, JSON.stringify(cmdHistory.slice(0, MAX_HISTORY))); } catch {} };
 
   function saveTabsState() {
     try {
-      const payload = {
+      localStorage.setItem(STATE_KEY, JSON.stringify({
         activeTabId,
         tabs: tabs.map(t => ({
-          id: t.id,
-          serverId: t.serverId,
-          title: t.title,
-          cwd: t.cwd,
-          syncCwd: t.syncCwd,
-          sftpPath: t.sftpPath,
-          sideTab: t.sideTab,
-          splitMode: t.splitMode,
-          splitRatio: t.splitRatio,
-          sessionIdA: t.panes.a.sessionId || null,
-          sessionIdB: t.panes.b.sessionId || null
+          id: t.id, serverId: t.serverId, title: t.title, cwd: t.cwd,
+          syncCwd: t.syncCwd, sftpPath: t.sftpPath, sessionId: t.term.sessionId || null
         }))
-      };
-      localStorage.setItem(STATE_KEY, JSON.stringify(payload));
+      }));
     } catch {}
   }
 
@@ -132,35 +121,34 @@
     if (susCnt) susCnt.textContent = suspendedSessions.length;
   }
 
-  function getActiveTab() {
-    return tabs.find(t => t.id === activeTabId) || null;
-  }
-
-  function getActivePane(tab = getActiveTab()) {
-    if (!tab) return null;
-    if (tab.splitMode === 'none') return tab.panes.a;
-    return tab.panes[tab.activePane] || tab.panes.a;
-  }
-
-  function shellQuote(s) {
-    return `'${String(s ?? '').replace(/'/g, "'\\''")}'`;
-  }
-
-  function uid() {
-    return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-  }
-
-  function normalizePath(p) {
+  const getActiveTab = () => tabs.find(t => t.id === activeTabId) || null;
+  const shellQuote = s => `'${String(s ?? '').replace(/'/g, "'\\''")}'`;
+  const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  const normalizePath = p => {
     if (!p) return '/';
     const cleaned = p.replace(/\/{2,}/g, '/');
     return cleaned.length > 1 && cleaned.endsWith('/') ? cleaned.slice(0, -1) : cleaned;
-  }
-
-  function parentPath(p) {
+  };
+  const parentPath = p => {
     const n = normalizePath(p);
     if (n === '/') return '/';
     const ix = n.lastIndexOf('/');
     return ix <= 0 ? '/' : n.slice(0, ix);
+  };
+
+  function permsToOctal(p) {
+    if (/^\d{3,4}$/.test(p || '')) return p.padStart(4, '0');
+    const s = (p || '').replace(/^[-dl]/, '');
+    if (s.length !== 9) return '0644';
+    const bits = [256, 128, 64, 32, 16, 8, 4, 2, 1];
+    let sum = 0;
+    for (let i = 0; i < 9; i++) if (s[i] !== '-') sum |= bits[i];
+    return sum.toString(8).padStart(4, '0');
+  }
+
+  function barCls(pct) {
+    if (pct == null) return '';
+    return pct >= 85 ? 'danger' : (pct >= 70 ? 'warn' : '');
   }
 
   // --- Reusable Modal Prompt ---
@@ -193,15 +181,14 @@
       $('#ws-prompt-close').onclick = () => done(null);
       $('#ws-prompt-form').onsubmit = e => {
         e.preventDefault();
-        const vals = fields.map((_, i) => host.querySelector(`[data-prompt-idx="${i}"]`)?.value ?? '');
-        done(vals);
+        done(fields.map((_, i) => host.querySelector(`[data-prompt-idx="${i}"]`)?.value ?? ''));
       };
       dlg.showModal();
       setTimeout(() => host.querySelector('input, textarea')?.focus(), 20);
     });
   }
 
-  // --- Theme & Layout Application ---
+  // --- Theme & Panel Layout Sync ---
   function applyThemeAndNav() {
     const page = $('#view-workspace');
     if (page) page.classList.toggle('ws-dark', !!layout.dark);
@@ -216,62 +203,41 @@
       darkBtn.classList.toggle('active', !!layout.dark);
       darkBtn.textContent = layout.dark ? '☀ 蓝白主题' : '🌙 全暗主题';
     }
-    const colBtn = $('#ws-collapse-nav-btn');
-    if (colBtn) colBtn.classList.toggle('active', !!layout.navCollapsed);
+    $('#ws-collapse-nav-btn')?.classList.toggle('active', !!layout.navCollapsed);
     if (cmInstance) cmInstance.setDark(!!layout.dark);
 
     const effectiveTheme = (layout.dark && prefs.theme === 'light') ? 'slate' : prefs.theme;
     const tObj = TERM_THEMES[effectiveTheme] || TERM_THEMES.slate;
     for (const t of tabs) {
-      for (const slot of ['a', 'b']) {
-        const p = t.panes[slot];
-        if (p.term) {
-          p.term.options.theme = tObj;
-          p.term.options.fontSize = prefs.fontSize;
-          p.term.options.lineHeight = prefs.lineHeight;
-          p.term.options.scrollback = prefs.scrollback;
-          p.term.options.rightClickSelectsWord = prefs.rightClick === 'menu';
-        }
+      const p = t.term;
+      if (p.term) {
+        p.term.options.theme = tObj;
+        p.term.options.fontSize = prefs.fontSize;
+        p.term.options.lineHeight = prefs.lineHeight;
+        p.term.options.scrollback = prefs.scrollback;
+        p.term.options.rightClickSelectsWord = prefs.rightClick === 'menu';
       }
     }
     if (page) page.style.setProperty('--ws-term-bg', tObj.background);
     refitActiveTab();
   }
 
-  function syncSideVisibility(tab) {
-    $$('#ws-preset-group button').forEach(b => b.classList.toggle('active', b.dataset.preset === layout.preset));
-    const splitBody = $('#ws-split-body');
-    const sideCol = $('#ws-side-col');
-    if (!splitBody || !sideCol) return;
-
-    const showSide = layout.preset === 'term-sftp' || layout.preset === 'full';
-    splitBody.classList.toggle('hide-side', !showSide);
-    if (showSide) {
-      sideCol.style.width = `${layout.sideRatio}%`;
-      sideCol.style.flexBasis = `${layout.sideRatio}%`;
-      const activeSide = tab ? tab.sideTab : layout.sideTab;
-      $$('#ws-side-tabs button').forEach(b => b.classList.toggle('active', b.dataset.side === activeSide));
-      $('#ws-side-files')?.classList.toggle('hidden', activeSide !== 'files');
-      $('#ws-side-monitor')?.classList.toggle('hidden', activeSide !== 'monitor');
+  function applyPanelLayout() {
+    const wb = $('#ws-workbench');
+    const leftCol = $('#ws-left-col');
+    const filesSec = $('#ws-files-section');
+    if (wb) {
+      wb.classList.toggle('hide-left', !layout.showLeft);
+      wb.classList.toggle('hide-files', !layout.showFiles);
     }
-  }
+    if (leftCol) leftCol.style.width = `${layout.leftWidth}px`;
+    if (filesSec) filesSec.style.height = `${layout.filesRatio}%`;
 
-  function applyLayoutPreset(preset) {
-    layout.preset = preset;
-    saveLayout();
-    const tab = getActiveTab();
-    if (preset === 'term') {
-      if (tab && tab.splitMode !== 'none') setTabSplit(tab, 'none');
-    } else if (preset === 'dual-term') {
-      if (tab && tab.splitMode === 'none') setTabSplit(tab, 'vertical');
-    } else if (preset === 'term-sftp') {
-      if (tab) { tab.sideTab = 'files'; layout.sideTab = 'files'; saveLayout(); }
-    } else if (preset === 'full') {
-      if (tab) { tab.sideTab = 'monitor'; layout.sideTab = 'monitor'; saveLayout(); }
-    }
-    syncSideVisibility(tab);
-    if (tab && preset === 'term-sftp' && !tab.sftpLoaded) loadSftpDir(tab, tab.sftpPath);
-    if (tab && preset === 'full') { renderMonitor(tab); refreshMonitorOnce(tab, false); }
+    $('#ws-toggle-left-btn')?.classList.toggle('active', !!layout.showLeft);
+    $('#ws-toggle-files-btn')?.classList.toggle('active', !!layout.showFiles);
+    $$('#ws-left-tabs button').forEach(b => b.classList.toggle('active', b.dataset.left === layout.leftTab));
+    $('#ws-left-status')?.classList.toggle('hidden', layout.leftTab !== 'status');
+    $('#ws-left-docker')?.classList.toggle('hidden', layout.leftTab !== 'docker');
     refitActiveTab();
   }
 
@@ -286,17 +252,17 @@
     return out;
   }
 
-  function processTerminalText(tab, pane, rawText) {
+  function processTerminalText(tab, rawText) {
+    const p = tab.term;
     if (!rawText) return '';
-    // Keep partial trailing ESC sequences across WS chunks intact
-    let input = (pane.escCarry || '') + rawText;
-    pane.escCarry = '';
+    let input = (p.escCarry || '') + rawText;
+    p.escCarry = '';
     const lastEsc = input.lastIndexOf('\x1b');
     if (lastEsc >= 0 && lastEsc > input.length - 64) {
       const tail = input.slice(lastEsc);
       const isComplete = /^(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])$/.test(tail);
       if (!isComplete) {
-        pane.escCarry = tail;
+        p.escCarry = tail;
         input = input.slice(0, lastEsc);
       }
     }
@@ -304,57 +270,50 @@
 
     const parts = input.split(ANSI_SPLIT_RX);
     let out = '';
-    let allowHighlight = prefs.highlight && !pane.inReplay;
+    const allowHighlight = prefs.highlight && !p.inReplay;
 
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
       if (!part) continue;
       if (part[0] === '\x1b') {
         const oscMatch = OSC7_RX.exec(part);
-        if (oscMatch) handleOsc7Path(tab, pane, oscMatch[1]);
-        if (part.includes('\x1b[?1049h') || part.includes('\x1b[?47h')) pane.altScreen = true;
-        else if (part.includes('\x1b[?1049l') || part.includes('\x1b[?47l')) pane.altScreen = false;
+        if (oscMatch) handleOsc7Path(tab, oscMatch[1]);
+        if (part.includes('\x1b[?1049h') || part.includes('\x1b[?47h')) p.altScreen = true;
+        else if (part.includes('\x1b[?1049l') || part.includes('\x1b[?47l')) p.altScreen = false;
         out += part;
       } else {
-        const inAlt = pane.altScreen || pane.term?.buffer?.active?.type === 'alternate';
+        const inAlt = p.altScreen || p.term?.buffer?.active?.type === 'alternate';
         out += (allowHighlight && !inAlt) ? colorPlainSegment(part) : part;
       }
     }
     return out;
   }
 
-  function handleOsc7Path(tab, pane, rawPath) {
+  function handleOsc7Path(tab, rawPath) {
     let decoded = rawPath;
     try { decoded = decodeURIComponent(rawPath); } catch {}
     if (!decoded || !decoded.startsWith('/')) return;
     const norm = normalizePath(decoded);
-    pane.cwd = norm;
-    if (tab.panes[tab.activePane] === pane) {
-      tab.cwd = norm;
-      if (tab.id === activeTabId) renderPaneStatusBar(tab);
-    }
-    if (tab.id === activeTabId && tab.syncCwd && tab.sideTab === 'files' && layout.preset !== 'term' && layout.preset !== 'dual-term') {
-      if (tab.sftpPath !== norm) {
-        clearTimeout(tab.cwdSyncTimer);
-        tab.cwdSyncTimer = setTimeout(() => {
-          if (tab.id === activeTabId && tab.syncCwd && tab.sftpPath !== norm) {
-            loadSftpDir(tab, norm, { silent: true });
-          }
-        }, 280);
-      }
+    tab.cwd = norm;
+    if (tab.id === activeTabId) renderStatusBar(tab);
+    if (tab.id === activeTabId && tab.syncCwd && layout.showFiles && tab.sftpPath !== norm) {
+      clearTimeout(tab.cwdSyncTimer);
+      tab.cwdSyncTimer = setTimeout(() => {
+        if (tab.id === activeTabId && tab.syncCwd && tab.sftpPath !== norm) {
+          loadSftpDir(tab, norm, { silent: true });
+        }
+      }, 280);
     }
   }
 
-  // --- Pane Creation, Zero-Width Guard & WebSocket Lifecycle ---
-  function createPaneState(tab, slot) {
+  // --- Terminal Lifecycle, Zero-Width Guard, Focus & Safe Copy/Paste ---
+  function createTermState(tab) {
     const box = document.createElement('div');
     box.className = 'ws-xterm-instance hidden';
     box.style.cssText = 'width:100%;height:100%;';
-    const host = $(`#ws-xterm-${slot}`);
-    if (host) host.appendChild(box);
+    $('#ws-xterm-host')?.appendChild(box);
 
-    const pane = {
-      slot,
+    const p = {
       box,
       term: null,
       fitAddon: null,
@@ -370,8 +329,7 @@
       altScreen: false,
       hadOutput: false,
       escCarry: '',
-      cwd: '',
-      status: 'idle', // idle | connecting | live | detached | error | closed
+      status: 'idle',
       statusText: '未连接',
       autoCopyTimer: null,
       resizeObserver: null
@@ -379,10 +337,10 @@
 
     const ro = new ResizeObserver(() => {
       if (tab.id !== activeTabId) return;
-      checkAndFitPane(tab, pane);
+      checkAndFitTab(tab);
     });
     ro.observe(box);
-    pane.resizeObserver = ro;
+    p.resizeObserver = ro;
 
     box.addEventListener('dragover', e => {
       if (e.dataTransfer?.types?.includes('text/sp-remote-path')) {
@@ -394,35 +352,37 @@
       const remotePath = e.dataTransfer?.getData('text/sp-remote-path');
       if (remotePath) {
         e.preventDefault();
-        focusPane(tab, slot);
-        sendRawToPane(pane, shellQuote(remotePath) + ' ');
-        pane.term?.focus();
+        sendRaw(p, shellQuote(remotePath) + ' ');
+        p.term?.focus();
       }
     });
 
-    return pane;
+    return p;
   }
 
-  function checkAndFitPane(tab, pane) {
-    if (!pane || pane.box.classList.contains('hidden')) return;
-    const w = pane.box.clientWidth;
-    const h = pane.box.clientHeight;
-    const zeroEl = $(`#ws-zero-${pane.slot}`);
+  function checkAndFitTab(tab) {
+    if (!tab) return;
+    const p = tab.term;
+    if (!p || p.box.classList.contains('hidden')) return;
+    const w = p.box.clientWidth;
+    const h = p.box.clientHeight;
+    const zeroEl = $('#ws-zero-overlay');
 
     if (w < 60 || h < 40) {
-      if (!pane.opened && zeroEl && tab.id === activeTabId) zeroEl.classList.remove('hidden');
+      if (!p.opened && zeroEl && tab.id === activeTabId) zeroEl.classList.remove('hidden');
       return;
     }
 
-    if (zeroEl) zeroEl.classList.add('hidden');
-    pane.hasRealSize = true;
+    zeroEl?.classList.add('hidden');
+    p.hasRealSize = true;
 
-    if (!pane.opened) {
+    if (!p.opened) {
       if (typeof window.Terminal !== 'function') return;
       const effectiveTheme = (layout.dark && prefs.theme === 'light') ? 'slate' : prefs.theme;
       const term = new window.Terminal({
         allowProposedApi: true,
         cursorBlink: true,
+        cursorStyle: 'block',
         fontFamily: '"Cascadia Code", Consolas, "JetBrains Mono", ui-monospace, monospace',
         fontSize: prefs.fontSize,
         lineHeight: prefs.lineHeight,
@@ -436,10 +396,7 @@
       const searchAddon = window.SearchAddon ? new window.SearchAddon.SearchAddon() : null;
       const unicodeAddon = window.Unicode11Addon ? new window.Unicode11Addon.Unicode11Addon() : null;
       const webLinksAddon = window.WebLinksAddon
-        ? new window.WebLinksAddon.WebLinksAddon((e, uri) => {
-            if (!uri) return;
-            window.open(uri, '_blank', 'noopener,noreferrer');
-          })
+        ? new window.WebLinksAddon.WebLinksAddon((e, uri) => { if (uri) window.open(uri, '_blank', 'noopener,noreferrer'); })
         : null;
 
       if (fitAddon) term.loadAddon(fitAddon);
@@ -450,58 +407,57 @@
       }
       if (webLinksAddon) term.loadAddon(webLinksAddon);
 
-      term.open(pane.box);
-      pane.term = term;
-      pane.fitAddon = fitAddon;
-      pane.searchAddon = searchAddon;
-      pane.opened = true;
+      term.open(p.box);
+      p.term = term;
+      p.fitAddon = fitAddon;
+      p.searchAddon = searchAddon;
+      p.opened = true;
 
-      if (searchAddon) {
+      if (searchAddon?.onDidChangeResults) {
         searchAddon.onDidChangeResults(e => {
-          if (tab.id !== activeTabId || tab.activePane !== pane.slot) return;
+          if (tab.id !== activeTabId) return;
           const cntEl = $('#ws-search-count');
           if (cntEl) cntEl.textContent = e && e.resultCount > 0 ? `${e.resultIndex + 1}/${e.resultCount}` : '0 匹配';
         });
       }
 
       term.onData(data => {
-        const out = applyVKeyMods(data);
-        sendRawToPane(pane, out);
+        sendRaw(p, applyVKeyMods(data));
       });
 
       term.onSelectionChange(() => {
         if (!prefs.autoCopy || !term.hasSelection()) return;
-        clearTimeout(pane.autoCopyTimer);
-        pane.autoCopyTimer = setTimeout(() => {
+        clearTimeout(p.autoCopyTimer);
+        p.autoCopyTimer = setTimeout(() => {
           const sel = term.getSelection();
           if (sel) C().copyText(sel, '已自动复制');
         }, 120);
       });
 
       term.attachCustomKeyEventHandler(ev => {
-        if (ev.type !== 'keydown') return true;
         const k = (ev.key || '').toLowerCase();
-        if ((ev.ctrlKey || ev.metaKey) && k === 'f') {
+        const isCtrl = ev.ctrlKey && !ev.altKey && !ev.metaKey;
+        const isCmd = ev.metaKey && !ev.ctrlKey && !ev.altKey;
+
+        if (ev.type === 'keydown' && (isCtrl || isCmd) && k === 'f') {
           ev.preventDefault();
           openTermSearch();
           return false;
         }
-        if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && k === 'c') {
-          const sel = term.getSelection();
-          if (sel) C().copyText(sel, '已复制选中文本');
+        if ((isCtrl && ev.shiftKey && k === 'c') || (isCmd && !ev.shiftKey && k === 'c') || (isCtrl && !ev.shiftKey && k === 'c' && term.hasSelection())) {
+          if (ev.type === 'keydown') {
+            ev.preventDefault();
+            copyTermSelection(p);
+          }
           return false;
         }
-        if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && k === 'c' && term.hasSelection()) {
-          C().copyText(term.getSelection(), '已复制选中文本');
-          return false;
-        }
-        if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && k === 'v') {
+        if (ev.type === 'keydown' && (isCtrl || isCmd) && ev.shiftKey && k === 'v') {
           ev.preventDefault();
-          pasteClipboardToPane(pane);
+          pasteClipboardToTerm(p);
           return false;
         }
-        if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && k === 'v') {
-          // Stop xterm from emitting ^V while allowing native browser paste event (works over plain HTTP too)
+        if ((isCtrl || isCmd) && !ev.shiftKey && k === 'v') {
+          // Returning false lets browser fire native paste event into xterm even on non-HTTPS LAN IPs
           return false;
         }
         return true;
@@ -509,84 +465,99 @@
 
       term.element?.addEventListener('contextmenu', e => {
         e.preventDefault();
-        focusPane(tab, pane.slot);
         if (prefs.rightClick === 'putty') {
           const sel = term.getSelection();
-          if (sel) {
-            C().copyText(sel, '已复制选中文本');
-            term.clearSelection();
-          } else {
-            pasteClipboardToPane(pane);
-          }
+          if (sel) { C().copyText(sel, '已复制选中内容'); term.clearSelection(); term.focus(); }
+          else pasteClipboardToTerm(p);
         } else {
           ctxTarget.tabId = tab.id;
-          ctxTarget.paneSlot = pane.slot;
           showContextMenu('#ws-term-ctx', e.clientX, e.clientY);
         }
       });
 
-      pane.box.addEventListener('pointerdown', () => focusPane(tab, pane.slot));
-
       try { fitAddon?.fit(); } catch {}
-      if (pane.pendingWrites.length) {
-        const queued = pane.pendingWrites.splice(0);
-        for (const chunk of queued) term.write(chunk);
+      if (p.pendingWrites.length) {
+        for (const chunk of p.pendingWrites.splice(0)) term.write(chunk);
       }
-      if (pane.connectWanted && !pane.ws) {
-        openPaneWebSocket(tab, pane);
-      }
+      if (p.connectWanted && !p.ws && !p.openingWs) openTabWebSocket(tab);
+      if (tab.id === activeTabId) term.focus();
       return;
     }
 
     try {
-      pane.fitAddon?.fit();
-      if (pane.ws?.readyState === WebSocket.OPEN && pane.term) {
-        pane.ws.send(JSON.stringify({ type: 'resize', cols: pane.term.cols, rows: pane.term.rows }));
+      p.fitAddon?.fit();
+      if (p.ws?.readyState === WebSocket.OPEN && p.term) {
+        p.ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
       }
     } catch {}
   }
 
-  function writeToPane(pane, text) {
+  function writeToTabTerm(tab, text) {
     if (!text) return;
-    pane.hadOutput = true;
-    if (pane.opened && pane.term) {
-      pane.term.write(text);
+    const p = tab.term;
+    p.hadOutput = true;
+    if (p.opened && p.term) {
+      p.term.write(text);
     } else {
-      pane.pendingWrites.push(text);
-      if (pane.pendingWrites.length > 400) pane.pendingWrites.shift();
+      p.pendingWrites.push(text);
+      if (p.pendingWrites.length > 400) p.pendingWrites.shift();
     }
   }
 
-  function sendRawToPane(pane, str) {
-    if (!pane || !str || pane.ws?.readyState !== WebSocket.OPEN) return;
-    pane.ws.send(textEncoder.encode(str));
+  function sendRaw(p, str) {
+    if (!p || !str || p.ws?.readyState !== WebSocket.OPEN) return;
+    p.ws.send(textEncoder.encode(str));
   }
 
-  function pasteToPane(pane, txt) {
-    if (!pane || !txt || pane.ws?.readyState !== WebSocket.OPEN) return C().toast('终端尚未连接');
-    if (pane.term?.paste) pane.term.paste(txt);
-    else sendRawToPane(pane, txt);
-    pane.term?.focus();
+  async function copyTermSelection(p) {
+    if (!p?.term || !p.term.hasSelection()) {
+      C().toast('请先在终端内划选文本');
+      p?.term?.focus();
+      return;
+    }
+    const sel = p.term.getSelection();
+    await C().copyText(sel, '已复制选中内容');
+    p.term.focus();
   }
 
-  async function pasteClipboardToPane(pane) {
-    if (!pane || pane.ws?.readyState !== WebSocket.OPEN) return C().toast('终端尚未连接');
-    try {
-      if (navigator.clipboard?.readText && window.isSecureContext) {
+  function pasteTextToTerm(p, txt) {
+    if (!p || !txt || p.ws?.readyState !== WebSocket.OPEN) return C().toast('终端尚未连接');
+    if (p.term?.paste) p.term.paste(txt);
+    else sendRaw(p, txt);
+    p.term?.focus();
+  }
+
+  function openPasteBox() {
+    hideAllMenus();
+    const box = $('#ws-term-paste-box');
+    const ta = $('#ws-term-paste-input');
+    if (!box || !ta) return;
+    box.classList.remove('hidden');
+    ta.value = '';
+    ta.focus();
+  }
+
+  function closePasteBox() {
+    const box = $('#ws-term-paste-box');
+    if (box && !box.classList.contains('hidden')) {
+      box.classList.add('hidden');
+      $('#ws-term-paste-input').value = '';
+      getActiveTab()?.term?.term?.focus();
+    }
+  }
+
+  async function pasteClipboardToTerm(p) {
+    if (!p || p.ws?.readyState !== WebSocket.OPEN) return C().toast('终端尚未连接');
+    if (navigator.clipboard?.readText && window.isSecureContext) {
+      try {
         const txt = await navigator.clipboard.readText();
-        if (txt) pasteToPane(pane, txt);
-        else C().toast('剪贴板为空');
-        pane.term?.focus();
+        if (txt) { pasteTextToTerm(p, txt); return; }
+        C().toast('剪贴板为空');
+        p.term?.focus();
         return;
-      }
-    } catch {}
-    const vals = await openPrompt({
-      title: '粘贴文本到终端',
-      desc: '当前浏览环境不支持静默读取剪贴板，请按 Ctrl+V 或右键粘贴到下方确认发送：',
-      fields: [{ label: '待发送内容', value: '', placeholder: '在此粘贴文本或命令…', multiline: true }]
-    });
-    if (vals?.[0]) pasteToPane(pane, vals[0]);
-    else pane.term?.focus();
+      } catch {}
+    }
+    openPasteBox();
   }
 
   function applyVKeyMods(data) {
@@ -604,147 +575,135 @@
     return out;
   }
 
-  function openPaneWebSocket(tab, pane, resumeId = null) {
-    pane.connectWanted = true;
-    if (resumeId !== null) pane.sessionId = resumeId;
-    if (!pane.hasRealSize) {
-      checkAndFitPane(tab, pane);
-      if (!pane.hasRealSize) return; // ResizeObserver will trigger connect when visible
+  function openTabWebSocket(tab, resumeId = null) {
+    const p = tab.term;
+    if (p.openingWs) return;
+    p.connectWanted = true;
+    if (resumeId !== null) p.sessionId = resumeId;
+    if (!p.hasRealSize) {
+      p.openingWs = true;
+      try { checkAndFitTab(tab); } finally { p.openingWs = false; }
+      if (!p.hasRealSize) return;
     }
 
-    if (pane.ws) {
-      try { pane.ws.onclose = null; pane.ws.close(); } catch {}
-      pane.ws = null;
+    if (p.ws) {
+      try { p.ws.onclose = null; p.ws.close(); } catch {}
+      p.ws = null;
     }
 
     const srv = C().getServers().find(s => s.id === tab.serverId);
     if (!srv) {
-      setPaneStatus(tab, pane, 'error', '主机已被删除');
+      setTabStatus(tab, 'error', '主机已被删除');
       return;
     }
 
-    pane.decoder = new TextDecoder('utf-8', { fatal: false });
-    pane.escCarry = '';
-    pane.altScreen = false;
-    pane.inReplay = false;
-    setPaneStatus(tab, pane, 'busy', pane.sessionId ? '恢复会话中…' : '连接 SSH 中…');
-    hidePaneOverlay(tab, pane);
+    p.decoder = new TextDecoder('utf-8', { fatal: false });
+    p.escCarry = '';
+    p.altScreen = false;
+    p.inReplay = false;
+    setTabStatus(tab, 'busy', p.sessionId ? '恢复会话中…' : '连接 SSH 中…');
+    if (tab.id === activeTabId) $('#ws-term-overlay')?.classList.add('hidden');
 
-    const cols = pane.term?.cols || 120;
-    const rows = pane.term?.rows || 32;
+    const cols = p.term?.cols || 120;
+    const rows = p.term?.rows || 32;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const q = new URLSearchParams({ cols: String(cols), rows: String(rows) });
-    if (pane.sessionId) q.set('sessionId', pane.sessionId);
+    if (p.sessionId) q.set('sessionId', p.sessionId);
 
     const ws = new WebSocket(`${proto}//${location.host}/api/servers/${srv.id}/terminal?${q}`);
     ws.binaryType = 'arraybuffer';
-    pane.ws = ws;
+    p.ws = ws;
 
     ws.onopen = () => {
-      if (pane.ws !== ws) return;
-      setPaneStatus(tab, pane, 'live', `已连接 ${srv.username}@${srv.host}`);
-      if (pane.term) {
-        ws.send(JSON.stringify({ type: 'resize', cols: pane.term.cols, rows: pane.term.rows }));
-        if (tab.id === activeTabId && tab.activePane === pane.slot) pane.term.focus();
+      if (p.ws !== ws) return;
+      setTabStatus(tab, 'live', `已连接 ${srv.username}@${srv.host}`);
+      if (p.term) {
+        ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
+        if (tab.id === activeTabId) p.term.focus();
       }
     };
 
     ws.onmessage = ev => {
-      if (pane.ws !== ws) return;
+      if (p.ws !== ws) return;
       if (typeof ev.data === 'string') {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'session') {
-            if (msg.sessionId) pane.sessionId = msg.sessionId;
+            if (msg.sessionId) p.sessionId = msg.sessionId;
             if (msg.resumed) {
-              pane.inReplay = true;
-              pane.term?.reset();
-            } else if (pane.hadOutput) {
-              writeToPane(pane, '\r\n\x1b[2m─── 原后台会话已结束，已建立新 Shell ───\x1b[0m\r\n');
+              p.inReplay = true;
+              p.term?.reset();
+            } else if (p.hadOutput) {
+              writeToTabTerm(tab, '\r\n\x1b[2m─── 原后台会话已结束，已建立新 Shell ───\x1b[0m\r\n');
             }
             saveTabsState();
             refreshSuspendedSessions(true);
           } else if (msg.type === 'replay_end') {
-            pane.inReplay = false;
-            writeToPane(pane, `\r\n\x1b[2m─── 已从后台恢复会话并重放缓冲 (${pane.sessionId.slice(0, 8)}) ───\x1b[0m\r\n`);
+            p.inReplay = false;
+            writeToTabTerm(tab, `\r\n\x1b[2m─── 已从后台恢复会话 (${p.sessionId.slice(0, 8)}) ───\x1b[0m\r\n`);
           }
         } catch {}
         return;
       }
       const chunk = new Uint8Array(ev.data);
-      const rawText = pane.decoder.decode(chunk, { stream: true });
-      const processed = processTerminalText(tab, pane, rawText);
-      writeToPane(pane, processed);
+      const rawText = p.decoder.decode(chunk, { stream: true });
+      writeToTabTerm(tab, processTerminalText(tab, rawText));
     };
 
     ws.onclose = ev => {
-      if (pane.ws !== ws) return;
-      pane.ws = null;
-      const tail = pane.decoder.decode();
-      if (tail) writeToPane(pane, processTerminalText(tab, pane, tail));
+      if (p.ws !== ws) return;
+      p.ws = null;
+      const tail = p.decoder.decode();
+      if (tail) writeToTabTerm(tab, processTerminalText(tab, tail));
 
       const reason = ev.reason || '';
       if (reason === 'Session closed' || reason === 'Connect failed') {
-        pane.sessionId = null;
-        setPaneStatus(tab, pane, reason === 'Connect failed' ? 'error' : 'closed', reason === 'Connect failed' ? '连接失败' : '会话已关闭');
-        showPaneOverlay(tab, pane, reason === 'Connect failed' ? 'SSH 连接失败或认证拒绝' : '远端终端会话已结束');
+        p.sessionId = null;
+        setTabStatus(tab, reason === 'Connect failed' ? 'error' : 'closed', reason === 'Connect failed' ? '连接失败' : '会话已关闭');
+        if (tab.id === activeTabId) showTermOverlay(reason === 'Connect failed' ? 'SSH 连接失败或认证拒绝' : '远端终端会话已结束');
         saveTabsState();
       } else if (reason === 'Reattached elsewhere') {
-        setPaneStatus(tab, pane, 'detached', '已被其他窗口接管');
-        showPaneOverlay(tab, pane, '此会话已在其他标签或浏览器窗口接管');
+        setTabStatus(tab, 'detached', '已被其他窗口接管');
+        if (tab.id === activeTabId) showTermOverlay('此会话已在其他标签或浏览器窗口接管');
       } else {
-        setPaneStatus(tab, pane, 'error', '连接已断开（后台保持运行）');
-        showPaneOverlay(tab, pane, '网络连接已断开，后端仍挂起保持会话，可一键恢复');
+        setTabStatus(tab, 'error', '连接已断开（后台保持运行）');
+        if (tab.id === activeTabId) showTermOverlay('网络连接已断开，后端仍挂起保持会话，可点击重连恢复');
         refreshSuspendedSessions(true);
       }
       renderTabBar();
     };
   }
 
-  function setPaneStatus(tab, pane, status, text) {
-    pane.status = status;
-    pane.statusText = text;
-    if (tab.id === activeTabId) renderPaneStatusBar(tab);
+  function showTermOverlay(msg) {
+    const mEl = $('#ws-overlay-msg');
+    if (mEl) mEl.textContent = msg;
+    $('#ws-term-overlay')?.classList.remove('hidden');
+  }
+
+  function setTabStatus(tab, status, text) {
+    tab.term.status = status;
+    tab.term.statusText = text;
+    if (tab.id === activeTabId) renderStatusBar(tab);
     renderTabBar();
   }
 
-  function showPaneOverlay(tab, pane, msg) {
-    if (tab.id !== activeTabId) return;
-    const ov = $(`#ws-overlay-${pane.slot}`);
-    const mEl = $(`#ws-overlay-msg-${pane.slot}`);
-    if (mEl) mEl.textContent = msg;
-    if (ov) ov.classList.remove('hidden');
-  }
-
-  function hidePaneOverlay(tab, pane) {
-    if (tab.id !== activeTabId) return;
-    $(`#ws-overlay-${pane.slot}`)?.classList.add('hidden');
+  function closeTabConnection(p, suspend = false) {
+    if (!p) return;
+    if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+      try {
+        p.ws.onclose = null;
+        p.ws.send(JSON.stringify({ type: suspend ? 'suspend' : 'close' }));
+        p.ws.close(1000, suspend ? 'Suspended' : 'Closed');
+      } catch {}
+    } else if (!suspend && p.sessionId) {
+      C().api(`/api/terminal-sessions/${p.sessionId}`, { method: 'DELETE' }).catch(() => {});
+    }
+    p.ws = null;
   }
 
   // --- Tabs Management ---
-  function closePaneConnection(pane, suspend = false) {
-    if (!pane) return;
-    if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
-      try {
-        pane.ws.onclose = null;
-        pane.ws.send(JSON.stringify({ type: suspend ? 'suspend' : 'close' }));
-        pane.ws.close(1000, suspend ? 'Suspended' : 'Closed');
-      } catch {}
-    } else if (!suspend && pane.sessionId) {
-      C().api(`/api/terminal-sessions/${pane.sessionId}`, { method: 'DELETE' }).catch(() => {});
-    }
-    pane.ws = null;
-    if (!suspend) {
-      pane.sessionId = null;
-      pane.connectWanted = false;
-      pane.status = 'idle';
-      pane.statusText = '未连接';
-    }
-  }
-
-  function createTab(server, { initialCwd = null, mode = 'terminal', sessionIdA = null, sessionIdB = null, splitMode = null, title = null, activate = true } = {}) {
+  function createTab(server, { initialCwd = null, mode = 'terminal', sessionId = null, title = null, activate = true } = {}) {
     const startPath = initialCwd || (server.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || '/';
-    const resolvedSplit = splitMode || (sessionIdB ? 'vertical' : 'none');
     const tab = {
       id: uid(),
       serverId: server.id,
@@ -753,37 +712,31 @@
       syncCwd: true,
       sftpPath: startPath,
       sftpEntries: [],
+      sftpFilter: '',
       sftpSelected: new Set(),
       sftpLoaded: false,
       sftpLoadingPath: null,
-      sideTab: mode === 'sftp' ? 'files' : (mode === 'monitor' ? 'monitor' : layout.sideTab),
-      splitMode: resolvedSplit,
-      splitRatio: 50,
-      activePane: 'a',
-      panes: {},
+      filesTab: 'list', // 'list' | editor remote path
       editorTabs: [],
-      activeEditorPath: null,
-      monHistory: { cpu: [], mem: [], rx: [], tx: [] },
-      lastSnap: null,
+      term: null,
+      monHistory: { cpu: [], rx: [], tx: [] },
+      lastSnap: C().getSnapshots().get(server.id) || null,
       monBusy: false,
       dockerData: null,
       serviceData: null,
       cwdSyncTimer: null
     };
-    tab.panes.a = createPaneState(tab, 'a');
-    tab.panes.b = createPaneState(tab, 'b');
-    tab.panes.a.sessionId = sessionIdA || null;
-    tab.panes.b.sessionId = sessionIdB || null;
+    tab.term = createTermState(tab);
+    tab.term.sessionId = sessionId || null;
     tabs.push(tab);
 
-    if (mode === 'sftp' && (layout.preset === 'term' || layout.preset === 'dual-term')) {
-      layout.preset = 'term-sftp';
+    if (mode === 'sftp' && !layout.showFiles) {
+      layout.showFiles = true;
       saveLayout();
     }
 
     if (activate) activateTab(tab.id);
-    openPaneWebSocket(tab, tab.panes.a, tab.panes.a.sessionId);
-    if (resolvedSplit !== 'none') openPaneWebSocket(tab, tab.panes.b, tab.panes.b.sessionId);
+    openTabWebSocket(tab, tab.term.sessionId);
     updateCounts();
     saveTabsState();
     return tab;
@@ -793,14 +746,10 @@
     activeTabId = tabId;
     const tab = getActiveTab();
     $('#ws-empty')?.classList.toggle('hidden', !!tab);
-    $('#ws-split-body')?.classList.toggle('hidden', !tab);
+    $('#ws-workbench')?.classList.toggle('hidden', !tab);
 
-    for (const t of tabs) {
-      const show = t === tab;
-      t.panes.a.box.classList.toggle('hidden', !show);
-      t.panes.b.box.classList.toggle('hidden', !show || t.splitMode === 'none');
-    }
-
+    for (const t of tabs) t.term.box.classList.toggle('hidden', t !== tab);
+    closePasteBox();
     renderTabBar();
     updateBroadcastPopover();
 
@@ -810,99 +759,36 @@
       return;
     }
 
-    $('#ws-term-grid')?.setAttribute('data-split', tab.splitMode);
-    $('#ws-pane-splitter')?.classList.toggle('hidden', tab.splitMode === 'none');
-    $('#ws-pane-b')?.classList.toggle('hidden', tab.splitMode === 'none');
-    $('#ws-unsplit-btn')?.classList.toggle('hidden', tab.splitMode === 'none');
+    applyPanelLayout();
+    renderStatusBar(tab);
     $('#ws-sync-cwd-btn')?.classList.toggle('active', !!tab.syncCwd);
     $('#ws-hl-btn')?.classList.toggle('active', !!prefs.highlight);
-    applySplitRatio(tab);
-    focusPane(tab, tab.activePane, { skipTermFocus: true });
-    renderPaneStatusBar(tab);
-    syncSideVisibility(tab);
+    $('#ws-sftp-filter').value = tab.sftpFilter || '';
 
-    for (const slot of ['a', 'b']) {
-      const p = tab.panes[slot];
-      const dead = p.status === 'error' || p.status === 'closed' || p.status === 'detached';
-      if (dead && (slot === 'a' || tab.splitMode !== 'none')) showPaneOverlay(tab, p, p.statusText);
-      else hidePaneOverlay(tab, p);
-    }
+    const st = tab.term.status;
+    if (st === 'error' || st === 'closed' || st === 'detached') showTermOverlay(tab.term.statusText);
+    else $('#ws-term-overlay')?.classList.add('hidden');
 
-    const sideVisible = layout.preset === 'term-sftp' || layout.preset === 'full';
-    if (sideVisible && tab.sideTab === 'files') {
+    renderMonitor(tab);
+    renderLeftHistory();
+    refreshMonitorOnce(tab, false);
+
+    if (layout.showFiles) {
       if (!tab.sftpLoaded) loadSftpDir(tab, tab.sftpPath);
       else renderSftpTable(tab);
-    } else if (sideVisible && tab.sideTab === 'monitor') {
-      renderMonitor(tab);
-      refreshMonitorOnce(tab, false);
     }
+    switchFilesAreaTab(tab, tab.filesTab);
 
-    renderEditorTabs(tab);
-    syncEditorHostToTab(tab);
-    requestAnimationFrame(() => refitTab(tab));
+    requestAnimationFrame(() => {
+      checkAndFitTab(tab);
+      tab.term.term?.focus();
+    });
     saveTabsState();
-  }
-
-  function setTabSplit(tab, mode) {
-    tab.splitMode = mode;
-    if (tab.id === activeTabId) {
-      $('#ws-term-grid')?.setAttribute('data-split', mode);
-      $('#ws-pane-splitter')?.classList.toggle('hidden', mode === 'none');
-      $('#ws-pane-b')?.classList.toggle('hidden', mode === 'none');
-      $('#ws-unsplit-btn')?.classList.toggle('hidden', mode === 'none');
-      tab.panes.b.box.classList.toggle('hidden', mode === 'none');
-      applySplitRatio(tab);
-    }
-    if (mode !== 'none' && !tab.panes.b.ws && !tab.panes.b.connectWanted) {
-      openPaneWebSocket(tab, tab.panes.b, tab.panes.b.sessionId);
-    }
-    if (mode === 'none') {
-      closePaneConnection(tab.panes.b, false);
-      hidePaneOverlay(tab, tab.panes.b);
-      tab.activePane = 'a';
-      focusPane(tab, 'a');
-    }
-    requestAnimationFrame(() => refitTab(tab));
-    updateBroadcastPopover();
-    saveTabsState();
-  }
-
-  function applySplitRatio(tab) {
-    const aEl = $('#ws-pane-a');
-    const bEl = $('#ws-pane-b');
-    if (!aEl || !bEl) return;
-    if (tab.splitMode === 'none') {
-      aEl.style.flex = '1 1 100%';
-    } else {
-      aEl.style.flex = `1 1 ${tab.splitRatio}%`;
-      bEl.style.flex = `1 1 ${100 - tab.splitRatio}%`;
-    }
-  }
-
-  function focusPane(tab, slot, { skipTermFocus = false } = {}) {
-    tab.activePane = slot;
-    const p = tab.panes[slot];
-    if (p?.cwd) tab.cwd = p.cwd;
-    if (tab.id === activeTabId) {
-      $('#ws-pane-a')?.classList.toggle('active-pane', slot === 'a');
-      $('#ws-pane-b')?.classList.toggle('active-pane', slot === 'b');
-      renderPaneStatusBar(tab);
-      if (p?.cwd && tab.syncCwd && tab.sideTab === 'files' && layout.preset !== 'term' && layout.preset !== 'dual-term' && tab.sftpPath !== p.cwd) {
-        loadSftpDir(tab, p.cwd, { silent: true });
-      }
-      if (!skipTermFocus) p?.term?.focus();
-    }
-  }
-
-  function refitTab(tab) {
-    if (!tab || tab.id !== activeTabId) return;
-    checkAndFitPane(tab, tab.panes.a);
-    if (tab.splitMode !== 'none') checkAndFitPane(tab, tab.panes.b);
   }
 
   function refitActiveTab() {
     const t = getActiveTab();
-    if (t) requestAnimationFrame(() => refitTab(t));
+    if (t) requestAnimationFrame(() => checkAndFitTab(t));
   }
 
   async function closeTab(tabId, { suspend = false } = {}) {
@@ -913,15 +799,11 @@
     if (dirtyEditors.length && !confirm(`标签「${tab.title}」有 ${dirtyEditors.length} 个未保存文件，确定关闭吗？`)) {
       return;
     }
-
     clearTimeout(tab.cwdSyncTimer);
-    for (const slot of ['a', 'b']) {
-      const p = tab.panes[slot];
-      closePaneConnection(p, suspend);
-      p.resizeObserver?.disconnect();
-      p.term?.dispose();
-      p.box.remove();
-    }
+    closeTabConnection(tab.term, suspend);
+    tab.term.resizeObserver?.disconnect();
+    tab.term.term?.dispose();
+    tab.term.box.remove();
 
     tabs.splice(ix, 1);
     if (activeTabId === tabId) {
@@ -941,41 +823,32 @@
     const bar = $('#ws-tab-bar');
     if (!bar) return;
     bar.innerHTML = tabs.map(t => {
-      const p = t.panes[t.activePane] || t.panes.a;
-      const dotCls = p.status === 'live' ? 'live' : (p.status === 'busy' ? 'busy' : (p.status === 'error' ? 'err' : ''));
-      const active = t.id === activeTabId ? ' active' : '';
-      const splitBadge = t.splitMode !== 'none' ? ' <span style="opacity:.65;font-size:10px">[分屏]</span>' : '';
-      return `<div class="ws-tab${active}" data-ws-tab="${t.id}" role="tab" aria-selected="${t.id === activeTabId}">
+      const st = t.term.status;
+      const dotCls = st === 'live' ? 'live' : (st === 'busy' ? 'busy' : (st === 'error' ? 'err' : ''));
+      return `<div class="ws-tab${t.id === activeTabId ? ' active' : ''}" data-ws-tab="${t.id}" role="tab" aria-selected="${t.id === activeTabId}">
         <span class="ws-tab-dot ${dotCls}"></span>
-        <span class="ws-tab-title" title="${C().escapeHtml(t.title)}">${C().escapeHtml(t.title)}${splitBadge}</span>
-        <button type="button" class="ws-tab-close" data-ws-tab-close="${t.id}" title="关闭会话标签">×</button>
+        <span class="ws-tab-title" title="${C().escapeHtml(t.title)}">${C().escapeHtml(t.title)}</span>
+        <button type="button" class="ws-tab-close" data-ws-tab-close="${t.id}" title="关闭标签">×</button>
       </div>`;
     }).join('');
   }
 
-  function renderPaneStatusBar(tab) {
-    const p = getActivePane(tab);
-    if (!p) return;
+  function renderStatusBar(tab) {
+    const p = tab.term;
     const dot = $('#ws-conn-dot');
     const txt = $('#ws-conn-text');
     const cwdEl = $('#ws-cwd-badge');
     if (dot) dot.className = 'ws-dot ' + (p.status === 'live' ? 'live' : (p.status === 'busy' ? 'busy' : (p.status === 'error' ? 'err' : '')));
-    if (txt) {
-      const splitTag = tab.splitMode !== 'none' ? ` [窗格 ${tab.activePane === 'a' ? '1' : '2'}]` : '';
-      txt.textContent = p.statusText + splitTag;
-    }
+    if (txt) txt.textContent = p.statusText;
     if (cwdEl) {
-      const dir = p.cwd || tab.cwd;
-      cwdEl.textContent = dir || '';
-      cwdEl.classList.toggle('hidden', !dir);
+      cwdEl.textContent = tab.cwd || '';
+      cwdEl.classList.toggle('hidden', !tab.cwd);
     }
   }
 
-  // --- Terminal Search ---
+  // --- Terminal Search & Troubleshoot Context ---
   function openTermSearch() {
-    const bar = $('#ws-term-search');
-    if (!bar) return;
-    bar.classList.remove('hidden');
+    $('#ws-term-search')?.classList.remove('hidden');
     const inp = $('#ws-search-input');
     inp?.focus();
     inp?.select();
@@ -984,11 +857,11 @@
 
   function runTermSearch(forward = true) {
     const tab = getActiveTab();
-    const pane = getActivePane(tab);
-    const termVal = $('#ws-search-input')?.value || '';
-    if (!pane?.searchAddon || !termVal) {
+    const sa = tab?.term?.searchAddon;
+    const val = $('#ws-search-input')?.value || '';
+    if (!sa || !val) {
       if ($('#ws-search-count')) $('#ws-search-count').textContent = '';
-      pane?.searchAddon?.clearDecorations();
+      sa?.clearDecorations();
       return;
     }
     const opts = {
@@ -1002,14 +875,13 @@
         activeMatchBackground: 'rgba(245, 158, 11, 0.55)'
       }
     };
-    const found = forward ? pane.searchAddon.findNext(termVal, opts) : pane.searchAddon.findPrevious(termVal, opts);
+    const found = forward ? sa.findNext(val, opts) : sa.findPrevious(val, opts);
     if (!found && $('#ws-search-count')) $('#ws-search-count').textContent = '0 匹配';
   }
 
-  // --- Troubleshoot Context Copy ---
-  function copyTroubleshootContext(tab, pane) {
+  function copyTroubleshootContext(tab) {
     const srv = C().getServers().find(s => s.id === tab.serverId);
-    const buf = pane.term?.buffer?.active;
+    const buf = tab.term.term?.buffer?.active;
     const tailLines = [];
     if (buf) {
       let i = buf.length - 1;
@@ -1023,8 +895,8 @@
     const md = [
       `### 主机排错上下文`,
       `- 主机：${srv ? `${srv.name} (${srv.username}@${srv.host}:${srv.port})` : tab.title}`,
-      `- 当前目录：\`${pane.cwd || tab.cwd || '~'}\``,
-      `- 连接状态：${pane.statusText}`,
+      `- 当前目录：\`${tab.cwd || '~'}\``,
+      `- 连接状态：${tab.term.statusText}`,
       ``,
       '```text',
       tailLines.join('\n') || '(当前缓冲区为空)',
@@ -1033,21 +905,203 @@
     C().copyText(md, '已复制主机/目录与最近 40 行排错上下文');
   }
 
-  // --- Side Panel & SFTP ---
-  function switchSideTab(tab, side) {
-    tab.sideTab = side;
-    layout.sideTab = side;
-    layout.preset = side === 'monitor' ? 'full' : 'term-sftp';
-    saveLayout();
-    syncSideVisibility(tab);
-    if (side === 'files') {
-      if (!tab.sftpLoaded) loadSftpDir(tab, tab.sftpPath);
-      else renderSftpTable(tab);
-      syncEditorHostToTab(tab);
-    } else {
-      renderMonitor(tab);
-      refreshMonitorOnce(tab, false);
+  // --- Left Resource Monitor, Docker & Command History ---
+  function renderSparklineSvg(svgEl, seriesA, colorA, maxVal, seriesB = null, colorB = null) {
+    if (!svgEl) return;
+    const w = 240, h = 42;
+    const buildPath = (arr, mx) => {
+      if (!arr.length) return '';
+      const pts = arr.slice(-MAX_SPARK_POINTS);
+      const step = pts.length > 1 ? w / (MAX_SPARK_POINTS - 1) : w;
+      const offsetX = w - (pts.length - 1) * step;
+      return pts.map((v, i) => {
+        const x = Math.max(0, Math.min(w, offsetX + i * step)).toFixed(1);
+        const norm = mx > 0 ? Math.min(1, Math.max(0, v / mx)) : 0;
+        const y = (h - 4 - norm * (h - 8)).toFixed(1);
+        return `${x},${y}`;
+      }).join(' ');
+    };
+    const ceiling = Math.max(maxVal || 100, ...(seriesA || [0]), ...(seriesB || [0]), 1);
+    const ptsA = buildPath(seriesA, ceiling);
+    let html = `<line x1="0" y1="21" x2="240" y2="21" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3,3"/>`;
+    if (ptsA) html += `<polyline fill="none" stroke="${colorA}" stroke-width="2" stroke-linejoin="round" points="${ptsA}"/>`;
+    if (seriesB) {
+      const ptsB = buildPath(seriesB, ceiling);
+      if (ptsB) html += `<polyline fill="none" stroke="${colorB}" stroke-width="2" stroke-linejoin="round" points="${ptsB}"/>`;
     }
+    svgEl.innerHTML = html;
+  }
+
+  function renderMonitor(tab) {
+    const srv = C().getServers().find(s => s.id === tab.serverId);
+    const snap = tab.lastSnap;
+    $('#ws-mon-hostname').textContent = snap?.hostname || srv?.name || tab.title;
+    $('#ws-mon-updated').textContent = snap ? (snap.online ? new Date().toLocaleTimeString() : '离线') : '采集中';
+    $('#ws-mon-hostmeta').textContent = snap?.online
+      ? [snap.osName || 'Linux', snap.cpuCores ? `${snap.cpuCores} vCPU` : '', snap.uptime ? `运行 ${snap.uptime}` : ''].filter(Boolean).join(' · ')
+      : (snap && !snap.online ? `离线: ${snap.error || '连接失败'}` : (srv ? `${srv.username}@${srv.host}:${srv.port}` : '—'));
+
+    const cpuPct = snap?.cpuPercent;
+    const memPct = snap?.memPercent;
+    const swapPct = snap?.swapPercent;
+    const diskPct = snap?.diskPercent;
+
+    $('#ws-kpi-cpu').textContent = cpuPct != null ? `${cpuPct.toFixed(1)}%` : '—';
+    $('#ws-bar-cpu').style.width = `${Math.min(100, cpuPct || 0)}%`;
+    $('#ws-bar-cpu').className = barCls(cpuPct);
+    $('#ws-kpi-load').textContent = `Load: ${snap?.loadAverage || '—'}`;
+
+    $('#ws-kpi-mem').textContent = memPct != null ? `${memPct.toFixed(0)}%` : '—';
+    $('#ws-bar-mem').style.width = `${Math.min(100, memPct || 0)}%`;
+    $('#ws-bar-mem').className = barCls(memPct);
+    $('#ws-kpi-mem-sub').textContent = snap?.memTotalMb ? `${snap.memUsedMb}/${snap.memTotalMb} MB` : '—';
+
+    $('#ws-kpi-swap').textContent = snap?.swapTotalMb > 0 && swapPct != null ? `${swapPct.toFixed(0)}%` : (snap?.online ? '未开启' : '—');
+    $('#ws-bar-swap').style.width = `${Math.min(100, swapPct || 0)}%`;
+    $('#ws-bar-swap').className = barCls(swapPct);
+    $('#ws-kpi-swap-sub').textContent = snap?.swapTotalMb > 0 ? `${snap.swapUsedMb}/${snap.swapTotalMb} MB` : 'Swap 不可用';
+
+    $('#ws-kpi-disk').textContent = diskPct != null ? `${diskPct.toFixed(0)}%` : '—';
+    $('#ws-bar-disk').style.width = `${Math.min(100, diskPct || 0)}%`;
+    $('#ws-bar-disk').className = barCls(diskPct);
+    $('#ws-kpi-disk-sub').textContent = snap?.diskTotalGb != null ? `${snap.diskUsedGb}/${snap.diskTotalGb} GB` : '—';
+
+    $('#ws-kpi-rx').textContent = snap?.netRxBytesPerSec != null ? `↓ ${C().fmtRate(snap.netRxBytesPerSec)}` : '↓ —';
+    $('#ws-kpi-tx').textContent = snap?.netTxBytesPerSec != null ? `↑ ${C().fmtRate(snap.netTxBytesPerSec)}` : '↑ —';
+    $('#ws-kpi-ports').textContent = `${snap?.listeningPortsCount ?? 0} 监听端口`;
+
+    $('#ws-mon-cpu-val').textContent = cpuPct != null ? `${cpuPct.toFixed(1)}%` : '—';
+    $('#ws-mon-net-val').textContent = snap?.netRxBytesPerSec != null ? `${C().fmtRate(snap.netRxBytesPerSec)} / ${C().fmtRate(snap.netTxBytesPerSec)}` : '—';
+
+    renderSparklineSvg($('#ws-spark-cpu'), tab.monHistory.cpu, '#3b82f6', 100);
+    const netMax = Math.max(1024, ...tab.monHistory.rx, ...tab.monHistory.tx);
+    renderSparklineSvg($('#ws-spark-net'), tab.monHistory.rx, '#10b981', netMax, tab.monHistory.tx, '#3b82f6');
+
+    const svcEl = $('#ws-services-summary');
+    const sv = tab.serviceData;
+    if (svcEl) {
+      svcEl.textContent = sv?.available
+        ? (sv.failedCount > 0 ? `⚠ systemd 异常服务: ${sv.failedCount} (${sv.units.map(u => u.unit).slice(0, 3).join(', ')})` : '✓ systemd 全部服务正常')
+        : '';
+    }
+    renderDockerPanel(tab);
+  }
+
+  function renderDockerPanel(tab) {
+    const badge = $('#ws-docker-badge');
+    const d = tab.dockerData;
+    if (badge) badge.textContent = d?.available ? `${d.running}/${d.total}` : '';
+    const listEl = $('#ws-docker-list');
+    if (!listEl) return;
+    if (!d) {
+      listEl.innerHTML = '<div style="color:var(--ws-muted);font-size:12px">点击刷新或等待采样加载容器</div>';
+      return;
+    }
+    if (!d.available) {
+      listEl.innerHTML = `<div style="color:var(--ws-muted);font-size:12px">${C().escapeHtml(d.message || '远端未安装 Docker')}</div>`;
+      return;
+    }
+    if (!d.containers?.length) {
+      listEl.innerHTML = '<div style="color:var(--ws-muted);font-size:12px">暂无容器</div>';
+      return;
+    }
+    listEl.innerHTML = d.containers.map(c => {
+      const running = (c.state || '').toLowerCase() === 'running';
+      return `<div class="ws-docker-item" data-cname="${C().escapeHtml(c.name)}">
+        <div class="ws-docker-top">
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${C().escapeHtml(c.name)}</strong>
+          <span class="badge ${running ? 'ok' : ''}">${C().escapeHtml(c.state)}</span>
+        </div>
+        <div style="font-size:11px;color:var(--ws-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${C().escapeHtml(c.image)}">${C().escapeHtml(c.image)} · ${C().escapeHtml(c.status)}</div>
+        <div class="ws-docker-actions">
+          ${running
+            ? `<button type="button" class="ws-mini-btn" data-dact="restart">重启</button><button type="button" class="ws-mini-btn danger" data-dact="stop">停止</button><button type="button" class="ws-mini-btn primary" data-dact="shell">进终端</button>`
+            : `<button type="button" class="ws-mini-btn primary" data-dact="start">启动</button>`}
+          <button type="button" class="ws-mini-btn" data-dact="logs">日志</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderLeftHistory() {
+    const listEl = $('#ws-left-hist-list');
+    if (!listEl) return;
+    const q = ($('#ws-left-hist-search')?.value || '').trim().toLowerCase();
+    const snips = C().getSnippets().map(s => ({ title: s.name, cmd: s.command }));
+    const hist = cmdHistory.map(c => ({ title: c, cmd: c }));
+    const merged = [...hist, ...snips.filter(s => !cmdHistory.includes(s.cmd))];
+    const items = (q ? merged.filter(x => x.title.toLowerCase().includes(q) || x.cmd.toLowerCase().includes(q)) : merged).slice(0, 24);
+    listEl.innerHTML = items.length ? items.map((it, idx) => `
+      <button type="button" class="ws-hist-item" data-lhist-idx="${idx}" title="点击填入命令栏，双击立即执行">
+        <strong>${C().escapeHtml(it.title)}</strong>
+        <code>${C().escapeHtml(it.cmd)}</code>
+      </button>`).join('') : '<div style="font-size:11.5px;color:var(--ws-muted);padding:8px 2px">暂无历史或匹配片段</div>';
+    listEl._items = items;
+  }
+
+  async function refreshMonitorOnce(tab, liteOnly = true) {
+    if (!tab || tab.monBusy) return;
+    tab.monBusy = true;
+    try {
+      const snap = await C().api(`/api/servers/${tab.serverId}/snapshot?lite=${liteOnly ? 'true' : 'false'}`, { method: 'POST' });
+      tab.lastSnap = snap;
+      C().setSnapshot(tab.serverId, snap);
+      if (snap.online) {
+        if (snap.cpuPercent != null) tab.monHistory.cpu.push(snap.cpuPercent);
+        if (snap.netRxBytesPerSec != null) tab.monHistory.rx.push(snap.netRxBytesPerSec);
+        if (snap.netTxBytesPerSec != null) tab.monHistory.tx.push(snap.netTxBytesPerSec);
+        for (const k of ['cpu', 'rx', 'tx']) if (tab.monHistory[k].length > MAX_SPARK_POINTS) tab.monHistory[k].shift();
+      }
+      if (!liteOnly) {
+        await Promise.all([
+          loadDockerContainers(tab),
+          C().api(`/api/servers/${tab.serverId}/services?failedOnly=true`).then(s => { tab.serviceData = s; }).catch(() => {})
+        ]);
+      }
+      if (tab.id === activeTabId) renderMonitor(tab);
+    } catch {}
+    finally { tab.monBusy = false; }
+  }
+
+  async function loadDockerContainers(tab) {
+    const includeStopped = $('#ws-docker-all')?.checked ?? true;
+    try {
+      tab.dockerData = await C().api(`/api/servers/${tab.serverId}/docker?includeStopped=${includeStopped}`);
+      if (tab.id === activeTabId) renderDockerPanel(tab);
+    } catch (err) { C().toast(err.message); }
+  }
+
+  function startMonitorLoop() {
+    if (monTimer) return;
+    monTimer = setInterval(() => {
+      if (document.hidden || $('#view-workspace')?.classList.contains('hidden')) return;
+      if (!layout.showLeft || !$('#ws-mon-live-btn')?.classList.contains('active')) return;
+      const tab = getActiveTab();
+      if (tab) refreshMonitorOnce(tab, true);
+    }, 3000);
+  }
+
+  // --- Bottom SFTP File Manager & Tabbed CodeMirror 6 Editor ---
+  function switchFilesAreaTab(tab, targetTab) {
+    tab.filesTab = targetTab;
+    const isList = targetTab === 'list' || !tab.editorTabs.some(e => e.path === targetTab);
+    if (isList) tab.filesTab = 'list';
+
+    $('#ws-ftab-list')?.classList.toggle('active', isList);
+    $('#ws-files-list-tools')?.classList.toggle('hidden', !isList);
+    $('#ws-cm-tools')?.classList.toggle('hidden', isList);
+    $('#ws-files-list-pane')?.classList.toggle('hidden', !isList);
+    $('#ws-files-editor-pane')?.classList.toggle('hidden', isList);
+    renderEditorTabs(tab);
+    if (!isList) syncEditorHostToTab(tab);
+  }
+
+  function formatShortTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
   async function loadSftpDir(tab, path, { silent = false } = {}) {
@@ -1056,8 +1110,7 @@
     tab.sftpLoadingPath = targetPath;
     try {
       const res = await C().api(`/api/servers/${tab.serverId}/sftp/list`, {
-        method: 'POST',
-        body: { remotePath: targetPath }
+        method: 'POST', body: { remotePath: targetPath }
       });
       tab.sftpPath = res.path || targetPath;
       tab.sftpEntries = res.entries || [];
@@ -1080,7 +1133,7 @@
     let acc = '';
     for (const part of parts) {
       acc += '/' + part;
-      html += `<span>/</span><button type="button" data-crumb="${C().escapeHtml(acc)}">${C().escapeHtml(part)}</button>`;
+      html += `<span>›</span><button type="button" data-crumb="${C().escapeHtml(acc)}">${C().escapeHtml(part)}</button>`;
     }
     el.innerHTML = html;
   }
@@ -1088,22 +1141,32 @@
   function renderSftpTable(tab) {
     if ($('#ws-sftp-path')) $('#ws-sftp-path').value = tab.sftpPath;
     renderSftpCrumbs(tab);
+    const filterQ = (tab.sftpFilter || '').trim().toLowerCase();
+    const visible = tab.sftpEntries.map((entry, idx) => ({ entry, idx }))
+      .filter(({ entry }) => !filterQ || entry.name.toLowerCase().includes(filterQ));
+
     const selCount = tab.sftpSelected.size;
     $('#ws-sftp-sel-cnt').textContent = selCount;
     $('#ws-sftp-batch-bar')?.classList.toggle('hidden', selCount === 0);
-    $('#ws-sftp-check-all').checked = tab.sftpEntries.length > 0 && selCount === tab.sftpEntries.length;
+    $('#ws-sftp-check-all').checked = visible.length > 0 && visible.every(({ entry }) => tab.sftpSelected.has(entry.fullPath));
 
-    const rows = tab.sftpEntries.map((entry, idx) => {
+    $('#ws-sftp-rows').innerHTML = visible.length ? visible.map(({ entry, idx }) => {
       const checked = tab.sftpSelected.has(entry.fullPath) ? ' checked' : '';
-      const icon = entry.isDirectory ? C().lineIcon('folder') : C().lineIcon('file');
+      const icon = entry.isDirectory
+        ? `<span class="ws-sftp-icon-dir">${C().lineIcon('folder')}</span>`
+        : `<span class="ws-sftp-icon-file">${C().lineIcon('file')}</span>`;
+      const acts = entry.isDirectory
+        ? `<button type="button" class="ws-mini-btn" data-sftp-open="${idx}">打开</button>`
+        : `<button type="button" class="ws-mini-btn" data-sftp-open="${idx}">编辑</button><button type="button" class="ws-mini-btn" data-sftp-dl="${idx}">下载</button>`;
       return `<tr data-sftp-idx="${idx}" draggable="true">
-        <td><input type="checkbox" data-sftp-chk="${idx}"${checked}></td>
+        <td style="text-align:center"><input type="checkbox" data-sftp-chk="${idx}"${checked}></td>
         <td><div class="ws-sftp-name" data-sftp-open="${idx}">${icon}<span>${C().escapeHtml(entry.name)}</span></div></td>
-        <td style="font-size:11.5px;white-space:nowrap">${entry.isDirectory ? '目录' : C().fmtBytes(entry.size)}</td>
-        <td class="mono" style="font-size:11px;white-space:nowrap">${C().escapeHtml(entry.permissions || '—')}</td>
+        <td style="text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap">${entry.isDirectory ? '—' : C().fmtBytes(entry.size)}</td>
+        <td class="mono" style="font-size:11.5px;white-space:nowrap">${C().escapeHtml(entry.permissions || '—')}</td>
+        <td style="font-size:11.5px;color:var(--ws-muted);white-space:nowrap;font-variant-numeric:tabular-nums">${C().escapeHtml(formatShortTime(entry.modifiedAt))}</td>
+        <td style="text-align:right"><div class="ws-sftp-row-acts">${acts}<button type="button" class="ws-mini-btn" data-sftp-more="${idx}">···</button></div></td>
       </tr>`;
-    }).join('');
-    $('#ws-sftp-rows').innerHTML = rows || '<tr><td colspan="4" style="text-align:center;color:var(--ws-muted);padding:20px">目录为空</td></tr>';
+    }).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--ws-muted);padding:22px">目录为空或无匹配条目</td></tr>';
   }
 
   async function sftpUploadFiles(tab, fileList) {
@@ -1116,88 +1179,57 @@
         fd.append('overwrite', 'true');
         await C().api(`/api/servers/${tab.serverId}/sftp/upload`, { method: 'POST', body: fd });
         C().toast(`已上传 ${f.name}`);
-      } catch (err) {
-        C().toast(`上传 ${f.name} 失败: ${err.message}`);
-      }
+      } catch (err) { C().toast(`上传 ${f.name} 失败: ${err.message}`); }
     }
     await loadSftpDir(tab, tab.sftpPath);
   }
 
   async function sftpOpenFileInEditor(tab, entry) {
+    if (!layout.showFiles) { layout.showFiles = true; saveLayout(); applyPanelLayout(); }
     const existing = tab.editorTabs.find(e => e.path === entry.fullPath);
     if (existing) {
-      tab.activeEditorPath = existing.path;
-      renderEditorTabs(tab);
-      syncEditorHostToTab(tab);
+      switchFilesAreaTab(tab, existing.path);
       return;
     }
-    if (entry.size > 1024 * 1024) {
-      C().toast('文件大于 1 MiB，请下载或使用终端查看');
-      return;
-    }
+    if (entry.size > 1024 * 1024) return C().toast('文件大于 1 MiB，请直接下载查看');
     try {
       const res = await C().api(`/api/servers/${tab.serverId}/read-file`, {
-        method: 'POST',
-        body: { remotePath: entry.fullPath, offset: 0, length: 524288 }
+        method: 'POST', body: { remotePath: entry.fullPath, offset: 0, length: 524288 }
       });
-      if (res.isBinary) {
-        C().toast('检测到二进制文件，请直接下载查看');
-        return;
-      }
+      if (res.isBinary) return C().toast('检测到二进制文件，请直接下载查看');
       if (tab.editorTabs.length >= MAX_EDITOR_TABS) {
         const idx = tab.editorTabs.findIndex(e => !e.dirty);
         if (idx >= 0) tab.editorTabs.splice(idx, 1);
         else return C().toast(`最多同时打开 ${MAX_EDITOR_TABS} 个编辑器标签，请先保存或关闭部分文件`);
       }
       tab.editorTabs.push({
-        path: entry.fullPath,
-        name: entry.name,
-        content: res.content || '',
-        originalContent: res.content || '',
-        sha256: res.sha256 || null,
-        dirty: false,
-        wrap: false,
-        partial: res.nextOffset != null
+        path: entry.fullPath, name: entry.name,
+        content: res.content || '', originalContent: res.content || '',
+        sha256: res.sha256 || null, dirty: false, wrap: false, partial: res.nextOffset != null
       });
-      tab.activeEditorPath = entry.fullPath;
-      renderEditorTabs(tab);
-      syncEditorHostToTab(tab);
-    } catch (err) {
-      C().toast(err.message);
-    }
+      switchFilesAreaTab(tab, entry.fullPath);
+    } catch (err) { C().toast(err.message); }
   }
 
   function renderEditorTabs(tab) {
-    const panel = $('#ws-editor-panel');
-    const spl = $('#ws-h-splitter');
-    const has = tab && tab.editorTabs.length > 0;
-    panel?.classList.toggle('hidden', !has);
-    spl?.classList.toggle('hidden', !has);
-    if (!has) return;
-    panel.style.height = `${layout.editorRatio}%`;
-
     $('#ws-cm-tabs').innerHTML = tab.editorTabs.map((e, idx) => {
-      const act = e.path === tab.activeEditorPath ? ' active' : '';
+      const act = tab.filesTab === e.path ? ' active' : '';
       const d = e.dirty ? ' dirty' : '';
       return `<button type="button" class="ws-cm-tab${act}${d}" data-cm-idx="${idx}" title="${C().escapeHtml(e.path)}">${C().escapeHtml(e.name)}</button>`;
     }).join('');
   }
 
   function syncEditorHostToTab(tab) {
-    if (!tab || !tab.activeEditorPath) return;
-    const f = tab.editorTabs.find(e => e.path === tab.activeEditorPath);
+    const f = tab.editorTabs.find(e => e.path === tab.filesTab);
     if (!f) return;
-
     const host = $('#ws-cm-host');
     if (!cmInstance && host && window.CodeMirrorLite) {
       cmInstance = window.CodeMirrorLite.createEditor(host, {
-        value: f.content,
-        filename: f.name,
-        dark: !!layout.dark,
+        value: f.content, filename: f.name, dark: !!layout.dark,
         onChange: val => {
           if (suppressCmChange) return;
           const t = getActiveTab();
-          const cur = t?.editorTabs.find(x => x.path === t.activeEditorPath);
+          const cur = t?.editorTabs.find(x => x.path === t.filesTab);
           if (!cur) return;
           cur.content = val;
           const wasDirty = cur.dirty;
@@ -1214,7 +1246,6 @@
       cmInstance.setValue(f.content);
       suppressCmChange = false;
     }
-
     $('#ws-cm-wrap')?.classList.toggle('active', !!f.wrap);
     updateEditorStatus(f);
   }
@@ -1229,34 +1260,20 @@
 
   async function saveActiveEditorFile() {
     const tab = getActiveTab();
-    if (!tab || !tab.activeEditorPath) return;
-    const f = tab.editorTabs.find(e => e.path === tab.activeEditorPath);
-    if (!f) return;
+    const f = tab?.editorTabs.find(e => e.path === tab.filesTab);
+    if (!tab || !f) return;
     if (f.partial) return C().toast('大文件仅预览前 512KB，拒绝覆盖保存以免截断文件');
     const saveBtn = $('#ws-cm-save');
     if (saveBtn) saveBtn.disabled = true;
     try {
       if (!f.originalContent) {
-        await C().api(`/api/servers/${tab.serverId}/write-file`, {
-          method: 'POST',
-          body: { remotePath: f.path, content: f.content, append: false }
-        });
+        await C().api(`/api/servers/${tab.serverId}/write-file`, { method: 'POST', body: { remotePath: f.path, content: f.content, append: false } });
       } else {
         await C().api(`/api/servers/${tab.serverId}/patch-file`, {
-          method: 'POST',
-          body: {
-            remotePath: f.path,
-            oldText: f.originalContent,
-            newText: f.content,
-            replaceAll: false,
-            expectedSha256: f.sha256
-          }
+          method: 'POST', body: { remotePath: f.path, oldText: f.originalContent, newText: f.content, replaceAll: false, expectedSha256: f.sha256 }
         });
       }
-      const reRead = await C().api(`/api/servers/${tab.serverId}/read-file`, {
-        method: 'POST',
-        body: { remotePath: f.path, offset: 0, length: 524288 }
-      });
+      const reRead = await C().api(`/api/servers/${tab.serverId}/read-file`, { method: 'POST', body: { remotePath: f.path, offset: 0, length: 524288 } });
       f.originalContent = f.content;
       f.sha256 = reRead.sha256 || null;
       f.dirty = false;
@@ -1264,180 +1281,29 @@
       updateEditorStatus(f);
       loadSftpDir(tab, tab.sftpPath, { silent: true });
       C().toast(`已保存 ${f.name}`);
-    } catch (err) {
-      C().toast(err.message);
-    } finally {
-      if (saveBtn) saveBtn.disabled = false;
-    }
-  }
-
-  // --- Micro-Monitor & Docker Quick Panel ---
-  function renderSparklineSvg(svgEl, seriesA, colorA, maxVal, seriesB = null, colorB = null) {
-    if (!svgEl) return;
-    const w = 240, h = 48;
-    const buildPath = (arr, mx) => {
-      if (!arr.length) return '';
-      const pts = arr.slice(-MAX_SPARK_POINTS);
-      const step = pts.length > 1 ? w / (MAX_SPARK_POINTS - 1) : w;
-      const offsetX = w - (pts.length - 1) * step;
-      return pts.map((v, i) => {
-        const x = Math.max(0, Math.min(w, offsetX + i * step)).toFixed(1);
-        const norm = mx > 0 ? Math.min(1, Math.max(0, v / mx)) : 0;
-        const y = (h - 4 - norm * (h - 8)).toFixed(1);
-        return `${x},${y}`;
-      }).join(' ');
-    };
-    const ceiling = Math.max(maxVal || 100, ...(seriesA || [0]), ...(seriesB || [0]), 1);
-    const ptsA = buildPath(seriesA, ceiling);
-    let html = `<line x1="0" y1="24" x2="240" y2="24" stroke="rgba(148,163,184,0.2)" stroke-dasharray="3,3"/>`;
-    if (ptsA) html += `<polyline fill="none" stroke="${colorA}" stroke-width="2" stroke-linejoin="round" points="${ptsA}"/>`;
-    if (seriesB) {
-      const ptsB = buildPath(seriesB, ceiling);
-      if (ptsB) html += `<polyline fill="none" stroke="${colorB}" stroke-width="2" stroke-linejoin="round" points="${ptsB}"/>`;
-    }
-    svgEl.innerHTML = html;
-  }
-
-  function renderMonitor(tab) {
-    const snap = tab.lastSnap;
-    $('#ws-mon-cpu-val').textContent = snap?.cpuPercent != null ? `${snap.cpuPercent.toFixed(1)}%` : '—';
-    $('#ws-mon-mem-val').textContent = snap?.memPercent != null ? `${snap.memUsedMb}/${snap.memTotalMb} MB (${snap.memPercent.toFixed(0)}%)` : '—';
-    $('#ws-mon-net-val').textContent = snap?.netRxBytesPerSec != null ? `↓${C().fmtRate(snap.netRxBytesPerSec)} · ↑${C().fmtRate(snap.netTxBytesPerSec)}` : '—';
-    $('#ws-mon-updated').textContent = snap ? `最后采样: ${new Date().toLocaleTimeString()}` : '等待采样…';
-
-    renderSparklineSvg($('#ws-spark-cpu'), tab.monHistory.cpu, '#3b82f6', 100);
-    renderSparklineSvg($('#ws-spark-mem'), tab.monHistory.mem, '#10b981', 100);
-    const netMax = Math.max(1024, ...tab.monHistory.rx, ...tab.monHistory.tx);
-    renderSparklineSvg($('#ws-spark-net'), tab.monHistory.rx, '#3b82f6', netMax, tab.monHistory.tx, '#10b981');
-
-    $('#ws-mon-meta').innerHTML = snap?.online ? `
-      <div class="ws-mon-meta-item"><small>Load / Uptime</small><strong>${C().escapeHtml(snap.loadAverage || '—')} · ${C().escapeHtml(snap.uptime || '—')}</strong></div>
-      <div class="ws-mon-meta-item"><small>根磁盘 / 监听端口</small><strong>${snap.diskPercent != null ? snap.diskPercent.toFixed(0) + '%' : '—'} · ${snap.listeningPortsCount ?? 0} 端口</strong></div>
-    ` : '<div class="ws-mon-meta-item" style="grid-column:1/-1"><small>状态</small><span>暂未获取实时快照</span></div>';
-
-    renderDockerPanel(tab);
-  }
-
-  function renderDockerPanel(tab) {
-    const listEl = $('#ws-docker-list');
-    const svcEl = $('#ws-services-summary');
-    const d = tab.dockerData;
-    if (!d) {
-      listEl.innerHTML = '<div style="color:var(--ws-muted);font-size:12px">点击“刷新”或切换到监控面板加载容器状态</div>';
-    } else if (!d.available) {
-      listEl.innerHTML = `<div style="color:var(--ws-muted);font-size:12px">${C().escapeHtml(d.message || '远端未安装 Docker')}</div>`;
-    } else if (!d.containers?.length) {
-      listEl.innerHTML = '<div style="color:var(--ws-muted);font-size:12px">暂无容器</div>';
-    } else {
-      listEl.innerHTML = d.containers.map(c => {
-        const running = (c.state || '').toLowerCase() === 'running';
-        const badgeCls = running ? 'ok' : '';
-        return `<div class="ws-docker-item" data-cname="${C().escapeHtml(c.name)}">
-          <div class="ws-docker-top">
-            <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${C().escapeHtml(c.name)}</strong>
-            <span class="badge ${badgeCls}">${C().escapeHtml(c.state)}</span>
-          </div>
-          <div style="font-size:11px;color:var(--ws-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${C().escapeHtml(c.image)}">${C().escapeHtml(c.image)} · ${C().escapeHtml(c.status)}</div>
-          <div class="ws-docker-actions">
-            ${running
-              ? `<button type="button" class="ws-mini-btn" data-dact="restart">重启</button><button type="button" class="ws-mini-btn danger" data-dact="stop">停止</button><button type="button" class="ws-mini-btn primary" data-dact="shell">进终端</button>`
-              : `<button type="button" class="ws-mini-btn primary" data-dact="start">启动</button>`}
-            <button type="button" class="ws-mini-btn" data-dact="logs">日志</button>
-          </div>
-        </div>`;
-      }).join('');
-    }
-    const sv = tab.serviceData;
-    if (svcEl && sv) {
-      svcEl.textContent = sv.available
-        ? (sv.failedCount > 0 ? `⚠ systemd 异常服务: ${sv.failedCount} 个 (${sv.units.map(u => u.unit).slice(0, 3).join(', ')})` : 'systemd: 全部服务运行正常')
-        : '';
-    }
-  }
-
-  async function refreshMonitorOnce(tab, liteOnly = true) {
-    if (!tab || tab.monBusy) return;
-    tab.monBusy = true;
-    try {
-      const snap = await C().api(`/api/servers/${tab.serverId}/snapshot?lite=${liteOnly ? 'true' : 'false'}`, { method: 'POST' });
-      tab.lastSnap = snap;
-      C().setSnapshot(tab.serverId, snap);
-      if (snap.online) {
-        if (snap.cpuPercent != null) tab.monHistory.cpu.push(snap.cpuPercent);
-        if (snap.memPercent != null) tab.monHistory.mem.push(snap.memPercent);
-        if (snap.netRxBytesPerSec != null) tab.monHistory.rx.push(snap.netRxBytesPerSec);
-        if (snap.netTxBytesPerSec != null) tab.monHistory.tx.push(snap.netTxBytesPerSec);
-        for (const k of ['cpu', 'mem', 'rx', 'tx']) {
-          if (tab.monHistory[k].length > MAX_SPARK_POINTS) tab.monHistory[k].shift();
-        }
-      }
-      if (!liteOnly) {
-        await Promise.all([
-          loadDockerContainers(tab),
-          C().api(`/api/servers/${tab.serverId}/services?failedOnly=true`).then(s => { tab.serviceData = s; }).catch(() => {})
-        ]);
-      }
-      if (tab.id === activeTabId && tab.sideTab === 'monitor') renderMonitor(tab);
-    } catch {}
-    finally { tab.monBusy = false; }
-  }
-
-  async function loadDockerContainers(tab) {
-    const includeStopped = $('#ws-docker-all')?.checked ?? true;
-    try {
-      tab.dockerData = await C().api(`/api/servers/${tab.serverId}/docker?includeStopped=${includeStopped}`);
-      if (tab.id === activeTabId && tab.sideTab === 'monitor') renderDockerPanel(tab);
     } catch (err) { C().toast(err.message); }
+    finally { if (saveBtn) saveBtn.disabled = false; }
   }
 
-  function startMonitorLoop() {
-    if (monTimer) return;
-    monTimer = setInterval(() => {
-      if (document.hidden || $('#view-workspace')?.classList.contains('hidden')) return;
-      if (!$('#ws-mon-live-btn')?.classList.contains('active')) return;
-      const tab = getActiveTab();
-      if (!tab || tab.sideTab !== 'monitor' || layout.preset === 'term' || layout.preset === 'dual-term') return;
-      refreshMonitorOnce(tab, true);
-    }, 3000);
-  }
-
-  // --- Command Assist & Multi-Terminal Broadcast ---
-  function getCommandTargetList() {
+  // --- Bottom Command Assist & Multi-Tab Broadcast ---
+  function getCommandTargets() {
     if (!broadcastTargets || broadcastTargets.size === 0) {
       const tab = getActiveTab();
-      const pane = getActivePane(tab);
-      return pane ? [{ tab, pane, key: `${tab.id}:${pane.slot}` }] : [];
+      return tab ? [tab] : [];
     }
-    const list = [];
-    for (const key of broadcastTargets) {
-      const [tid, slot] = key.split(':');
-      const tab = tabs.find(t => t.id === tid);
-      const pane = tab?.panes[slot];
-      if (tab && pane && pane.ws?.readyState === WebSocket.OPEN) list.push({ tab, pane, key });
-    }
-    return list;
+    return tabs.filter(t => broadcastTargets.has(t.id) && t.term.ws?.readyState === WebSocket.OPEN);
   }
 
   function updateBroadcastPopover() {
     const btn = $('#ws-cmd-target-btn');
     const pop = $('#ws-cmd-targets-pop');
     if (!btn || !pop) return;
-    const count = broadcastTargets ? [...broadcastTargets].filter(k => {
-      const [tid, slot] = k.split(':');
-      return tabs.some(t => t.id === tid && (slot === 'a' || t.splitMode !== 'none'));
-    }).length : 0;
-    btn.textContent = count > 0 ? `广播到 ${count} 个终端` : '目标: 当前终端';
+    const count = broadcastTargets ? [...broadcastTargets].filter(id => tabs.some(t => t.id === id)).length : 0;
+    btn.textContent = count > 0 ? `广播 (${count})` : '当前终端';
     btn.classList.toggle('active', count > 0);
-
-    let html = `<label><input type="radio" name="ws_bmode" value="current" ${count === 0 ? 'checked' : ''}> 仅发送至当前聚焦终端</label><div class="menu-sep"></div>`;
+    let html = `<label><input type="radio" name="ws_bmode" value="current" ${count === 0 ? 'checked' : ''}> 仅发送至当前标签终端</label><div class="menu-sep"></div>`;
     for (const t of tabs) {
-      const slots = t.splitMode === 'none' ? ['a'] : ['a', 'b'];
-      for (const s of slots) {
-        const key = `${t.id}:${s}`;
-        const checked = broadcastTargets?.has(key) ? ' checked' : '';
-        const lbl = t.splitMode === 'none' ? t.title : `${t.title} [窗格 ${s === 'a' ? '1' : '2'}]`;
-        html += `<label><input type="checkbox" data-bcast-key="${key}"${checked}> ${C().escapeHtml(lbl)}</label>`;
-      }
+      html += `<label><input type="checkbox" data-bcast-id="${t.id}"${broadcastTargets?.has(t.id) ? ' checked' : ''}> ${C().escapeHtml(t.title)}</label>`;
     }
     pop.innerHTML = html;
   }
@@ -1449,16 +1315,11 @@
     const allSnips = C().getSnippets().map(s => ({ title: s.name, cmd: s.command, kind: s.category || '片段' }));
     const histItems = cmdHistory.map(c => ({ title: '历史命令', cmd: c, kind: '历史' }));
     const combined = [...allSnips, ...histItems];
-    const filtered = q
-      ? combined.filter(i => i.title.toLowerCase().includes(q) || i.cmd.toLowerCase().includes(q)).slice(0, 12)
-      : combined.slice(0, 10);
+    const filtered = (q ? combined.filter(i => i.title.toLowerCase().includes(q) || i.cmd.toLowerCase().includes(q)) : combined).slice(0, 10);
 
     lastSuggestItems = filtered;
     suggestIdx = -1;
-    if (!filtered.length) {
-      box.classList.add('hidden');
-      return;
-    }
+    if (!filtered.length) { box.classList.add('hidden'); return; }
     box.innerHTML = filtered.map((item, idx) => `<button type="button" class="ws-suggest-item" data-sug-idx="${idx}">
       <span><strong>${C().escapeHtml(item.title)}</strong> <small style="color:var(--ws-muted)">${C().escapeHtml(item.kind)}</small></span>
       <code>${C().escapeHtml(item.cmd)}</code>
@@ -1470,8 +1331,7 @@
     const vars = [...new Set([...cmdText.matchAll(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g)].map(m => m[1]))];
     if (!vars.length) return cmdText;
     const vals = await openPrompt({
-      title: '填写命令模板变量',
-      desc: '此命令片段包含动态参数，请确认替换值：',
+      title: '填写命令模板变量', desc: '此命令片段包含动态参数，请填写：',
       fields: vars.map(v => ({ label: `参数 ${v}`, value: '', placeholder: v }))
     });
     if (!vals) return null;
@@ -1483,48 +1343,35 @@
   }
 
   async function sendComposerCommand(rawText) {
-    let text = rawText;
-    if (!text) return;
-    const resolved = await applyTemplateVariables(text);
-    if (resolved === null) return;
-    text = resolved;
+    if (!rawText) return;
+    const text = await applyTemplateVariables(rawText);
+    if (text === null) return;
 
-    const targets = getCommandTargetList();
+    const targets = getCommandTargets().filter(t => t.term.ws?.readyState === WebSocket.OPEN);
     if (!targets.length) return C().toast('没有处于连接状态的终端目标');
 
-    // Guard check before sending via command bar (especially when broadcasting)
     try {
       const check = await C().api('/api/command-guard/check', { method: 'POST', body: { command: text } });
       if (check?.blocked) return C().toast(`安全策略已拦截 [${check.rule}]: ${check.reason}`);
       if (check?.requiresConfirmation) {
-        const label = targets.map(t => t.tab.title).join(', ');
         const ok = await C().confirmDangerousCommand({
-          rule: check.rule, message: check.reason, command: text, targetLabel: label
+          rule: check.rule, message: check.reason, command: text, targetLabel: targets.map(t => t.title).join(', ')
         });
         if (!ok) return C().toast('已取消发送');
       }
-    } catch (err) {
-      return C().toast(err.message);
-    }
+    } catch (err) { return C().toast(err.message); }
 
     const addEnter = $('#ws-cmd-exec')?.checked ?? true;
     const payload = addEnter && !text.endsWith('\n') && !text.endsWith('\r') ? text + '\r' : text;
-    let sentCount = 0;
-    for (const { pane } of targets) {
-      if (pane.ws?.readyState === WebSocket.OPEN) {
-        sendRawToPane(pane, payload);
-        sentCount++;
-      }
-    }
-    if (sentCount > 0) {
-      cmdHistory = [text, ...cmdHistory.filter(c => c !== text)].slice(0, MAX_HISTORY);
-      saveHistory();
-      if ($('#ws-cmd-input')) $('#ws-cmd-input').value = '';
-      if ($('#ws-cmd-textarea')) $('#ws-cmd-textarea').value = '';
-      $('#ws-snippet-suggest')?.classList.add('hidden');
-      getActivePane()?.term?.focus();
-      if (sentCount > 1) C().toast(`已广播到 ${sentCount} 个终端`);
-    }
+    for (const t of targets) sendRaw(t.term, payload);
+    cmdHistory = [text, ...cmdHistory.filter(c => c !== text)].slice(0, MAX_HISTORY);
+    saveHistory();
+    renderLeftHistory();
+    if ($('#ws-cmd-input')) $('#ws-cmd-input').value = '';
+    if ($('#ws-cmd-textarea')) $('#ws-cmd-textarea').value = '';
+    $('#ws-snippet-suggest')?.classList.add('hidden');
+    getActiveTab()?.term?.term?.focus();
+    if (targets.length > 1) C().toast(`已广播到 ${targets.length} 个终端`);
   }
 
   // --- Context Menus & Suspended Dialog ---
@@ -1553,9 +1400,7 @@
       suspendedSessions = (await C().api('/api/terminal-sessions')) || [];
       updateCounts();
       if ($('#ws-suspended-dialog')?.open) renderSuspendedDialog();
-    } catch (err) {
-      if (!quiet) C().toast(err.message);
-    }
+    } catch (err) { if (!quiet) C().toast(err.message); }
   }
 
   function renderSuspendedDialog() {
@@ -1579,16 +1424,18 @@
       </div>`).join('');
   }
 
-  // --- Wire Up UI Events ---
+  // --- Wire Events ---
   function bindEvents() {
-    // Tab Switching & Context Menu
+    // Keep terminal focused on any click inside terminal stage unless interacting with overlay/pastebox
+    $('#ws-term-stage').addEventListener('mousedown', e => {
+      if (e.target.closest('button, input, textarea, .ws-term-overlay, .ws-term-paste-box')) return;
+      requestAnimationFrame(() => getActiveTab()?.term?.term?.focus());
+    });
+
+    // Tabs Bar
     $('#ws-tab-bar').addEventListener('click', e => {
-      const clsBtn = e.target.closest('[data-ws-tab-close]');
-      if (clsBtn) {
-        e.stopPropagation();
-        closeTab(clsBtn.dataset.wsTabClose, { suspend: false });
-        return;
-      }
+      const cls = e.target.closest('[data-ws-tab-close]');
+      if (cls) { e.stopPropagation(); closeTab(cls.dataset.wsTabClose); return; }
       const tabEl = e.target.closest('[data-ws-tab]');
       if (tabEl) activateTab(tabEl.dataset.wsTab);
     });
@@ -1614,37 +1461,33 @@
         const res = await openPrompt({ title: '重命名标签', fields: [{ label: '标签名称', value: tab.title }] });
         if (res?.[0]) {
           tab.title = res[0].trim();
-          const p = getActivePane(tab);
-          if (p.sessionId) C().api(`/api/terminal-sessions/${p.sessionId}`, { method: 'PUT', body: { title: tab.title } }).catch(() => {});
+          if (tab.term.sessionId) C().api(`/api/terminal-sessions/${tab.term.sessionId}`, { method: 'PUT', body: { title: tab.title } }).catch(() => {});
           renderTabBar();
           saveTabsState();
         }
       } else if (act === 'duplicate') {
         const srv = C().getServers().find(s => s.id === tab.serverId);
         if (srv) createTab(srv, { initialCwd: tab.cwd });
-      } else if (act === 'suspend') {
-        await closeTab(tid, { suspend: true });
-      } else if (act === 'troubleshoot') {
-        copyTroubleshootContext(tab, getActivePane(tab));
-      } else if (act === 'reconnect') {
-        const p = getActivePane(tab);
-        openPaneWebSocket(tab, p, p.sessionId);
-      } else if (act === 'close') {
-        await closeTab(tid);
-      } else if (act === 'close-others') {
-        for (const t of tabs.filter(x => x.id !== tid)) await closeTab(t.id);
-      } else if (act === 'close-left') {
-        for (const t of tabs.slice(0, idx)) await closeTab(t.id);
-      } else if (act === 'close-right') {
-        for (const t of tabs.slice(idx + 1)) await closeTab(t.id);
-      }
+      } else if (act === 'suspend') await closeTab(tid, { suspend: true });
+      else if (act === 'troubleshoot') copyTroubleshootContext(tab);
+      else if (act === 'reconnect') openTabWebSocket(tab, tab.term.sessionId);
+      else if (act === 'close') await closeTab(tid);
+      else if (act === 'close-others') { for (const t of tabs.filter(x => x.id !== tid)) await closeTab(t.id); }
+      else if (act === 'close-left') { for (const t of tabs.slice(0, idx)) await closeTab(t.id); }
+      else if (act === 'close-right') { for (const t of tabs.slice(idx + 1)) await closeTab(t.id); }
     };
 
     // New Session Menu
-    const openNewMenu = (anchorEl) => {
+    const renderNewHostList = q => {
+      const k = (q || '').trim().toLowerCase();
+      const srvs = C().getServers().filter(s => !k || `${s.name} ${s.host} ${s.tags}`.toLowerCase().includes(k));
+      $('#ws-new-list').innerHTML = srvs.length
+        ? srvs.map(s => `<button type="button" class="ws-new-item" data-new-srv="${s.id}"><div><strong>${C().escapeHtml(s.name)}</strong><small>${C().escapeHtml(s.username)}@${C().escapeHtml(s.host)}:${s.port}</small></div><span class="badge blue">打开</span></button>`).join('')
+        : '<div style="padding:14px;text-align:center;color:var(--ws-muted);font-size:12px">未匹配到服务器</div>';
+    };
+    const openNewMenu = anchorEl => {
       hideAllMenus();
       const menu = $('#ws-new-menu');
-      if (!menu) return;
       const r = anchorEl.getBoundingClientRect();
       menu.style.left = Math.min(r.left, window.innerWidth - 310) + 'px';
       menu.style.top = (r.bottom + 6) + 'px';
@@ -1652,13 +1495,6 @@
       renderNewHostList('');
       menu.classList.remove('hidden');
       $('#ws-new-search').focus();
-    };
-    const renderNewHostList = q => {
-      const k = (q || '').trim().toLowerCase();
-      const srvs = C().getServers().filter(s => !k || `${s.name} ${s.host} ${s.tags}`.toLowerCase().includes(k));
-      $('#ws-new-list').innerHTML = srvs.length
-        ? srvs.map(s => `<button type="button" class="ws-new-item" data-new-srv="${s.id}"><div><strong>${C().escapeHtml(s.name)}</strong><small>${C().escapeHtml(s.username)}@${C().escapeHtml(s.host)}:${s.port}</small></div><span class="badge blue">打开</span></button>`).join('')
-        : '<div style="padding:14px;text-align:center;color:var(--ws-muted);font-size:12px">未匹配到服务器</div>';
     };
     $('#ws-new-btn').onclick = e => { e.stopPropagation(); openNewMenu(e.currentTarget); };
     $('#ws-empty-pick-btn').onclick = e => { e.stopPropagation(); openNewMenu(e.currentTarget); };
@@ -1677,27 +1513,17 @@
       if (srv) createTab(srv);
     };
 
-    // Layout Presets & Top Controls
-    $('#ws-preset-group').onclick = e => {
-      const b = e.target.closest('[data-preset]');
-      if (b) applyLayoutPreset(b.dataset.preset);
-    };
-    $('#ws-split-v-btn').onclick = () => { const t = getActiveTab(); if (t) setTabSplit(t, 'vertical'); };
-    $('#ws-split-h-btn').onclick = () => { const t = getActiveTab(); if (t) setTabSplit(t, 'horizontal'); };
-    $('#ws-unsplit-btn').onclick = () => { const t = getActiveTab(); if (t) setTabSplit(t, 'none'); };
-    $('#ws-pane-b-close').onclick = () => { const t = getActiveTab(); if (t) setTabSplit(t, 'none'); };
-    $('#ws-close-side-btn').onclick = () => applyLayoutPreset('term');
-
-    $('#ws-dark-btn').onclick = () => {
-      layout.dark = !layout.dark;
+    // Topbar Panel & Theme Controls
+    $('#ws-toggle-left-btn').onclick = () => { layout.showLeft = !layout.showLeft; saveLayout(); applyPanelLayout(); };
+    $('#ws-toggle-files-btn').onclick = () => {
+      layout.showFiles = !layout.showFiles;
       saveLayout();
-      applyThemeAndNav();
+      applyPanelLayout();
+      const t = getActiveTab();
+      if (layout.showFiles && t && !t.sftpLoaded) loadSftpDir(t, t.sftpPath);
     };
-    $('#ws-collapse-nav-btn').onclick = () => {
-      layout.navCollapsed = !layout.navCollapsed;
-      saveLayout();
-      applyThemeAndNav();
-    };
+    $('#ws-dark-btn').onclick = () => { layout.dark = !layout.dark; saveLayout(); applyThemeAndNav(); };
+    $('#ws-collapse-nav-btn').onclick = () => { layout.navCollapsed = !layout.navCollapsed; saveLayout(); applyThemeAndNav(); };
     $('#ws-fullscreen-btn').onclick = () => {
       const el = $('#view-workspace');
       if (!document.fullscreenElement) el?.requestFullscreen?.().catch(() => {});
@@ -1723,10 +1549,7 @@
       if (b.dataset.sact === 'kill') {
         try {
           await C().api(`/api/terminal-sessions/${sid}`, { method: 'DELETE' });
-          for (const t of tabs) {
-            if (t.panes.a.sessionId === sid) { t.panes.a.sessionId = null; t.panes.a.connectWanted = false; }
-            if (t.panes.b.sessionId === sid) { t.panes.b.sessionId = null; t.panes.b.connectWanted = false; }
-          }
+          for (const t of tabs) if (t.term.sessionId === sid) { t.term.sessionId = null; t.term.connectWanted = false; }
           saveTabsState();
           await refreshSuspendedSessions();
           C().toast('已彻底销毁后台会话');
@@ -1735,82 +1558,84 @@
         const srv = C().getServers().find(s => s.id === rec.serverId);
         if (!srv) return C().toast('对应服务器记录已不存在');
         $('#ws-suspended-dialog').close();
-        const existingTab = tabs.find(t => t.panes.a.sessionId === sid || t.panes.b.sessionId === sid);
-        if (existingTab) {
-          activateTab(existingTab.id);
-          const slot = existingTab.panes.b.sessionId === sid ? 'b' : 'a';
-          openPaneWebSocket(existingTab, existingTab.panes[slot], sid);
-        } else {
-          createTab(srv, { sessionIdA: sid, title: rec.title || srv.name });
-        }
+        const existingTab = tabs.find(t => t.term.sessionId === sid);
+        if (existingTab) { activateTab(existingTab.id); openTabWebSocket(existingTab, sid); }
+        else createTab(srv, { sessionId: sid, title: rec.title || srv.name });
       }
     };
 
-    // Terminal Toolbar & Overlays
+    // Terminal Actions & Inline Paste Box
+    $('#ws-term-copy-btn').onclick = () => { const t = getActiveTab(); if (t) copyTermSelection(t.term); };
+    $('#ws-term-paste-btn').onclick = () => { const t = getActiveTab(); if (t) pasteClipboardToTerm(t.term); };
+    $('#ws-term-paste-close').onclick = closePasteBox;
+    $('#ws-term-paste-cancel').onclick = closePasteBox;
+    $('#ws-term-paste-send').onclick = () => {
+      const t = getActiveTab();
+      const txt = $('#ws-term-paste-input').value;
+      closePasteBox();
+      if (t && txt) pasteTextToTerm(t.term, txt);
+    };
+    $('#ws-term-paste-input').addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); $('#ws-term-paste-send').click(); }
+      if (e.key === 'Escape') closePasteBox();
+    });
+
     $('#ws-term-find-btn').onclick = openTermSearch;
     $('#ws-hl-btn').onclick = () => {
       prefs.highlight = !prefs.highlight;
       savePrefs();
       $('#ws-hl-btn')?.classList.toggle('active', !!prefs.highlight);
-      C().toast(prefs.highlight ? '已开启流式语义着色' : '已暂停流式着色');
+      C().toast(prefs.highlight ? '已开启关键字高亮' : '已暂停关键字高亮');
+      getActiveTab()?.term?.term?.focus();
     };
     $('#ws-suspend-btn').onclick = () => { const t = getActiveTab(); if (t) closeTab(t.id, { suspend: true }); };
     $('#ws-export-log-btn').onclick = () => {
       const t = getActiveTab();
-      const p = getActivePane(t);
-      if (!p?.sessionId) return C().toast('当前终端尚未建立持久化会话');
-      window.open(`/api/terminal-sessions/${p.sessionId}/log`, '_blank');
+      if (!t?.term?.sessionId) return C().toast('当前终端尚未建立持久化会话');
+      window.open(`/api/terminal-sessions/${t.term.sessionId}/log`, '_blank');
+      t.term.term?.focus();
     };
     $('#ws-direct-btn').onclick = () => {
       const t = getActiveTab();
       const srv = t && C().getServers().find(s => s.id === t.serverId);
       if (srv) C().openDirectDialog(srv);
     };
-    $('#ws-clear-btn').onclick = () => { getActivePane()?.term?.clear(); getActivePane()?.term?.focus(); };
-    $('#ws-reconnect-btn').onclick = () => {
-      const t = getActiveTab();
-      const p = getActivePane(t);
-      if (t && p) openPaneWebSocket(t, p, p.sessionId);
-    };
-    $$('[data-pane-reconnect]').forEach(b => b.onclick = () => {
-      const t = getActiveTab();
-      const p = t?.panes[b.dataset.paneReconnect];
-      if (t && p) openPaneWebSocket(t, p, p.sessionId);
-    });
+    $('#ws-clear-btn').onclick = () => { const t = getActiveTab(); t?.term?.term?.clear(); t?.term?.term?.focus(); };
+    $('#ws-reconnect-btn').onclick = () => { const t = getActiveTab(); if (t) openTabWebSocket(t, t.term.sessionId); };
+    $('#ws-overlay-reconnect').onclick = () => { const t = getActiveTab(); if (t) openTabWebSocket(t, t.term.sessionId); };
 
     // Terminal Search Bar
     $('#ws-search-input').oninput = () => runTermSearch(true);
     $('#ws-search-input').addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); runTermSearch(!e.shiftKey); }
-      if (e.key === 'Escape') { $('#ws-term-search').classList.add('hidden'); getActivePane()?.searchAddon?.clearDecorations(); getActivePane()?.term?.focus(); }
+      if (e.key === 'Escape') { $('#ws-term-search').classList.add('hidden'); getActiveTab()?.term?.searchAddon?.clearDecorations(); getActiveTab()?.term?.term?.focus(); }
     });
     $('#ws-search-next').onclick = () => runTermSearch(true);
     $('#ws-search-prev').onclick = () => runTermSearch(false);
     $('#ws-search-case').onclick = e => { searchState.caseSensitive = !searchState.caseSensitive; e.target.classList.toggle('active', searchState.caseSensitive); runTermSearch(true); };
     $('#ws-search-regex').onclick = e => { searchState.regex = !searchState.regex; e.target.classList.toggle('active', searchState.regex); runTermSearch(true); };
-    $('#ws-search-close').onclick = () => { $('#ws-term-search').classList.add('hidden'); getActivePane()?.searchAddon?.clearDecorations(); getActivePane()?.term?.focus(); };
+    $('#ws-search-close').onclick = () => { $('#ws-term-search').classList.add('hidden'); getActiveTab()?.term?.searchAddon?.clearDecorations(); getActiveTab()?.term?.term?.focus(); };
 
-    // Terminal Right-Click Menu Actions
+    // Terminal Context Menu
     $('#ws-term-ctx').onclick = e => {
       const b = e.target.closest('[data-ws-term-act]');
       if (!b) return;
       const act = b.dataset.wsTermAct;
       const tab = tabs.find(t => t.id === ctxTarget.tabId) || getActiveTab();
-      const pane = tab?.panes[ctxTarget.paneSlot] || getActivePane(tab);
       hideAllMenus();
-      if (!tab || !pane) return;
-      if (act === 'copy') {
-        const sel = pane.term?.getSelection();
-        if (sel) C().copyText(sel, '已复制选中内容'); else C().toast('未选中任何文本');
-      } else if (act === 'paste') pasteClipboardToPane(pane);
-      else if (act === 'troubleshoot') copyTroubleshootContext(tab, pane);
+      if (!tab) return;
+      const p = tab.term;
+      if (act === 'copy') copyTermSelection(p);
+      else if (act === 'paste') pasteClipboardToTerm(p);
+      else if (act === 'select-all') { p.term?.selectAll(); p.term?.focus(); }
+      else if (act === 'sigint') { sendRaw(p, '\x03'); p.term?.focus(); }
+      else if (act === 'troubleshoot') copyTroubleshootContext(tab);
       else if (act === 'find') openTermSearch();
-      else if (act === 'export' && pane.sessionId) window.open(`/api/terminal-sessions/${pane.sessionId}/log`, '_blank');
-      else if (act === 'clear') pane.term?.clear();
-      pane.term?.focus();
+      else if (act === 'export' && p.sessionId) window.open(`/api/terminal-sessions/${p.sessionId}/log`, '_blank');
+      else if (act === 'clear') { p.term?.clear(); p.term?.focus(); }
     };
 
-    // Terminal Preferences Dialog
+    // Terminal Preferences
     $('#ws-prefs-btn').onclick = () => {
       $('#ws-pref-theme').value = prefs.theme;
       $('#ws-pref-fontsize').value = prefs.fontSize;
@@ -1837,40 +1662,103 @@
     };
 
     // Mobile Virtual Keys
-    const VKEY_SEQ = {
-      esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
-      home: '\x1b[H', end: '\x1b[F'
-    };
+    const VKEY_SEQ = { esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D', home: '\x1b[H', end: '\x1b[F' };
     $('#ws-mobile-keys').onclick = e => {
-      const pane = getActivePane();
-      if (!pane) return;
-      const modBtn = e.target.closest('[data-vmod]');
-      if (modBtn) {
-        const m = modBtn.dataset.vmod;
-        vkeyMods[m] = !vkeyMods[m];
-        modBtn.classList.toggle('active', vkeyMods[m]);
-        pane.term?.focus();
-        return;
-      }
-      const keyBtn = e.target.closest('[data-vkey]');
-      if (keyBtn) {
-        if (keyBtn.dataset.vkey === 'paste') pasteClipboardToPane(pane);
-        else sendRawToPane(pane, VKEY_SEQ[keyBtn.dataset.vkey] || '');
-        pane.term?.focus();
-        return;
-      }
-      const chBtn = e.target.closest('[data-vchar]');
-      if (chBtn) {
-        sendRawToPane(pane, applyVKeyMods(chBtn.dataset.vchar));
-        pane.term?.focus();
-      }
+      const p = getActiveTab()?.term;
+      if (!p) return;
+      const mod = e.target.closest('[data-vmod]');
+      if (mod) { vkeyMods[mod.dataset.vmod] = !vkeyMods[mod.dataset.vmod]; mod.classList.toggle('active', vkeyMods[mod.dataset.vmod]); p.term?.focus(); return; }
+      const kb = e.target.closest('[data-vkey]');
+      if (kb) { if (kb.dataset.vkey === 'paste') pasteClipboardToTerm(p); else sendRaw(p, VKEY_SEQ[kb.dataset.vkey] || ''); p.term?.focus(); return; }
+      const ch = e.target.closest('[data-vchar]');
+      if (ch) { sendRaw(p, applyVKeyMods(ch.dataset.vchar)); p.term?.focus(); }
     };
 
-    // Side Tabs & SFTP Browser
-    $('#ws-side-tabs').onclick = e => {
-      const b = e.target.closest('[data-side]');
+    // Left Column (Monitor / Docker / History)
+    $('#ws-left-tabs').onclick = e => {
+      const b = e.target.closest('[data-left]');
+      if (!b) return;
+      layout.leftTab = b.dataset.left;
+      saveLayout();
+      applyPanelLayout();
       const t = getActiveTab();
-      if (b && t) switchSideTab(t, b.dataset.side);
+      if (t && layout.leftTab === 'docker' && !t.dockerData) loadDockerContainers(t);
+    };
+    $('#ws-mon-live-btn').onclick = e => e.target.classList.toggle('active');
+    $('#ws-mon-refresh-btn').onclick = () => { const t = getActiveTab(); if (t) refreshMonitorOnce(t, false); };
+    $('#ws-left-hist-search').oninput = renderLeftHistory;
+    $('#ws-hist-clear-btn').onclick = () => { cmdHistory = []; saveHistory(); renderLeftHistory(); C().toast('已清空命令历史'); };
+    $('#ws-left-hist-list').onclick = e => {
+      const itemEl = e.target.closest('[data-lhist-idx]');
+      const items = $('#ws-left-hist-list')._items || [];
+      const it = itemEl && items[Number(itemEl.dataset.lhistIdx)];
+      if (!it) return;
+      $('#ws-cmd-input').value = it.cmd;
+      $('#ws-cmd-input').focus();
+    };
+    $('#ws-left-hist-list').ondblclick = e => {
+      const itemEl = e.target.closest('[data-lhist-idx]');
+      const items = $('#ws-left-hist-list')._items || [];
+      const it = itemEl && items[Number(itemEl.dataset.lhistIdx)];
+      if (it) sendComposerCommand(it.cmd);
+    };
+
+    // Docker Actions
+    $('#ws-docker-refresh-btn').onclick = () => { const t = getActiveTab(); if (t) loadDockerContainers(t); };
+    $('#ws-docker-all').onchange = () => { const t = getActiveTab(); if (t) loadDockerContainers(t); };
+    $('#ws-docker-list').onclick = async e => {
+      const b = e.target.closest('[data-dact]');
+      const card = e.target.closest('[data-cname]');
+      const t = getActiveTab();
+      if (!b || !card || !t) return;
+      const container = card.dataset.cname;
+      const act = b.dataset.dact;
+      if (act === 'shell') {
+        sendRaw(t.term, `docker exec -it ${shellQuote(container)} /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash || (command -v ash >/dev/null 2>&1 && exec ash || exec sh)'\r`);
+        t.term.term?.focus();
+        return;
+      }
+      if (act === 'logs') {
+        dockerLogsCtx = { serverId: t.serverId, container };
+        $('#ws-dlogs-title').textContent = `容器日志 · ${container}`;
+        $('#ws-docker-logs-dialog').showModal();
+        loadDockerLogs();
+        return;
+      }
+      b.disabled = true;
+      try {
+        const res = await C().api(`/api/servers/${t.serverId}/docker/${encodeURIComponent(container)}/action`, { method: 'POST', body: { action: act } });
+        C().toast(res.message);
+        await loadDockerContainers(t);
+      } catch (err) { C().toast(err.message); }
+      finally { b.disabled = false; }
+    };
+    const loadDockerLogs = async () => {
+      if (!dockerLogsCtx) return;
+      const lines = Number($('#ws-dlogs-lines').value || 200);
+      $('#ws-dlogs-pre').textContent = '加载日志中…';
+      try {
+        const r = await C().api(`/api/servers/${dockerLogsCtx.serverId}/docker/${encodeURIComponent(dockerLogsCtx.container)}/logs?lines=${lines}`);
+        $('#ws-dlogs-pre').textContent = r.output || '（无输出）';
+      } catch (err) { $('#ws-dlogs-pre').textContent = err.message; }
+    };
+    $('#ws-dlogs-lines').onchange = loadDockerLogs;
+    $('#ws-dlogs-refresh').onclick = loadDockerLogs;
+    $('#ws-dlogs-copy').onclick = () => C().copyText($('#ws-dlogs-pre').textContent, '已复制容器日志');
+
+    // Bottom SFTP File Manager & Tabbed Editor
+    $('#ws-ftab-list').onclick = () => { const t = getActiveTab(); if (t) switchFilesAreaTab(t, 'list'); };
+    $('#ws-cm-tabs').onclick = e => {
+      const btn = e.target.closest('[data-cm-idx]');
+      const t = getActiveTab();
+      const entry = btn && t && t.editorTabs[Number(btn.dataset.cmIdx)];
+      if (entry) switchFilesAreaTab(t, entry.path);
+    };
+    $('#ws-sftp-filter').oninput = e => {
+      const t = getActiveTab();
+      if (!t) return;
+      t.sftpFilter = e.target.value;
+      renderSftpTable(t);
     };
     $('#ws-sftp-go').onclick = () => { const t = getActiveTab(); if (t) loadSftpDir(t, $('#ws-sftp-path').value); };
     $('#ws-sftp-path').addEventListener('keydown', e => { if (e.key === 'Enter') { const t = getActiveTab(); if (t) loadSftpDir(t, $('#ws-sftp-path').value); } });
@@ -1885,11 +1773,7 @@
     };
     $('#ws-sftp-cd-btn').onclick = () => {
       const t = getActiveTab();
-      const p = getActivePane(t);
-      if (t && p) {
-        sendRawToPane(p, `cd ${shellQuote(t.sftpPath)}\r`);
-        p.term?.focus();
-      }
+      if (t) { sendRaw(t.term, `cd ${shellQuote(t.sftpPath)}\r`); t.term.term?.focus(); }
     };
     $('#ws-sftp-upload-btn').onclick = () => $('#ws-sftp-file-input')?.click();
     $('#ws-sftp-file-input').onchange = e => {
@@ -1897,7 +1781,6 @@
       if (t && e.target.files?.length) sftpUploadFiles(t, e.target.files);
       e.target.value = '';
     };
-
     $('#ws-sftp-mkdir-btn').onclick = async () => {
       const t = getActiveTab();
       if (!t) return;
@@ -1910,7 +1793,6 @@
         loadSftpDir(t, t.sftpPath);
       } catch (err) { C().toast(err.message); }
     };
-
     $('#ws-sftp-touch-btn').onclick = async () => {
       const t = getActiveTab();
       if (!t) return;
@@ -1925,14 +1807,12 @@
         if (entry) sftpOpenFileInEditor(t, entry);
       } catch (err) { C().toast(err.message); }
     };
-
     $('#ws-sftp-crumbs').onclick = e => {
       const b = e.target.closest('[data-crumb]');
       const t = getActiveTab();
       if (b && t) loadSftpDir(t, b.dataset.crumb);
     };
 
-    // Drag OS files into SFTP list to upload + Drag SFTP row onto terminal
     const dropWrap = $('#ws-sftp-list-wrap');
     dropWrap.addEventListener('dragover', e => {
       if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); dropWrap.classList.add('dragover'); }
@@ -1943,44 +1823,61 @@
       const t = getActiveTab();
       if (t && e.dataTransfer?.files?.length) { e.preventDefault(); sftpUploadFiles(t, e.dataTransfer.files); }
     });
-
     $('#ws-sftp-rows').addEventListener('dragstart', e => {
       const tr = e.target.closest('tr[data-sftp-idx]');
       const t = getActiveTab();
-      if (!tr || !t) return;
-      const entry = t.sftpEntries[Number(tr.dataset.sftpIdx)];
+      const entry = tr && t && t.sftpEntries[Number(tr.dataset.sftpIdx)];
       if (entry) e.dataTransfer.setData('text/sp-remote-path', entry.fullPath);
     });
-
     $('#ws-sftp-check-all').onchange = e => {
       const t = getActiveTab();
       if (!t) return;
       t.sftpSelected.clear();
-      if (e.target.checked) t.sftpEntries.forEach(x => t.sftpSelected.add(x.fullPath));
+      const filterQ = (t.sftpFilter || '').trim().toLowerCase();
+      if (e.target.checked) t.sftpEntries.filter(x => !filterQ || x.name.toLowerCase().includes(filterQ)).forEach(x => t.sftpSelected.add(x.fullPath));
       renderSftpTable(t);
     };
-
     $('#ws-sftp-rows').onclick = e => {
       const t = getActiveTab();
       if (!t) return;
       const chk = e.target.closest('[data-sftp-chk]');
       if (chk) {
         const entry = t.sftpEntries[Number(chk.dataset.sftpChk)];
-        if (entry) {
-          if (chk.checked) t.sftpSelected.add(entry.fullPath); else t.sftpSelected.delete(entry.fullPath);
-          renderSftpTable(t);
-        }
+        if (entry) { if (chk.checked) t.sftpSelected.add(entry.fullPath); else t.sftpSelected.delete(entry.fullPath); renderSftpTable(t); }
         return;
       }
       const openBtn = e.target.closest('[data-sftp-open]');
       if (openBtn) {
         const entry = t.sftpEntries[Number(openBtn.dataset.sftpOpen)];
         if (!entry) return;
-        if (entry.isDirectory) loadSftpDir(t, entry.fullPath);
-        else sftpOpenFileInEditor(t, entry);
+        if (entry.isDirectory) loadSftpDir(t, entry.fullPath); else sftpOpenFileInEditor(t, entry);
+        return;
+      }
+      const dlBtn = e.target.closest('[data-sftp-dl]');
+      if (dlBtn) {
+        const entry = t.sftpEntries[Number(dlBtn.dataset.sftpDl)];
+        if (entry && !entry.isDirectory) window.open(`/api/servers/${t.serverId}/sftp/download?path=${encodeURIComponent(entry.fullPath)}`, '_blank');
+        return;
+      }
+      const moreBtn = e.target.closest('[data-sftp-more]');
+      if (moreBtn) {
+        e.stopPropagation();
+        const entry = t.sftpEntries[Number(moreBtn.dataset.sftpMore)];
+        if (entry) {
+          ctxTarget.tabId = t.id;
+          ctxTarget.sftpEntry = entry;
+          const r = moreBtn.getBoundingClientRect();
+          showContextMenu('#ws-sftp-ctx', r.right - 160, r.bottom + 4);
+        }
       }
     };
-
+    $('#ws-sftp-rows').addEventListener('dblclick', e => {
+      if (e.target.closest('button, input, [data-sftp-open]')) return;
+      const tr = e.target.closest('tr[data-sftp-idx]');
+      const t = getActiveTab();
+      const entry = tr && t && t.sftpEntries[Number(tr.dataset.sftpIdx)];
+      if (entry) { if (entry.isDirectory) loadSftpDir(t, entry.fullPath); else sftpOpenFileInEditor(t, entry); }
+    });
     $('#ws-sftp-rows').addEventListener('contextmenu', e => {
       const tr = e.target.closest('tr[data-sftp-idx]');
       const t = getActiveTab();
@@ -1991,17 +1888,6 @@
       showContextMenu('#ws-sftp-ctx', e.clientX, e.clientY);
     });
 
-    const permsToOctal = p => {
-      if (/^\d{3,4}$/.test(p || '')) return p.padStart(4, '0');
-      const s = (p || '').replace(/^[-dl]/, '');
-      if (s.length !== 9) return '0644';
-      const bits = [256, 128, 64, 32, 16, 8, 4, 2, 1];
-      let sum = 0;
-      for (let i = 0; i < 9; i++) if (s[i] !== '-') sum |= bits[i];
-      return sum.toString(8).padStart(4, '0');
-    };
-
-    // Batch SFTP Archive/Delete
     const runArchive = async (tab, paths, format) => {
       const ext = format === 'zip' ? '.zip' : '.tar.gz';
       const base = paths.length === 1 ? (paths[0].split('/').pop() || 'archive') : 'bundle';
@@ -2009,19 +1895,17 @@
       const res = await openPrompt({ title: `打包为 ${ext}`, fields: [{ label: '输出压缩包路径', value: outDefault }] });
       if (!res?.[0]) return;
       try {
-        await C().api(`/api/servers/${tab.serverId}/sftp/archive`, {
-          method: 'POST', body: { outputPath: res[0].trim(), paths, format }
-        });
+        await C().api(`/api/servers/${tab.serverId}/sftp/archive`, { method: 'POST', body: { outputPath: res[0].trim(), paths, format } });
         C().toast('打包压缩完成');
         loadSftpDir(tab, tab.sftpPath);
       } catch (err) { C().toast(err.message); }
     };
-    $('#ws-batch-tar-btn').onclick = () => { const t = getActiveTab(); if (t && t.sftpSelected.size) runArchive(t, [...t.sftpSelected], 'tar.gz'); };
-    $('#ws-batch-zip-btn').onclick = () => { const t = getActiveTab(); if (t && t.sftpSelected.size) runArchive(t, [...t.sftpSelected], 'zip'); };
+    $('#ws-batch-tar-btn').onclick = () => { const t = getActiveTab(); if (t?.sftpSelected.size) runArchive(t, [...t.sftpSelected], 'tar.gz'); };
+    $('#ws-batch-zip-btn').onclick = () => { const t = getActiveTab(); if (t?.sftpSelected.size) runArchive(t, [...t.sftpSelected], 'zip'); };
     $('#ws-batch-clear-btn').onclick = () => { const t = getActiveTab(); if (t) { t.sftpSelected.clear(); renderSftpTable(t); } };
     $('#ws-batch-del-btn').onclick = async () => {
       const t = getActiveTab();
-      if (!t || !t.sftpSelected.size) return;
+      if (!t?.sftpSelected.size) return;
       if (!confirm(`确定删除已选中的 ${t.sftpSelected.size} 个远程条目？此操作不可撤销。`)) return;
       for (const remotePath of [...t.sftpSelected]) {
         try { await C().api(`/api/servers/${t.serverId}/sftp/delete`, { method: 'POST', body: { remotePath } }); }
@@ -2030,7 +1914,6 @@
       loadSftpDir(t, t.sftpPath);
     };
 
-    // SFTP Context Menu
     $('#ws-sftp-ctx').onclick = async e => {
       const b = e.target.closest('[data-ws-sftp-act]');
       if (!b) return;
@@ -2041,15 +1924,14 @@
       if (!t || !entry) return;
 
       if (act === 'open') {
-        if (entry.isDirectory) loadSftpDir(t, entry.fullPath);
-        else sftpOpenFileInEditor(t, entry);
+        if (entry.isDirectory) loadSftpDir(t, entry.fullPath); else sftpOpenFileInEditor(t, entry);
       } else if (act === 'download') {
         if (entry.isDirectory) return C().toast('暂不支持直接下载目录，请先打包后再下载');
         window.open(`/api/servers/${t.serverId}/sftp/download?path=${encodeURIComponent(entry.fullPath)}`, '_blank');
       } else if (act === 'cd') {
-        const p = getActivePane(t);
         const dir = entry.isDirectory ? entry.fullPath : parentPath(entry.fullPath);
-        if (p) { sendRawToPane(p, `cd ${shellQuote(dir)}\r`); p.term?.focus(); }
+        sendRaw(t.term, `cd ${shellQuote(dir)}\r`);
+        t.term.term?.focus();
       } else if (act === 'copypath') {
         C().copyText(entry.fullPath, '已复制路径');
       } else if (act === 'chmod') {
@@ -2087,54 +1969,38 @@
       }
     };
 
-    // Chmod Modal Sync
     const syncChmodCheckboxes = octStr => {
       const val = parseInt(octStr || '0', 8) || 0;
-      $$('#ws-chmod-dialog [data-bit]').forEach(cb => {
-        cb.checked = (val & Number(cb.dataset.bit)) !== 0;
-      });
+      $$('#ws-chmod-dialog [data-bit]').forEach(cb => { cb.checked = (val & Number(cb.dataset.bit)) !== 0; });
     };
     $$('#ws-chmod-dialog [data-bit]').forEach(cb => cb.onchange = () => {
       let sum = 0;
       $$('#ws-chmod-dialog [data-bit]').forEach(x => { if (x.checked) sum |= Number(x.dataset.bit); });
       $('#ws-chmod-octal').value = sum.toString(8).padStart(4, '0');
     });
-    $('#ws-chmod-octal').oninput = e => {
-      if (/^[0-7]{3,4}$/.test(e.target.value)) syncChmodCheckboxes(e.target.value);
-    };
+    $('#ws-chmod-octal').oninput = e => { if (/^[0-7]{3,4}$/.test(e.target.value)) syncChmodCheckboxes(e.target.value); };
     $('#ws-chmod-form').onsubmit = async e => {
       e.preventDefault();
       const t = tabs.find(x => x.id === ctxTarget.tabId) || getActiveTab();
       const remotePath = $('#ws-chmod-path').textContent;
       const mode = $('#ws-chmod-octal').value.trim();
-      const subBtn = e.submitter;
-      if (subBtn) subBtn.disabled = true;
+      const sub = e.submitter;
+      if (sub) sub.disabled = true;
       try {
         await C().api(`/api/servers/${t.serverId}/sftp/chmod`, { method: 'POST', body: { remotePath, mode } });
         $('#ws-chmod-dialog').close();
         C().toast(`权限已更新为 ${mode}`);
         loadSftpDir(t, t.sftpPath);
       } catch (err) { C().toast(err.message); }
-      finally { if (subBtn) subBtn.disabled = false; }
+      finally { if (sub) sub.disabled = false; }
     };
 
-    // CodeMirror Editor Controls
-    $('#ws-cm-tabs').onclick = e => {
-      const btn = e.target.closest('[data-cm-idx]');
-      const t = getActiveTab();
-      if (!btn || !t) return;
-      const entry = t.editorTabs[Number(btn.dataset.cmIdx)];
-      if (entry) {
-        t.activeEditorPath = entry.path;
-        renderEditorTabs(t);
-        syncEditorHostToTab(t);
-      }
-    };
+    // CodeMirror Controls
     $('#ws-cm-save').onclick = saveActiveEditorFile;
     $('#ws-cm-find').onclick = () => cmInstance?.openSearch?.();
     $('#ws-cm-wrap').onclick = () => {
       const t = getActiveTab();
-      const f = t?.editorTabs.find(x => x.path === t.activeEditorPath);
+      const f = t?.editorTabs.find(x => x.path === t.filesTab);
       if (!f) return;
       f.wrap = !f.wrap;
       cmInstance?.setWrap(f.wrap);
@@ -2142,65 +2008,15 @@
     };
     $('#ws-cm-close').onclick = () => {
       const t = getActiveTab();
-      if (!t || !t.activeEditorPath) return;
-      const ix = t.editorTabs.findIndex(x => x.path === t.activeEditorPath);
+      const ix = t ? t.editorTabs.findIndex(x => x.path === t.filesTab) : -1;
       if (ix < 0) return;
       if (t.editorTabs[ix].dirty && !confirm(`文件「${t.editorTabs[ix].name}」有未保存修改，确定丢弃吗？`)) return;
       t.editorTabs.splice(ix, 1);
-      t.activeEditorPath = t.editorTabs[Math.min(ix, t.editorTabs.length - 1)]?.path || null;
-      renderEditorTabs(t);
-      syncEditorHostToTab(t);
+      const next = t.editorTabs[Math.min(ix, t.editorTabs.length - 1)]?.path || 'list';
+      switchFilesAreaTab(t, next);
     };
 
-    // Monitor & Docker
-    $('#ws-mon-live-btn').onclick = e => e.target.classList.toggle('active');
-    $('#ws-mon-refresh-btn').onclick = () => { const t = getActiveTab(); if (t) refreshMonitorOnce(t, false); };
-    $('#ws-docker-refresh-btn').onclick = () => { const t = getActiveTab(); if (t) loadDockerContainers(t); };
-    $('#ws-docker-all').onchange = () => { const t = getActiveTab(); if (t) loadDockerContainers(t); };
-    $('#ws-docker-list').onclick = async e => {
-      const b = e.target.closest('[data-dact]');
-      const card = e.target.closest('[data-cname]');
-      const t = getActiveTab();
-      if (!b || !card || !t) return;
-      const container = card.dataset.cname;
-      const act = b.dataset.dact;
-      if (act === 'shell') {
-        const p = getActivePane(t);
-        if (!p) return;
-        const cmd = `docker exec -it ${shellQuote(container)} /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash || (command -v ash >/dev/null 2>&1 && exec ash || exec sh)'\r`;
-        sendRawToPane(p, cmd);
-        p.term?.focus();
-        return;
-      }
-      if (act === 'logs') {
-        dockerLogsCtx = { serverId: t.serverId, container };
-        $('#ws-dlogs-title').textContent = `容器日志 · ${container}`;
-        $('#ws-docker-logs-dialog').showModal();
-        loadDockerLogs();
-        return;
-      }
-      b.disabled = true;
-      try {
-        const res = await C().api(`/api/servers/${t.serverId}/docker/${encodeURIComponent(container)}/action`, { method: 'POST', body: { action: act } });
-        C().toast(res.message);
-        await loadDockerContainers(t);
-      } catch (err) { C().toast(err.message); }
-      finally { b.disabled = false; }
-    };
-    const loadDockerLogs = async () => {
-      if (!dockerLogsCtx) return;
-      const lines = Number($('#ws-dlogs-lines').value || 200);
-      $('#ws-dlogs-pre').textContent = '加载日志中…';
-      try {
-        const r = await C().api(`/api/servers/${dockerLogsCtx.serverId}/docker/${encodeURIComponent(dockerLogsCtx.container)}/logs?lines=${lines}`);
-        $('#ws-dlogs-pre').textContent = r.output || '（无输出）';
-      } catch (err) { $('#ws-dlogs-pre').textContent = err.message; }
-    };
-    $('#ws-dlogs-lines').onchange = loadDockerLogs;
-    $('#ws-dlogs-refresh').onclick = loadDockerLogs;
-    $('#ws-dlogs-copy').onclick = () => C().copyText($('#ws-dlogs-pre').textContent, '已复制容器日志');
-
-    // Bottom Command Assist & Broadcast Bar
+    // Command Assist & Broadcast Bar
     $('#ws-cmd-target-btn').onclick = e => {
       e.stopPropagation();
       updateBroadcastPopover();
@@ -2209,10 +2025,10 @@
     $('#ws-cmd-targets-pop').onchange = e => {
       const radio = e.target.closest('input[name="ws_bmode"]');
       if (radio) { broadcastTargets = null; updateBroadcastPopover(); return; }
-      const chk = e.target.closest('[data-bcast-key]');
+      const chk = e.target.closest('[data-bcast-id]');
       if (!chk) return;
       if (!broadcastTargets) broadcastTargets = new Set();
-      if (chk.checked) broadcastTargets.add(chk.dataset.bcastKey); else broadcastTargets.delete(chk.dataset.bcastKey);
+      if (chk.checked) broadcastTargets.add(chk.dataset.bcastId); else broadcastTargets.delete(chk.dataset.bcastId);
       if (broadcastTargets.size === 0) broadcastTargets = null;
       updateBroadcastPopover();
     };
@@ -2221,13 +2037,8 @@
       $('#ws-cmd-input').classList.toggle('hidden', isMulti);
       $('#ws-cmd-textarea').classList.toggle('hidden', !isMulti);
       $('#ws-cmd-multiline-btn').classList.toggle('active', isMulti);
-      if (isMulti) {
-        $('#ws-cmd-textarea').value = $('#ws-cmd-input').value;
-        $('#ws-cmd-textarea').focus();
-      } else {
-        $('#ws-cmd-input').value = $('#ws-cmd-textarea').value.replace(/\r?\n/g, ' ');
-        $('#ws-cmd-input').focus();
-      }
+      if (isMulti) { $('#ws-cmd-textarea').value = $('#ws-cmd-input').value; $('#ws-cmd-textarea').focus(); }
+      else { $('#ws-cmd-input').value = $('#ws-cmd-textarea').value.replace(/\r?\n/g, ' '); $('#ws-cmd-input').focus(); }
     };
     $('#ws-cmd-input').onfocus = () => renderSnippetSuggestions($('#ws-cmd-input').value);
     $('#ws-cmd-input').oninput = e => renderSnippetSuggestions(e.target.value);
@@ -2249,23 +2060,15 @@
       }
     });
     $('#ws-cmd-textarea').addEventListener('keydown', e => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault();
-        sendComposerCommand($('#ws-cmd-textarea').value);
-      }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); sendComposerCommand($('#ws-cmd-textarea').value); }
     });
     $('#ws-snippet-suggest').onclick = e => {
       const itemEl = e.target.closest('[data-sug-idx]');
-      if (!itemEl) return;
-      const item = lastSuggestItems[Number(itemEl.dataset.sugIdx)];
+      const item = itemEl && lastSuggestItems[Number(itemEl.dataset.sugIdx)];
       if (!item) return;
-      if ($('#ws-cmd-textarea').classList.contains('hidden')) {
-        $('#ws-cmd-input').value = item.cmd;
-        $('#ws-cmd-input').focus();
-      } else {
-        $('#ws-cmd-textarea').value = item.cmd;
-        $('#ws-cmd-textarea').focus();
-      }
+      const targetInp = $('#ws-cmd-textarea').classList.contains('hidden') ? $('#ws-cmd-input') : $('#ws-cmd-textarea');
+      targetInp.value = item.cmd;
+      targetInp.focus();
       $('#ws-snippet-suggest').classList.add('hidden');
     };
     $('#ws-cmd-bar').onsubmit = e => {
@@ -2274,50 +2077,31 @@
       sendComposerCommand(val);
     };
 
-    // Resizable Splitters (Main Vertical, Pane Inner, Side Horizontal)
-    bindSplitter('#ws-v-splitter', 'x', dx => {
-      const stage = $('#ws-split-body');
-      const side = $('#ws-side-col');
-      if (!stage || !side) return;
-      const totalW = stage.clientWidth;
-      if (totalW < 300) return;
-      const startW = side.clientWidth;
-      return totalDx => {
-        const pct = Math.min(70, Math.max(22, ((startW - totalDx) / totalW) * 100));
-        layout.sideRatio = Math.round(pct);
-        side.style.width = `${layout.sideRatio}%`;
-        side.style.flexBasis = `${layout.sideRatio}%`;
+    // Splitters (Left Vertical & Center-Right Horizontal)
+    bindSplitter('#ws-v-splitter', 'x', () => {
+      const left = $('#ws-left-col');
+      if (!left) return null;
+      const startW = left.clientWidth;
+      return dx => {
+        layout.leftWidth = Math.min(420, Math.max(215, Math.round(startW + dx)));
+        left.style.width = `${layout.leftWidth}px`;
         refitActiveTab();
       };
     }, () => saveLayout());
 
-    bindSplitter('#ws-h-splitter', 'y', dy => {
-      const col = $('#ws-side-files');
-      const ed = $('#ws-editor-panel');
-      if (!col || !ed) return;
-      const totalH = col.clientHeight;
-      const startH = ed.clientHeight;
-      return totalDy => {
-        const pct = Math.min(78, Math.max(20, ((startH - totalDy) / totalH) * 100));
-        layout.editorRatio = Math.round(pct);
-        ed.style.height = `${layout.editorRatio}%`;
-      };
-    }, () => saveLayout());
-
-    bindSplitter('#ws-pane-splitter', 'both', () => {
-      const t = getActiveTab();
-      const grid = $('#ws-term-grid');
-      if (!t || !grid || t.splitMode === 'none') return null;
-      const isHoriz = t.splitMode === 'horizontal';
-      const total = isHoriz ? grid.clientHeight : grid.clientWidth;
-      const startPct = t.splitRatio;
-      return (dx, dy) => {
-        const delta = isHoriz ? dy : dx;
-        t.splitRatio = Math.min(80, Math.max(20, Math.round(startPct + (delta / total) * 100)));
-        applySplitRatio(t);
+    bindSplitter('#ws-h-splitter', 'y', () => {
+      const center = $('#ws-center-col');
+      const files = $('#ws-files-section');
+      if (!center || !files) return null;
+      const totalH = center.clientHeight;
+      const startH = files.clientHeight;
+      return dy => {
+        if (totalH < 300) return;
+        layout.filesRatio = Math.min(72, Math.max(20, Math.round(((startH - dy) / totalH) * 100)));
+        files.style.height = `${layout.filesRatio}%`;
         refitActiveTab();
       };
-    }, () => saveTabsState());
+    }, () => saveLayout());
 
     document.addEventListener('pointerdown', e => {
       if (!e.target.closest('.row-action-menu, .ws-new-menu, #ws-new-btn, #ws-empty-pick-btn, .ws-popover, #ws-cmd-target-btn, .ws-snippet-suggest, #ws-cmd-input')) {
@@ -2339,13 +2123,9 @@
     el.addEventListener('pointerdown', e => {
       e.preventDefault();
       const startX = e.clientX, startY = e.clientY;
-      const updater = onStart(startX, startY);
+      const updater = onStart();
       if (!updater) return;
-      const onMove = ev => {
-        if (axis === 'x') updater(ev.clientX - startX);
-        else if (axis === 'y') updater(ev.clientY - startY);
-        else updater(ev.clientX - startX, ev.clientY - startY);
-      };
+      const onMove = ev => updater(axis === 'x' ? ev.clientX - startX : ev.clientY - startY);
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
@@ -2359,17 +2139,14 @@
   function renderEmptyHosts() {
     const host = $('#ws-empty-hosts');
     if (!host) return;
-    const srvs = C().getServers();
-    host.innerHTML = srvs.slice(0, 8).map(s => `
+    host.innerHTML = C().getServers().slice(0, 8).map(s => `
       <button type="button" class="ws-empty-host-btn" data-quick-srv="${s.id}">
         <strong>${C().escapeHtml(s.name)}</strong>
         <small>${C().escapeHtml(s.username)}@${C().escapeHtml(s.host)}:${s.port}</small>
       </button>`).join('');
   }
 
-  // --- Public API Exposed to app.js ---
   let eventsBound = false;
-
   window.SPWorkspace = {
     isNavCollapsed: () => !!layout.navCollapsed,
     isDarkMode: () => !!layout.dark,
@@ -2393,31 +2170,24 @@
             const srv = srvMap.get(st.serverId);
             if (!srv) continue;
             const created = createTab(srv, {
-              initialCwd: st.cwd,
-              title: st.title,
-              sessionIdA: st.sessionIdA && liveIds.has(st.sessionIdA) ? st.sessionIdA : null,
-              sessionIdB: st.sessionIdB && liveIds.has(st.sessionIdB) ? st.sessionIdB : null,
-              splitMode: st.splitMode && st.splitMode !== 'none' ? st.splitMode : 'none',
+              initialCwd: st.cwd, title: st.title,
+              sessionId: st.sessionId && liveIds.has(st.sessionId) ? st.sessionId : null,
               activate: false
             });
             created.syncCwd = st.syncCwd !== false;
-            if (st.sideTab) created.sideTab = st.sideTab;
-            if (st.splitRatio) created.splitRatio = st.splitRatio;
           }
-          if (tabs.length) {
-            const matchActive = tabs.find(t => t.id === saved.activeTabId) || tabs[0];
-            activateTab(matchActive.id);
-          }
+          if (tabs.length) activateTab((tabs.find(t => t.id === saved.activeTabId) || tabs[0]).id);
         }
       }
       applyThemeAndNav();
+      applyPanelLayout();
       updateCounts();
     },
 
     onEnter() {
       renderEmptyHosts();
       applyThemeAndNav();
-      syncSideVisibility(getActiveTab());
+      applyPanelLayout();
       refitActiveTab();
       refreshSuspendedSessions(true);
     },
@@ -2429,11 +2199,11 @@
       if (existing) {
         activateTab(existing.id);
         if (mode === 'sftp') {
-          if (layout.preset === 'term' || layout.preset === 'dual-term') applyLayoutPreset('term-sftp');
-          switchSideTab(existing, 'files');
+          if (!layout.showFiles) { layout.showFiles = true; saveLayout(); applyPanelLayout(); }
+          switchFilesAreaTab(existing, 'list');
           if (path) loadSftpDir(existing, path);
         } else {
-          getActivePane(existing)?.term?.focus();
+          existing.term.term?.focus();
         }
         return;
       }
@@ -2442,13 +2212,11 @@
 
     resetAll() {
       for (const t of [...tabs]) {
-        for (const slot of ['a', 'b']) {
-          const p = t.panes[slot];
-          if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
-          p.resizeObserver?.disconnect();
-          p.term?.dispose();
-          p.box.remove();
-        }
+        const p = t.term;
+        if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
+        p.resizeObserver?.disconnect();
+        p.term?.dispose();
+        p.box.remove();
       }
       cmInstance?.destroy?.();
       cmInstance = null;

@@ -651,17 +651,8 @@
           </div>
         </div>
         <div class="ws-topbar-right">
-          <div id="ws-preset-group" class="ws-preset-group" role="group" aria-label="布局预设">
-            <button type="button" data-preset="term" title="单终端沉浸模式">单终端</button>
-            <button type="button" data-preset="term-sftp" class="active" title="终端与远程文件同屏">终端+文件</button>
-            <button type="button" data-preset="dual-term" title="同标签左右双终端">双终端</button>
-            <button type="button" data-preset="full" title="终端与实时监控/容器">全能监控</button>
-          </div>
-          <div class="ws-split-tools">
-            <button type="button" id="ws-split-v-btn" class="ws-tool-btn" title="在当前标签内左右拆分终端">◫ 左右分屏</button>
-            <button type="button" id="ws-split-h-btn" class="ws-tool-btn" title="在当前标签内上下拆分终端">⬒ 上下分屏</button>
-            <button type="button" id="ws-unsplit-btn" class="ws-tool-btn hidden" title="关闭副终端分屏">合并单屏</button>
-          </div>
+          <button type="button" id="ws-toggle-left-btn" class="ws-tool-btn active" title="显示/隐藏左侧资源状态与历史栏">状态栏</button>
+          <button type="button" id="ws-toggle-files-btn" class="ws-tool-btn active" title="显示/隐藏底部 SFTP 文件管理器">文件栏</button>
           <button type="button" id="ws-suspended-btn" class="ws-tool-btn" title="查看与恢复后台持久化会话">后台会话 <b id="ws-suspended-count">0</b></button>
           <button type="button" id="ws-prefs-btn" class="ws-tool-btn" title="终端主题、字体、高亮与右键设置">设置</button>
           <button type="button" id="ws-dark-btn" class="ws-tool-btn" title="一键切换工作台全暗沉浸主题">🌙 全暗主题</button>
@@ -674,8 +665,8 @@
         <div id="ws-empty" class="ws-empty">
           <div class="ws-empty-card">
             <div class="eyebrow">WEBSSH WORKBENCH</div>
-            <h2>多标签沉浸式终端工作台</h2>
-            <p>支持断线/关闭标签后台挂载保持运行、同标签左右/上下双终端分屏、SFTP 目录联动与 CodeMirror 6 代码高亮编辑、实时性能折线与 Docker 快捷操控。</p>
+            <h2>终端与文件工作台</h2>
+            <p>断网与关闭标签可挂起后台持续运行，左侧实时展示服务器 CPU / 内存 / 磁盘 / 网络折线与容器状态，上方交互终端与下方 SFTP 文件管理器及代码编辑器无缝联动。</p>
             <div class="toolbar" style="justify-content:center;margin:14px 0 18px">
               <button type="button" id="ws-empty-pick-btn" class="button primary">＋ 选择主机建立会话</button>
               <button type="button" id="ws-empty-resume-btn" class="button secondary">查看后台挂起会话</button>
@@ -684,205 +675,255 @@
           </div>
         </div>
 
-        <div id="ws-split-body" class="ws-split-body hidden">
-          <div id="ws-term-col" class="ws-term-col">
-            <div class="ws-pane-bar">
-              <div class="ws-pane-status">
-                <span id="ws-conn-dot" class="ws-dot"></span>
-                <span id="ws-conn-text">未连接</span>
-                <span id="ws-cwd-badge" class="ws-cwd-badge hidden" title="当前终端目录 (OSC 7)"></span>
+        <div id="ws-workbench" class="ws-workbench hidden">
+          <!-- Left Resource Monitor + Docker + Command History Column -->
+          <aside id="ws-left-col" class="ws-left-col">
+            <div class="ws-left-header">
+              <div id="ws-left-tabs" class="ws-left-tabs">
+                <button type="button" data-left="status" class="active">服务器状态</button>
+                <button type="button" data-left="docker">Docker <b id="ws-docker-badge"></b></button>
               </div>
-              <div class="ws-pane-actions">
-                <button type="button" id="ws-term-find-btn" class="ws-mini-btn" title="在终端缓冲区搜索 (Ctrl+F)">查找</button>
-                <button type="button" id="ws-hl-btn" class="ws-mini-btn active" title="流式语义高亮 (ERROR/WARN/INFO/IP)">高亮</button>
-                <button type="button" id="ws-suspend-btn" class="ws-mini-btn" title="将当前终端会话挂起至后台继续运行">挂起</button>
-                <button type="button" id="ws-export-log-btn" class="ws-mini-btn" title="下载后端 512KB 环形缓冲日志">导出日志</button>
-                <button type="button" id="ws-direct-btn" class="ws-mini-btn" title="生成本地短时直连 SSH/SCP 密钥">⚡ 直连</button>
-                <button type="button" id="ws-clear-btn" class="ws-mini-btn">清屏</button>
-                <button type="button" id="ws-reconnect-btn" class="ws-mini-btn">重连</button>
+              <div class="toolbar" style="gap:4px">
+                <button type="button" id="ws-mon-live-btn" class="ws-mini-btn active" title="自动 3 秒采样刷新">实时</button>
+                <button type="button" id="ws-mon-refresh-btn" class="ws-mini-btn" title="立即采集">↻</button>
               </div>
             </div>
 
-            <div id="ws-term-search" class="ws-term-search hidden">
-              <input id="ws-search-input" placeholder="在终端历史输出中查找 (Enter 下一个)…" autocomplete="off">
-              <span id="ws-search-count" class="ws-search-count"></span>
-              <button type="button" id="ws-search-case" class="ws-mini-btn" title="区分大小写">Aa</button>
-              <button type="button" id="ws-search-regex" class="ws-mini-btn" title="正则表达式">.*</button>
-              <button type="button" id="ws-search-prev" class="ws-mini-btn" title="上一个">↑</button>
-              <button type="button" id="ws-search-next" class="ws-mini-btn" title="下一个">↓</button>
-              <button type="button" id="ws-search-close" class="ws-mini-btn" title="关闭">✕</button>
+            <div id="ws-left-status" class="ws-left-body">
+              <div id="ws-mon-host-card" class="ws-host-card">
+                <div class="ws-host-title">
+                  <strong id="ws-mon-hostname">—</strong>
+                  <span id="ws-mon-updated" class="ws-mon-time">待采集</span>
+                </div>
+                <div id="ws-mon-hostmeta" class="ws-host-meta">等待采样主机规格…</div>
+              </div>
+
+              <div class="ws-kpi-grid">
+                <div class="ws-kpi-card">
+                  <div class="ws-kpi-top"><span>CPU</span><strong id="ws-kpi-cpu">—</strong></div>
+                  <div class="ws-kpi-bar"><i id="ws-bar-cpu" style="width:0%"></i></div>
+                  <small id="ws-kpi-load">Load: —</small>
+                </div>
+                <div class="ws-kpi-card">
+                  <div class="ws-kpi-top"><span>内存</span><strong id="ws-kpi-mem">—</strong></div>
+                  <div class="ws-kpi-bar"><i id="ws-bar-mem" style="width:0%"></i></div>
+                  <small id="ws-kpi-mem-sub">—</small>
+                </div>
+                <div class="ws-kpi-card">
+                  <div class="ws-kpi-top"><span>Swap</span><strong id="ws-kpi-swap">—</strong></div>
+                  <div class="ws-kpi-bar"><i id="ws-bar-swap" style="width:0%"></i></div>
+                  <small id="ws-kpi-swap-sub">—</small>
+                </div>
+                <div class="ws-kpi-card">
+                  <div class="ws-kpi-top"><span>磁盘</span><strong id="ws-kpi-disk">—</strong></div>
+                  <div class="ws-kpi-bar"><i id="ws-bar-disk" style="width:0%"></i></div>
+                  <small id="ws-kpi-disk-sub">—</small>
+                </div>
+              </div>
+
+              <div class="ws-net-card">
+                <div class="ws-net-head"><span>网络实时吞吐</span><small id="ws-kpi-ports">— 端口</small></div>
+                <div class="ws-net-pills">
+                  <span class="ws-net-rx" id="ws-kpi-rx">↓ —</span>
+                  <span class="ws-net-tx" id="ws-kpi-tx">↑ —</span>
+                </div>
+              </div>
+
+              <div class="ws-spark-card">
+                <div class="ws-spark-head"><span>CPU 实时走势</span><strong id="ws-mon-cpu-val">—</strong></div>
+                <svg id="ws-spark-cpu" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="ws-spark-card">
+                <div class="ws-spark-head"><span>网络 RX / TX 趋势</span><strong id="ws-mon-net-val">—</strong></div>
+                <svg id="ws-spark-net" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div id="ws-services-summary" class="ws-services-summary"></div>
+
+              <div class="ws-hist-card">
+                <div class="ws-hist-head">
+                  <span>命令历史与片段</span>
+                  <button type="button" id="ws-hist-clear-btn" class="ws-mini-btn" title="清空本地命令历史">清空</button>
+                </div>
+                <input id="ws-left-hist-search" class="ws-hist-search" placeholder="筛选历史或常用片段…" autocomplete="off">
+                <div id="ws-left-hist-list" class="ws-hist-list"></div>
+              </div>
             </div>
 
-            <div id="ws-term-grid" class="ws-term-grid" data-split="none">
-              <div id="ws-pane-a" class="ws-term-pane active-pane" data-pane="a">
-                <div class="ws-pane-tag">主终端</div>
-                <div id="ws-xterm-a" class="ws-xterm-host"></div>
-                <div id="ws-zero-a" class="ws-zero-overlay hidden">等待计算终端视图尺寸…</div>
-                <div id="ws-overlay-a" class="ws-term-overlay hidden">
+            <div id="ws-left-docker" class="ws-left-body hidden">
+              <div class="ws-docker-head">
+                <label class="ws-inline-chk"><input type="checkbox" id="ws-docker-all" checked> 含已停止容器</label>
+                <button type="button" id="ws-docker-refresh-btn" class="ws-mini-btn">↻ 刷新</button>
+              </div>
+              <div id="ws-docker-list" class="ws-docker-list"></div>
+            </div>
+          </aside>
+
+          <div id="ws-v-splitter" class="ws-v-splitter" title="拖动调整左侧状态栏宽度"></div>
+
+          <!-- Center/Right Column: Top Terminal + Command Bar / Bottom SFTP + CodeMirror -->
+          <div id="ws-center-col" class="ws-center-col">
+            <section id="ws-term-section" class="ws-term-section">
+              <div class="ws-pane-bar">
+                <div class="ws-pane-status">
+                  <span id="ws-conn-dot" class="ws-dot"></span>
+                  <span id="ws-conn-text">未连接</span>
+                  <span id="ws-cwd-badge" class="ws-cwd-badge hidden" title="当前终端工作目录 (OSC 7)"></span>
+                </div>
+                <div class="ws-pane-actions">
+                  <button type="button" id="ws-term-copy-btn" class="ws-mini-btn" title="复制终端选中内容 (Ctrl+Shift+C)">复制</button>
+                  <button type="button" id="ws-term-paste-btn" class="ws-mini-btn" title="粘贴命令到终端 (Ctrl+V)">粘贴</button>
+                  <button type="button" id="ws-term-find-btn" class="ws-mini-btn" title="在输出中查找 (Ctrl+F)">查找</button>
+                  <button type="button" id="ws-hl-btn" class="ws-mini-btn active" title="日志关键字/IP 语义着色">高亮</button>
+                  <button type="button" id="ws-suspend-btn" class="ws-mini-btn" title="挂起到后台保持运行">挂起</button>
+                  <button type="button" id="ws-export-log-btn" class="ws-mini-btn" title="导出后端 512KB 缓冲日志">日志</button>
+                  <button type="button" id="ws-direct-btn" class="ws-mini-btn" title="生成本机直连凭证">⚡ 直连</button>
+                  <button type="button" id="ws-clear-btn" class="ws-mini-btn">清屏</button>
+                  <button type="button" id="ws-reconnect-btn" class="ws-mini-btn">重连</button>
+                </div>
+              </div>
+
+              <div id="ws-term-search" class="ws-term-search hidden">
+                <input id="ws-search-input" placeholder="在终端历史输出中查找 (Enter 下一个)…" autocomplete="off">
+                <span id="ws-search-count" class="ws-search-count"></span>
+                <button type="button" id="ws-search-case" class="ws-mini-btn" title="区分大小写">Aa</button>
+                <button type="button" id="ws-search-regex" class="ws-mini-btn" title="正则表达式">.*</button>
+                <button type="button" id="ws-search-prev" class="ws-mini-btn" title="上一个">↑</button>
+                <button type="button" id="ws-search-next" class="ws-mini-btn" title="下一个">↓</button>
+                <button type="button" id="ws-search-close" class="ws-mini-btn" title="关闭">✕</button>
+              </div>
+
+              <div class="ws-term-stage" id="ws-term-stage">
+                <div id="ws-xterm-host" class="ws-xterm-host"></div>
+                <div id="ws-zero-overlay" class="ws-zero-overlay hidden">等待计算终端视图尺寸…</div>
+                <div id="ws-term-overlay" class="ws-term-overlay hidden">
                   <div class="ws-overlay-card">
-                    <p id="ws-overlay-msg-a">连接已断开</p>
-                    <button type="button" class="button primary sm" data-pane-reconnect="a">重新连接</button>
+                    <p id="ws-overlay-msg">连接已断开</p>
+                    <button type="button" id="ws-overlay-reconnect" class="button primary sm">重新连接</button>
+                  </div>
+                </div>
+                <div id="ws-term-paste-box" class="ws-term-paste-box hidden">
+                  <div class="ws-term-paste-head">
+                    <strong>粘贴命令或文本到终端</strong>
+                    <button type="button" id="ws-term-paste-close" class="ws-mini-btn">✕</button>
+                  </div>
+                  <textarea id="ws-term-paste-input" rows="3" placeholder="在此按 Ctrl+V 或右键粘贴，然后点击发送到终端…"></textarea>
+                  <div class="ws-term-paste-foot">
+                    <span class="ws-mon-time">局域网 HTTP 环境安全粘贴通道（支持括号粘贴）</span>
+                    <div class="toolbar">
+                      <button type="button" id="ws-term-paste-cancel" class="ws-mini-btn">取消</button>
+                      <button type="button" id="ws-term-paste-send" class="ws-mini-btn primary">发送到终端</button>
+                    </div>
                   </div>
                 </div>
               </div>
-              <div id="ws-pane-splitter" class="ws-pane-splitter hidden"></div>
-              <div id="ws-pane-b" class="ws-term-pane hidden" data-pane="b">
-                <div class="ws-pane-tag">分屏 2 <button type="button" id="ws-pane-b-close" class="ws-pane-close-x" title="关闭分屏 2">×</button></div>
-                <div id="ws-xterm-b" class="ws-xterm-host"></div>
-                <div id="ws-zero-b" class="ws-zero-overlay hidden">等待计算终端视图尺寸…</div>
-                <div id="ws-overlay-b" class="ws-term-overlay hidden">
-                  <div class="ws-overlay-card">
-                    <p id="ws-overlay-msg-b">分屏连接已断开</p>
-                    <button type="button" class="button primary sm" data-pane-reconnect="b">重新连接</button>
-                  </div>
-                </div>
+
+              <div id="ws-mobile-keys" class="ws-mobile-keys" aria-label="快捷虚拟按键">
+                <button type="button" data-vkey="esc">Esc</button>
+                <button type="button" data-vkey="tab">Tab</button>
+                <button type="button" data-vmod="ctrl" id="ws-vkey-ctrl">Ctrl</button>
+                <button type="button" data-vmod="alt" id="ws-vkey-alt">Alt</button>
+                <button type="button" data-vkey="up">↑</button>
+                <button type="button" data-vkey="down">↓</button>
+                <button type="button" data-vkey="left">←</button>
+                <button type="button" data-vkey="right">→</button>
+                <button type="button" data-vkey="home">Home</button>
+                <button type="button" data-vkey="end">End</button>
+                <button type="button" data-vchar="|">|</button>
+                <button type="button" data-vchar="/">/</button>
+                <button type="button" data-vchar="~">~</button>
+                <button type="button" data-vkey="paste">粘贴</button>
               </div>
-            </div>
 
-            <div id="ws-mobile-keys" class="ws-mobile-keys" aria-label="快捷虚拟按键">
-              <button type="button" data-vkey="esc">Esc</button>
-              <button type="button" data-vkey="tab">Tab</button>
-              <button type="button" data-vmod="ctrl" id="ws-vkey-ctrl">Ctrl</button>
-              <button type="button" data-vmod="alt" id="ws-vkey-alt">Alt</button>
-              <button type="button" data-vkey="up">↑</button>
-              <button type="button" data-vkey="down">↓</button>
-              <button type="button" data-vkey="left">←</button>
-              <button type="button" data-vkey="right">→</button>
-              <button type="button" data-vkey="home">Home</button>
-              <button type="button" data-vkey="end">End</button>
-              <button type="button" data-vchar="|">|</button>
-              <button type="button" data-vchar="/">/</button>
-              <button type="button" data-vchar="~">~</button>
-              <button type="button" data-vkey="paste">粘贴</button>
-            </div>
-          </div>
-
-          <div id="ws-v-splitter" class="ws-v-splitter" title="拖动调整终端与侧边栏宽度"></div>
-
-          <aside id="ws-side-col" class="ws-side-col">
-            <div class="ws-side-header">
-              <div id="ws-side-tabs" class="ws-side-tabs">
-                <button type="button" data-side="files" class="active">文件与编辑器</button>
-                <button type="button" data-side="monitor">监控与 Docker</button>
-              </div>
-              <button type="button" id="ws-close-side-btn" class="ws-mini-btn" title="收起右侧面板">✕</button>
-            </div>
-
-            <div id="ws-side-files" class="ws-side-panel">
-              <div class="ws-sftp-tools">
-                <div class="ws-sftp-nav">
-                  <button type="button" id="ws-sftp-up" class="ws-mini-btn" title="上级目录">↑</button>
-                  <input id="ws-sftp-path" value="/" spellcheck="false" autocomplete="off">
-                  <button type="button" id="ws-sftp-go" class="ws-mini-btn">跳转</button>
-                  <button type="button" id="ws-sftp-refresh" class="ws-mini-btn" title="刷新目录">↻</button>
+              <form id="ws-cmd-bar" class="ws-cmd-bar" autocomplete="off">
+                <div class="ws-cmd-left">
+                  <button type="button" id="ws-cmd-target-btn" class="ws-mini-btn" title="选择发送到当前终端或广播到多个主机标签">当前终端</button>
+                  <div id="ws-cmd-targets-pop" class="ws-popover hidden"></div>
                 </div>
-                <div class="ws-sftp-actions">
-                  <button type="button" id="ws-sync-cwd-btn" class="ws-mini-btn active" title="终端切换目录 (OSC 7) 时自动同步 SFTP">跟随终端</button>
-                  <button type="button" id="ws-sftp-cd-btn" class="ws-mini-btn" title="在当前聚焦终端中 cd 到此目录">终端 cd</button>
-                  <button type="button" id="ws-sftp-mkdir-btn" class="ws-mini-btn">+ 目录</button>
-                  <button type="button" id="ws-sftp-touch-btn" class="ws-mini-btn">+ 文件</button>
-                  <button type="button" id="ws-sftp-upload-btn" class="ws-mini-btn primary">上传</button>
+                <div class="ws-cmd-input-wrap">
+                  <input id="ws-cmd-input" placeholder="在此输入命令后按 Enter 发送到终端，或输入 / 检索片段…" autocomplete="off">
+                  <textarea id="ws-cmd-textarea" class="hidden" rows="3" placeholder="多行脚本模式 (Ctrl+Enter 发送)…"></textarea>
+                  <div id="ws-snippet-suggest" class="ws-snippet-suggest hidden"></div>
+                </div>
+                <div class="ws-cmd-right">
+                  <label class="ws-inline-chk" title="发送后自动附加回车执行"><input type="checkbox" id="ws-cmd-exec" checked> 回车</label>
+                  <button type="button" id="ws-cmd-multiline-btn" class="ws-mini-btn">多行</button>
+                  <button type="submit" id="ws-cmd-send-btn" class="ws-mini-btn primary">发送</button>
+                </div>
+              </form>
+            </section>
+
+            <div id="ws-h-splitter" class="ws-h-splitter" title="拖动调整终端与文件管理器高度"></div>
+
+            <section id="ws-files-section" class="ws-files-section">
+              <div class="ws-files-topbar">
+                <div class="ws-files-tabstrip">
+                  <button type="button" id="ws-ftab-list" class="ws-ftab active">📁 文件浏览</button>
+                  <div id="ws-cm-tabs" class="ws-cm-tabs"></div>
+                </div>
+                <div id="ws-files-list-tools" class="ws-files-tools">
+                  <input id="ws-sftp-filter" class="ws-sftp-filter" placeholder="🔍 过滤当前目录…" autocomplete="off">
+                  <button type="button" id="ws-sync-cwd-btn" class="ws-mini-btn active" title="终端切换目录 (OSC 7) 时自动同步">跟随终端</button>
+                  <button type="button" id="ws-sftp-cd-btn" class="ws-mini-btn" title="在终端中 cd 到此目录">终端 cd</button>
+                  <button type="button" id="ws-sftp-touch-btn" class="ws-mini-btn">＋ 新建文件</button>
+                  <button type="button" id="ws-sftp-mkdir-btn" class="ws-mini-btn">＋ 新建目录</button>
+                  <button type="button" id="ws-sftp-upload-btn" class="ws-mini-btn primary">⬆ 上传文件</button>
                   <input type="file" id="ws-sftp-file-input" class="hidden" multiple>
                 </div>
-                <div id="ws-sftp-crumbs" class="ws-sftp-crumbs"></div>
+                <div id="ws-cm-tools" class="ws-files-tools hidden">
+                  <button type="button" id="ws-cm-wrap" class="ws-mini-btn">自动换行</button>
+                  <button type="button" id="ws-cm-find" class="ws-mini-btn">查找替换</button>
+                  <button type="button" id="ws-cm-save" class="ws-mini-btn primary" title="保存 (Ctrl+S)">保存修改</button>
+                  <button type="button" id="ws-cm-close" class="ws-mini-btn">关闭文件</button>
+                </div>
+              </div>
+
+              <div id="ws-files-list-pane" class="ws-files-pane">
+                <div class="ws-sftp-pathbar">
+                  <button type="button" id="ws-sftp-up" class="ws-mini-btn" title="上级目录">↑ 上级</button>
+                  <button type="button" id="ws-sftp-refresh" class="ws-mini-btn" title="刷新目录">↻</button>
+                  <div id="ws-sftp-crumbs" class="ws-sftp-crumbs"></div>
+                  <div class="ws-sftp-jump">
+                    <input id="ws-sftp-path" value="/" spellcheck="false" autocomplete="off" title="输入绝对路径并回车跳转">
+                    <button type="button" id="ws-sftp-go" class="ws-mini-btn">前往</button>
+                  </div>
+                </div>
+
                 <div id="ws-sftp-batch-bar" class="ws-sftp-batch-bar hidden">
-                  <span>已选 <b id="ws-sftp-sel-cnt">0</b> 项</span>
+                  <span>已选中 <b id="ws-sftp-sel-cnt">0</b> 项</span>
                   <div class="toolbar">
                     <button type="button" id="ws-batch-tar-btn" class="ws-mini-btn">打包 .tar.gz</button>
                     <button type="button" id="ws-batch-zip-btn" class="ws-mini-btn">打包 .zip</button>
                     <button type="button" id="ws-batch-del-btn" class="ws-mini-btn danger">批量删除</button>
-                    <button type="button" id="ws-batch-clear-btn" class="ws-mini-btn">取消</button>
+                    <button type="button" id="ws-batch-clear-btn" class="ws-mini-btn">取消选择</button>
                   </div>
+                </div>
+
+                <div id="ws-sftp-list-wrap" class="ws-sftp-list-wrap">
+                  <table class="ws-sftp-table">
+                    <thead>
+                      <tr>
+                        <th style="width:34px;text-align:center"><input type="checkbox" id="ws-sftp-check-all" title="全选"></th>
+                        <th>名称（双击进入目录或代码编辑 · 可拖入终端输入路径 · 右键菜单）</th>
+                        <th style="width:92px;text-align:right">大小</th>
+                        <th style="width:104px">权限</th>
+                        <th style="width:154px">修改时间</th>
+                        <th style="width:128px;text-align:right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="ws-sftp-rows"></tbody>
+                  </table>
                 </div>
               </div>
 
-              <div id="ws-sftp-list-wrap" class="ws-sftp-list-wrap">
-                <table class="ws-sftp-table">
-                  <thead>
-                    <tr>
-                      <th style="width:28px"><input type="checkbox" id="ws-sftp-check-all" title="全选"></th>
-                      <th>名称（可拖拽至终端插入路径 / 右键菜单）</th>
-                      <th style="width:68px">大小</th>
-                      <th style="width:76px">权限</th>
-                    </tr>
-                  </thead>
-                  <tbody id="ws-sftp-rows"></tbody>
-                </table>
-              </div>
-
-              <div id="ws-h-splitter" class="ws-h-splitter hidden" title="拖动调整文件列表与编辑器高度"></div>
-
-              <div id="ws-editor-panel" class="ws-editor-panel hidden">
-                <div class="ws-cm-topbar">
-                  <div id="ws-cm-tabs" class="ws-cm-tabs"></div>
-                  <div class="ws-cm-tools">
-                    <button type="button" id="ws-cm-wrap" class="ws-mini-btn" title="切换自动换行">换行</button>
-                    <button type="button" id="ws-cm-find" class="ws-mini-btn" title="编辑器内查找替换">查找</button>
-                    <button type="button" id="ws-cm-save" class="ws-mini-btn primary" title="保存 (Ctrl+S)">保存</button>
-                    <button type="button" id="ws-cm-close" class="ws-mini-btn" title="关闭当前编辑标签">×</button>
-                  </div>
-                </div>
+              <div id="ws-files-editor-pane" class="ws-files-pane hidden">
                 <div id="ws-cm-host" class="ws-cm-host"></div>
                 <div id="ws-cm-status" class="ws-cm-status">未打开文件</div>
               </div>
-            </div>
-
-            <div id="ws-side-monitor" class="ws-side-panel hidden">
-              <div class="ws-mon-toolbar">
-                <span id="ws-mon-updated" class="muted">等待采集…</span>
-                <div class="toolbar">
-                  <button type="button" id="ws-mon-live-btn" class="ws-mini-btn active">实时折线 (3s)</button>
-                  <button type="button" id="ws-mon-refresh-btn" class="ws-mini-btn">立即采集</button>
-                </div>
-              </div>
-              <div class="ws-spark-cards">
-                <div class="ws-spark-card">
-                  <div class="ws-spark-head"><span>CPU 负载与使用率</span><strong id="ws-mon-cpu-val">—</strong></div>
-                  <svg id="ws-spark-cpu" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
-                </div>
-                <div class="ws-spark-card">
-                  <div class="ws-spark-head"><span>内存占用</span><strong id="ws-mon-mem-val">—</strong></div>
-                  <svg id="ws-spark-mem" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
-                </div>
-                <div class="ws-spark-card">
-                  <div class="ws-spark-head"><span>网络实时吞吐 (RX / TX)</span><strong id="ws-mon-net-val">—</strong></div>
-                  <svg id="ws-spark-net" class="ws-spark-svg" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
-                </div>
-              </div>
-
-              <div id="ws-mon-meta" class="ws-mon-meta"></div>
-
-              <div class="ws-docker-section">
-                <div class="ws-docker-head">
-                  <strong>Docker 容器快捷管理</strong>
-                  <div class="toolbar">
-                    <label class="ws-inline-chk"><input type="checkbox" id="ws-docker-all" checked> 含已停止</label>
-                    <button type="button" id="ws-docker-refresh-btn" class="ws-mini-btn">刷新</button>
-                  </div>
-                </div>
-                <div id="ws-docker-list" class="ws-docker-list"></div>
-                <div id="ws-services-summary" class="ws-services-summary"></div>
-              </div>
-            </div>
-          </aside>
+            </section>
+          </div>
         </div>
-
-        <form id="ws-cmd-bar" class="ws-cmd-bar" autocomplete="off">
-          <div class="ws-cmd-left">
-            <button type="button" id="ws-cmd-target-btn" class="ws-mini-btn" title="选择发送或广播到哪些终端会话">目标: 当前终端</button>
-            <div id="ws-cmd-targets-pop" class="ws-popover hidden"></div>
-          </div>
-          <div class="ws-cmd-input-wrap">
-            <input id="ws-cmd-input" placeholder="输入命令、输入 / 或关键词检索已保存片段 (Enter 发送到选中终端)…" autocomplete="off">
-            <textarea id="ws-cmd-textarea" class="hidden" rows="3" placeholder="多行脚本模式 (Ctrl+Enter 发送到选中终端)…"></textarea>
-            <div id="ws-snippet-suggest" class="ws-snippet-suggest hidden"></div>
-          </div>
-          <div class="ws-cmd-right">
-            <label class="ws-inline-chk" title="发送后自动附加回车执行"><input type="checkbox" id="ws-cmd-exec" checked> 自动回车</label>
-            <button type="button" id="ws-cmd-multiline-btn" class="ws-mini-btn">多行</button>
-            <button type="submit" id="ws-cmd-send-btn" class="ws-mini-btn primary">发送</button>
-          </div>
-        </form>
       </div>
     </section>
   </main>
@@ -1553,9 +1594,11 @@
 
 <div id="ws-term-ctx" class="row-action-menu hidden" role="menu">
   <button type="button" data-ws-term-act="copy">复制选中文本</button>
-  <button type="button" data-ws-term-act="paste">从剪贴板粘贴</button>
+  <button type="button" data-ws-term-act="paste">粘贴到终端</button>
+  <button type="button" data-ws-term-act="select-all">全选终端内容</button>
   <button type="button" data-ws-term-act="troubleshoot">复制排错上下文 (主机/目录/输出)</button>
   <div class="menu-sep"></div>
+  <button type="button" data-ws-term-act="sigint">发送 Ctrl+C (^C)</button>
   <button type="button" data-ws-term-act="find">在输出中查找 (Ctrl+F)</button>
   <button type="button" data-ws-term-act="export">导出后端缓冲区日志</button>
   <button type="button" data-ws-term-act="clear">清空屏幕</button>
