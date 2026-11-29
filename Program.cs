@@ -70,6 +70,7 @@ builder.Services.AddSingleton(options);
 builder.Services.AddSingleton<AdminPasswordStore>();
 builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<NotificationService>();
+builder.Services.AddSingleton<CommandApprovalService>();
 builder.Services.AddHostedService<AuditCleanupService>();
 builder.Services.AddSingleton<SshOperations>();
 builder.Services.AddSingleton<TerminalSessionManager>();
@@ -377,6 +378,10 @@ api.MapPost("/command-guard/check", (CommandGuardCheckInput input, ServerStore s
         ? TypedResults.Ok(new CommandGuardCheckResult(false, false, null, null, null))
         : TypedResults.Ok(new CommandGuardCheckResult(match.Level == "L1", match.Level == "L2", match.Level, match.Rule, match.Reason));
 }));
+api.MapGet("/approvals/pending", (CommandApprovalService approvals) => TypedResults.Ok(approvals.ListPending()));
+api.MapGet("/approvals", (CommandApprovalService approvals, int limit = 30) => TypedResults.Ok(approvals.ListRecent(limit)));
+api.MapPost("/approvals/{id}/decide", (string id, CommandApprovalDecideInput input, CommandApprovalService approvals) =>
+    Safe(() => TypedResults.Ok(approvals.Decide(id, input.Approve))));
 
 // --- Staging & File Transfer ---
 api.MapGet("/files", (SshOperations ssh) => TypedResults.Ok(ssh.ListStaging()));
@@ -396,7 +401,7 @@ api.MapPost("/servers/{id}/read-file", async (string id, ReadFileInput input, Ss
 api.MapPost("/servers/{id}/write-file", async (string id, WriteFileInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.WriteFile(id, input.RemotePath, input.Content, input.Append, input.Mode, "web"))));
 
 // --- Background Jobs ---
-api.MapPost("/servers/{id}/jobs", (string id, JobInput input, JobService jobs) => Safe(() => TypedResults.Ok(jobs.Start(id, input.Command, input.TimeoutSeconds, "web-job", input.ConfirmDangerous))));
+api.MapPost("/servers/{id}/jobs", async (string id, JobInput input, JobService jobs, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await jobs.StartAsync(id, input.Command, input.TimeoutSeconds, "web-job", input.ConfirmDangerous, ct))));
 api.MapGet("/servers/{id}/jobs", (string id, JobService jobs) => Safe(() => TypedResults.Ok(jobs.List(id, 50, "web-job"))));
 api.MapGet("/servers/{id}/jobs/{jobId}", (string id, string jobId, JobService jobs, long? offset = null) => Safe(() => TypedResults.Ok(jobs.Status(id, jobId, offset, actor: "web-job"))));
 api.MapPost("/servers/{id}/jobs/{jobId}/kill", (string id, string jobId, JobService jobs) => Safe(() => TypedResults.Ok(jobs.Kill(id, jobId, "web-job"))));

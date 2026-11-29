@@ -117,8 +117,8 @@ public sealed class SshTools
         });
 
     [McpServerTool(Name = "start_job"), Description("Start a long-running command in the background on the remote host and return a job id. State and output live under ~/.serverpilot-jobs.")]
-    public static JobStartResult StartJob(ServerStore store, JobService jobs, [Description("Server ID or name")] string server, [Description("Remote command")] string command, [Description("Timeout in seconds, 1 to 86400")] int timeoutSeconds = 600)
-        => GuardSync(() => { RequireWrite(); var s = RequireServer(store, server); return jobs.Start(s.Id, command, timeoutSeconds, Auth.Actor); });
+    public static Task<JobStartResult> StartJob(ServerStore store, JobService jobs, [Description("Server ID or name")] string server, [Description("Remote command")] string command, [Description("Timeout in seconds, 1 to 86400")] int timeoutSeconds = 600, CancellationToken cancellationToken = default)
+        => Guard(() => { RequireWrite(); var s = RequireServer(store, server); return jobs.StartAsync(s.Id, command, timeoutSeconds, Auth.Actor, confirmDangerous: false, cancellationToken); });
 
     [McpServerTool(Name = "job_status", ReadOnly = true), Description("Show status (running/exited/killed/lost), exit code, total output size and output of a background job.")]
     public static JobStatusResult JobStatus(ServerStore store, JobService jobs, [Description("Server ID or name")] string server, [Description("Job id returned by start_job")] string jobId,

@@ -58,6 +58,7 @@ public sealed class SshOperations : IDisposable
     private readonly ServerStore store;
     private readonly AppOptions options;
     private readonly NotificationService notifications;
+    private readonly CommandApprovalService approvals;
     private readonly ILogger<SshOperations> logger;
 
     private readonly ConcurrentDictionary<string, SharedSshSlot> _sshSlots = new(StringComparer.Ordinal);
@@ -66,11 +67,12 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, NotificationService notifications, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, NotificationService notifications, CommandApprovalService approvals, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
         this.notifications = notifications;
+        this.approvals = approvals;
         this.logger = logger;
         foreach (var snap in store.LoadSnapshots())
             _snapshots[snap.ServerId] = snap;
@@ -590,19 +592,19 @@ public sealed class SshOperations : IDisposable
         });
     }
 
-    public Task<CommandResult> Execute(string id, string command, int seconds, string actor, CancellationToken ct, bool confirmDangerous = false)
+    public async Task<CommandResult> Execute(string id, string command, int seconds, string actor, CancellationToken ct, bool confirmDangerous = false)
     {
         if (string.IsNullOrWhiteSpace(command) || command.Length > 32768) throw new ArgumentException("命令为空或过长。");
         if (seconds is < 1 or > 1800) throw new ArgumentException("超时应在 1–1800 秒之间。");
         var stored = store.Get(id);
-        EnsureCommandAllowed(stored.View.Name, command, actor, confirmDangerous);
-        return ExecuteLoggedUnchecked(id, command, seconds, actor, ct);
+        await EnsureCommandAllowedAsync(stored.View.Name, command, actor, confirmDangerous, ct);
+        return await ExecuteLoggedUnchecked(id, command, seconds, actor, ct);
     }
 
     internal Task<CommandResult> ExecuteLoggedUnchecked(string id, string command, int seconds, string actor, CancellationToken ct) =>
         Logged(id, actor, "ssh.execute", s => ExecuteCoreAsync(s, command, seconds, ct), command, r => r.ExitCode);
 
-    internal void EnsureCommandAllowed(string serverLabel, string command, string actor, bool confirmDangerous)
+    internal async Task EnsureCommandAllowedAsync(string serverLabel, string command, string actor, bool confirmDangerous, CancellationToken ct = default)
     {
         if (!store.GetCommandGuardEnabled()) return;
         var match = CommandGuard.Evaluate(command, true, store.GetCommandGuardCustomRules());
@@ -625,19 +627,47 @@ public sealed class SshOperations : IDisposable
 
         if (isMcp)
         {
-            if (store.GetCommandGuardBlockMcpHighRisk())
+            if (!store.GetCommandGuardBlockMcpHighRisk())
             {
-                store.Audit(actor, serverLabel, "command.guard", "blocked", auditDetail, alwaysRecordDetail: true);
-                notifications.Fire("guard", $"已拦截 AI 高危命令（{serverLabel}）",
+                notifications.Fire("guard", $"AI 正在执行高危命令（告警放行：{serverLabel}）",
                     $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}");
+                return;
+            }
+
+            var ambient = RequestAuditContext.Current.Value;
+            var clientName = ambient?.ClientName ?? "";
+            var clientIp = ambient?.ClientIp ?? "";
+
+            if (approvals.TryConsumePreApproved(actor, serverLabel, command, out var preId))
+            {
+                store.Audit(actor, serverLabel, "command.guard_approve", "success", $"[L2] 已使用预先批准单 #{preId} 放行：{match.Rule} | {command}", alwaysRecordDetail: true);
+                return;
+            }
+
+            notifications.Fire("guard", $"AI 高危命令等待审批（{serverLabel}）",
+                $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。");
+
+            var (outcome, approvalId) = await approvals.WaitForApprovalAsync(
+                actor, clientName, clientIp, serverLabel, match.Level, match.Rule, match.Reason, command, ct);
+
+            if (outcome == CommandApprovalService.Decision.Approved)
+            {
+                store.Audit(actor, serverLabel, "command.guard_approve", "success", $"[L2] 管理员在 Web 控制台批准放行（审批单 #{approvalId}）：{match.Rule} | {command}", alwaysRecordDetail: true);
+                return;
+            }
+
+            if (outcome == CommandApprovalService.Decision.Rejected)
+            {
+                store.Audit(actor, serverLabel, "command.guard_reject", "blocked", $"[L2] 管理员在 Web 控制台拒绝放行（审批单 #{approvalId}）：{match.Rule} | {command}", alwaysRecordDetail: true);
                 throw new CommandGuardException(
-                    $"[L2 安全拦截 - {match.Rule}] {match.Reason} 为防止误操作，当前已禁止通过 MCP 自动执行高危命令；请管理员在 ServerPilot Web 控制台确认执行，或在「安全与设置」中调整策略。",
+                    $"[L2 审批已拒绝 - {match.Rule}] 管理员在 ServerPilot Web 控制台拒绝了该高危命令（审批单 #{approvalId}）。",
                     "L2", match.Rule);
             }
 
-            notifications.Fire("guard", $"AI 正在执行高危命令（告警放行：{serverLabel}）",
-                $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}");
-            return;
+            store.Audit(actor, serverLabel, "command.guard", "blocked", $"[L2] 等待 Web 审批超时（审批单 #{approvalId}）：{match.Rule} | {command}", alwaysRecordDetail: true);
+            throw new CommandGuardException(
+                $"[L2 高危审批超时 - {match.Rule}] {match.Reason} 已在 ServerPilot Web 控制台弹出审批单（#{approvalId}），90 秒内未收到管理员批准已暂停拦截。若管理员在控制台点击批准后，重新发起相同命令即可自动放行。",
+                "L2", match.Rule);
         }
 
         if (!confirmDangerous)
@@ -1037,7 +1067,7 @@ public sealed class SshOperations : IDisposable
         if (targets.Count == 0) throw new ArgumentException("未匹配到任何目标服务器。");
 
         var targetLabel = targets.Count == 1 ? targets[0].Name : $"批量({targets.Count}台)";
-        EnsureCommandAllowed(targetLabel, command, actor, confirmDangerous);
+        await EnsureCommandAllowedAsync(targetLabel, command, actor, confirmDangerous, ct);
 
         using var sem = new SemaphoreSlim(6);
         var tasks = targets.Select(async srv =>
@@ -1974,14 +2004,14 @@ public sealed class SshOperations : IDisposable
 
 public sealed class JobService(SshOperations ssh, ServerStore store, NotificationService notifications)
 {
-    public JobStartResult Start(string server, string command, int timeoutSeconds, string actor = "job", bool confirmDangerous = false)
+    public async Task<JobStartResult> StartAsync(string server, string command, int timeoutSeconds, string actor = "job", bool confirmDangerous = false, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(command)) throw new ArgumentException("命令不能为空。");
         if (timeoutSeconds is < 1 or > 86400) throw new ArgumentException("超时应在 1–86400 秒之间。");
         var stored = store.Get(server);
-        ssh.EnsureCommandAllowed(stored.View.Name, command, actor, confirmDangerous);
+        await ssh.EnsureCommandAllowedAsync(stored.View.Name, command, actor, confirmDangerous, ct);
         var id = Guid.NewGuid().ToString("N");
-        var result = ssh.ExecuteLoggedUnchecked(stored.View.Id, BuildStartScript(id, command, timeoutSeconds), 30, actor, CancellationToken.None).GetAwaiter().GetResult();
+        var result = await ssh.ExecuteLoggedUnchecked(stored.View.Id, BuildStartScript(id, command, timeoutSeconds), 30, actor, ct);
         if (result.ExitCode != 0 || !result.Stdout.Contains("__SP_STARTED__", StringComparison.Ordinal))
             throw new InvalidOperationException("启动后台任务失败：" + (result.Stderr.Length > 0 ? result.Stderr : result.Stdout));
         notifications.Fire("job", $"后台任务已启动：{stored.View.Name}", $"jobId={id}\n命令：{ServerStore.RedactDetail(command)}");

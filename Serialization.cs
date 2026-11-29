@@ -271,6 +271,21 @@ public sealed record DockerActionInput(string Action);
 public sealed record DockerActionResult(bool Ok, string Container, string Action, string Message);
 public sealed record CommandGuardCheckInput(string Command);
 public sealed record CommandGuardCheckResult(bool Blocked, bool RequiresConfirmation, string? Level, string? Rule, string? Reason);
+public sealed record CommandApprovalView(
+    string Id,
+    string Actor,
+    string ClientName,
+    string ClientIp,
+    string Server,
+    string Level,
+    string Rule,
+    string Reason,
+    string Command,
+    string Status,
+    string CreatedAt,
+    string ExpiresAt,
+    string? DecidedAt);
+public sealed record CommandApprovalDecideInput(bool Approve);
 
 // --- Webhook Payloads (AOT-safe) ---
 public sealed record GenericWebhookPayload(string Source, string Event, string Title, string Message, string Timestamp);
@@ -419,6 +434,9 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(DockerActionResult))]
 [JsonSerializable(typeof(CommandGuardCheckInput))]
 [JsonSerializable(typeof(CommandGuardCheckResult))]
+[JsonSerializable(typeof(CommandApprovalView))]
+[JsonSerializable(typeof(List<CommandApprovalView>))]
+[JsonSerializable(typeof(CommandApprovalDecideInput))]
 [JsonSerializable(typeof(GenericWebhookPayload))]
 [JsonSerializable(typeof(FeishuWebhookPayload))]
 [JsonSerializable(typeof(DingTalkWebhookPayload))]

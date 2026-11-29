@@ -642,7 +642,7 @@ public sealed class ServerStore(AppOptions options)
                     clauses.Add("(action LIKE 'ssh.%' OR action LIKE 'sftp.%' OR action LIKE 'docker.%' OR action LIKE 'service.%')");
                     break;
                 case "security":
-                    clauses.Add("(action = 'command.guard' OR action LIKE 'auth.%' OR action = 'mcp.auth_failed')");
+                    clauses.Add("(action LIKE 'command.guard%' OR action LIKE 'auth.%' OR action = 'mcp.auth_failed')");
                     break;
             }
         }

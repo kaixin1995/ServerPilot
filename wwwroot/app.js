@@ -262,6 +262,153 @@ async function runWithGuard(sendRequest, command, targetLabel) {
   }
 }
 
+// --- Real-Time MCP L2 High-Risk Command Approval ---
+let pendingApprovals = [];
+let activeApprovalId = '';
+let approvalPollTimer = null;
+let approvalCountdownTimer = null;
+let approvalPollingInFlight = false;
+const deferredApprovalIds = new Set();
+const baseDocTitle = document.title || 'ServerPilot';
+
+function stopApprovalPolling() {
+  if (approvalPollTimer) { clearInterval(approvalPollTimer); approvalPollTimer = null; }
+  if (approvalCountdownTimer) { clearInterval(approvalCountdownTimer); approvalCountdownTimer = null; }
+  pendingApprovals = [];
+  activeApprovalId = '';
+  deferredApprovalIds.clear();
+  $('#header-approval-pill')?.classList.add('hidden');
+  document.title = baseDocTitle;
+}
+
+function updateApprovalPill() {
+  const pill = $('#header-approval-pill');
+  const txt = $('#header-approval-text');
+  if (!pill || !txt) return;
+  const count = pendingApprovals.length;
+  pill.classList.toggle('hidden', count === 0);
+  txt.textContent = `待审批 ${count}`;
+  document.title = count > 0 ? `(${count} 待审批) ${baseDocTitle}` : baseDocTitle;
+}
+
+function updateApprovalCountdown() {
+  const item = pendingApprovals.find(x => x.id === activeApprovalId);
+  const el = $('#mcp-appr-countdown');
+  if (!item || !el) return;
+  const sec = Math.max(0, Math.ceil((new Date(item.expiresAt).getTime() - Date.now()) / 1000));
+  el.textContent = sec > 0 ? `剩余 ${sec}s` : '已过期';
+}
+
+function openMcpApprovalDialog(item) {
+  const dlg = $('#mcp-approval-dialog');
+  if (!dlg || !item) return;
+  activeApprovalId = item.id;
+  $('#mcp-appr-rule').textContent = `${item.level || 'L2'} 高危审批 · ${item.rule || '敏感命令'}`;
+  $('#mcp-appr-queue').textContent = pendingApprovals.length > 1 ? `共 ${pendingApprovals.length} 条待审批` : '1 条待审批';
+  const clientDesc = item.clientName ? `${item.clientName} (${item.actor})` : item.actor;
+  $('#mcp-appr-client').textContent = clientDesc || 'MCP 客户端';
+  $('#mcp-appr-ip').textContent = `${item.clientIp || '—'} · #${item.id}`;
+  $('#mcp-appr-server').textContent = item.server || '—';
+  $('#mcp-appr-reason').textContent = item.reason || '';
+  $('#mcp-appr-cmd').textContent = item.command || '';
+  $('#mcp-appr-error').textContent = '';
+  $('#mcp-appr-approve').disabled = false;
+  $('#mcp-appr-reject').disabled = false;
+  updateApprovalCountdown();
+  if (approvalCountdownTimer) clearInterval(approvalCountdownTimer);
+  approvalCountdownTimer = setInterval(updateApprovalCountdown, 1000);
+  if (!dlg.open) dlg.showModal();
+}
+
+function closeMcpApprovalDialog(markDeferred = false) {
+  const dlg = $('#mcp-approval-dialog');
+  if (markDeferred && activeApprovalId) deferredApprovalIds.add(activeApprovalId);
+  activeApprovalId = '';
+  if (approvalCountdownTimer) { clearInterval(approvalCountdownTimer); approvalCountdownTimer = null; }
+  if (dlg?.open) dlg.close();
+}
+
+async function decideActiveApproval(approve) {
+  const id = activeApprovalId;
+  if (!id) return;
+  const btnApprove = $('#mcp-appr-approve');
+  const btnReject = $('#mcp-appr-reject');
+  btnApprove.disabled = true;
+  btnReject.disabled = true;
+  $('#mcp-appr-error').textContent = '';
+  try {
+    await api(`/api/approvals/${encodeURIComponent(id)}/decide`, { method: 'POST', body: { approve } });
+    deferredApprovalIds.delete(id);
+    pendingApprovals = pendingApprovals.filter(x => x.id !== id);
+    closeMcpApprovalDialog(false);
+    updateApprovalPill();
+    toast(approve ? '已批准放行该 AI 高危命令' : '已拒绝并拦截该 AI 高危命令');
+    if (currentView === 'audit') loadAudit(auditPage);
+    if (pendingApprovals.length > 0) openMcpApprovalDialog(pendingApprovals[0]);
+  } catch (err) {
+    $('#mcp-appr-error').textContent = err.message;
+    btnApprove.disabled = false;
+    btnReject.disabled = false;
+    pollPendingApprovals();
+  }
+}
+
+$('#mcp-appr-approve')?.addEventListener('click', () => decideActiveApproval(true));
+$('#mcp-appr-reject')?.addEventListener('click', () => decideActiveApproval(false));
+$('#mcp-appr-defer')?.addEventListener('click', () => closeMcpApprovalDialog(true));
+$('#mcp-appr-close')?.addEventListener('click', () => closeMcpApprovalDialog(true));
+$('#mcp-approval-dialog')?.addEventListener('cancel', e => {
+  e.preventDefault();
+  closeMcpApprovalDialog(true);
+});
+$('#header-approval-pill')?.addEventListener('click', () => {
+  if (!pendingApprovals.length) return;
+  deferredApprovalIds.clear();
+  openMcpApprovalDialog(pendingApprovals[0]);
+});
+
+async function pollPendingApprovals() {
+  if (approvalPollingInFlight || $('#app')?.classList.contains('hidden')) return;
+  approvalPollingInFlight = true;
+  try {
+    const res = await fetch('/api/approvals/pending', { credentials: 'same-origin', cache: 'no-store' });
+    if (res.status === 401) { stopApprovalPolling(); return; }
+    if (!res.ok) return;
+    const list = await res.json();
+    pendingApprovals = Array.isArray(list) ? list : [];
+    const activeSet = new Set(pendingApprovals.map(x => x.id));
+    for (const id of [...deferredApprovalIds]) {
+      if (!activeSet.has(id)) deferredApprovalIds.delete(id);
+    }
+    updateApprovalPill();
+
+    const dlg = $('#mcp-approval-dialog');
+    if (dlg?.open) {
+      if (!activeSet.has(activeApprovalId)) {
+        closeMcpApprovalDialog(false);
+        const next = pendingApprovals.find(x => !deferredApprovalIds.has(x.id));
+        if (next) openMcpApprovalDialog(next);
+      } else {
+        $('#mcp-appr-queue').textContent = pendingApprovals.length > 1 ? `共 ${pendingApprovals.length} 条待审批` : '1 条待审批';
+        updateApprovalCountdown();
+      }
+    } else {
+      const next = pendingApprovals.find(x => !deferredApprovalIds.has(x.id));
+      if (next) openMcpApprovalDialog(next);
+    }
+  } catch { /* Ignore transient network blips */ }
+  finally { approvalPollingInFlight = false; }
+}
+
+function startApprovalPolling() {
+  stopApprovalPolling();
+  pollPendingApprovals();
+  approvalPollTimer = setInterval(pollPendingApprovals, 2500);
+}
+
+window.addEventListener('focus', () => { if (approvalPollTimer) pollPendingApprovals(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && approvalPollTimer) pollPendingApprovals(); });
+
 // --- Auth & Navigation ---
 function showAuthPanel(isSetup) {
   $('#password-form').reset();
@@ -273,6 +420,7 @@ function showAuthPanel(isSetup) {
   closeTerminal();
   stopJobPoll();
   stopProbeTimer();
+  stopApprovalPolling();
   window.SPWorkspace?.resetAll?.();
   $$('dialog[open]').forEach(d => d.close());
   $('#app').classList.add('hidden');
@@ -297,6 +445,7 @@ async function showApp() {
   collectMissingSnapshots();
   await window.SPWorkspace?.bootstrap?.();
   await activateView(initialView, { push: false, replace: location.pathname !== (VIEW_PATHS[initialView] || '/') });
+  startApprovalPolling();
 }
 
 $('#login-form').addEventListener('submit', async e => {
