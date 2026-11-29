@@ -388,14 +388,38 @@
         <pre id="mcp-snippet-codex" class="code-block"></pre>
         <pre id="mcp-snippet-claude" class="code-block hidden"></pre>
 
-        <div class="field-title">已开放 MCP 工具（22 项）</div>
-        <div class="chips">
-          <span>list_servers</span><span>test_connection</span><span>server_snapshot</span>
-          <span>tail_log</span><span>docker_status</span><span>docker_logs</span><span>service_status</span><span>service_logs</span>
-          <span>execute_command</span><span>batch_execute</span><span>start_job</span>
-          <span>job_status</span><span>job_kill</span><span>job_list</span><span>job_cleanup</span>
-          <span>list_directory</span><span>read_file</span><span>write_file</span><span>patch_file</span>
-          <span>list_staged_files</span><span>upload_file</span><span>download_file</span>
+        <div class="field-title">AI 是如何知道怎么使用这些工具的？</div>
+        <div class="hint" style="margin-bottom:14px">
+          <div>
+            <strong>接入即自动识别（无需手动教）</strong>
+            <p>ServerPilot 在 MCP 握手阶段（<code>ServerInstructions</code>）和 <code>tools/list</code> 接口中，已经向 Codex / Claude Code / Antigravity 等 AI 客户端自动注入了工具说明、参数含义、只读/读写权限边界以及安全协作规范（如优先用只读巡检工具、修改文本前校验 SHA-256 防并发覆盖）。你只需在 AI 客户端配好上方的地址和令牌，直接用自然语言指挥即可。</p>
+          </div>
+        </div>
+
+        <div class="field-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <span>可选：补充到项目 AGENTS.md / CLAUDE.md 的习惯约定</span>
+          <button type="button" id="copy-mcp-prompt" class="button secondary sm">复制规范提示词</button>
+        </div>
+        <pre id="mcp-ai-guide" class="code-block" style="margin-bottom:18px"></pre>
+
+        <div class="field-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+          <span>已开放 MCP 工具详细说明（22 项）</span>
+          <div id="mcp-tool-filters" class="toolbar">
+            <button type="button" class="button sm primary" data-tool-cat="all">全部 (22)</button>
+            <button type="button" class="button sm secondary" data-tool-cat="probe">探针与信息</button>
+            <button type="button" class="button sm secondary" data-tool-cat="inspect">只读巡检/日志</button>
+            <button type="button" class="button sm secondary" data-tool-cat="exec">命令与批量</button>
+            <button type="button" class="button sm secondary" data-tool-cat="job">后台任务</button>
+            <button type="button" class="button sm secondary" data-tool-cat="file">文件与文本</button>
+          </div>
+        </div>
+        <div class="table-wrap" style="border:1px solid var(--line);border-radius:10px;margin-top:8px">
+          <table>
+            <thead>
+              <tr><th>工具命令</th><th>权限</th><th>功能说明与使用场景</th><th>关键参数</th></tr>
+            </thead>
+            <tbody id="mcp-tools-rows"></tbody>
+          </table>
         </div>
       </div>
     </section>

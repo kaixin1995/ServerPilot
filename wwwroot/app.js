@@ -190,9 +190,11 @@ async function showApp() {
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
   renderMcpSnippets();
+  const initialView = viewFromPath(location.pathname);
   await Promise.all([loadSharedKeys(), loadServers(), loadCachedSnapshots(), loadTokens(), loadSnippets()]);
   updateMetrics();
   collectMissingSnapshots();
+  await activateView(initialView, { push: false, replace: location.pathname !== (VIEW_PATHS[initialView] || '/') });
 }
 
 $('#login-form').addEventListener('submit', async e => {
@@ -236,25 +238,59 @@ $('#logout').onclick = async () => {
   showLogin();
 };
 
-function navigateTo(view) {
-  const b = $(`.nav-item[data-view="${view}"]`);
-  if (!b) return;
-  b.click();
+const VIEW_PATHS = {
+  servers: '/',
+  keys: '/keys',
+  batch: '/batch',
+  files: '/files',
+  connect: '/connect',
+  audit: '/audit',
+  security: '/settings'
+};
+
+function viewFromPath(pathname) {
+  const p = (pathname || '/').replace(/\/+$/, '') || '/';
+  if (p === '/' || p === '/servers') return 'servers';
+  if (p === '/keys') return 'keys';
+  if (p === '/batch') return 'batch';
+  if (p === '/files') return 'files';
+  if (p === '/connect') return 'connect';
+  if (p === '/audit') return 'audit';
+  if (p === '/settings' || p === '/security') return 'security';
+  return 'servers';
 }
 
-$$('.nav-item').forEach(b => b.onclick = async () => {
-  const view = b.dataset.view;
-  currentView = view;
+async function activateView(view, { push = true, replace = false } = {}) {
+  const targetView = VIEW_PATHS[view] ? view : 'servers';
+  const b = $(`.nav-item[data-view="${targetView}"]`);
+  if (!b) return;
+  currentView = targetView;
   $$('.nav-item').forEach(x => x.classList.toggle('active', x === b));
   $$('.page').forEach(x => x.classList.add('hidden'));
-  $('#view-' + view).classList.remove('hidden');
+  $('#view-' + targetView).classList.remove('hidden');
   $('#page-title').textContent = b.textContent.trim().replace(/\d+$/, '').trim();
-  if (view === 'keys') await loadSharedKeys();
-  if (view === 'files') await loadFiles();
-  if (view === 'audit') await loadAudit(1);
-  if (view === 'batch') { await loadSnippets(); renderBatchTargets(); }
-  if (view === 'connect') { await loadTokens(); renderMcpSnippets(); }
-  if (view === 'security') await loadSettings();
+
+  const targetPath = VIEW_PATHS[targetView];
+  if (push && location.pathname !== targetPath) history.pushState({ view: targetView }, '', targetPath);
+  else if (replace && location.pathname !== targetPath) history.replaceState({ view: targetView }, '', targetPath);
+
+  if (targetView === 'keys') await loadSharedKeys();
+  if (targetView === 'files') await loadFiles();
+  if (targetView === 'audit') await loadAudit(1);
+  if (targetView === 'batch') { await loadSnippets(); renderBatchTargets(); }
+  if (targetView === 'connect') { await loadTokens(); renderMcpSnippets(); renderMcpTools(); }
+  if (targetView === 'security') await loadSettings();
+}
+
+function navigateTo(view) {
+  activateView(view, { push: true });
+}
+
+$$('.nav-item').forEach(b => b.onclick = () => activateView(b.dataset.view, { push: true }));
+
+window.addEventListener('popstate', () => {
+  if (!$('#app').classList.contains('hidden'))
+    activateView(viewFromPath(location.pathname), { push: false });
 });
 
 $$('[data-close]').forEach(b => b.onclick = () => {
@@ -1778,13 +1814,66 @@ $('#file-rows').onclick = async e => {
   }
 };
 
+const MCP_TOOLS_CATALOG = [
+  { name: 'list_servers', cat: 'probe', readOnly: true, desc: '列出当前令牌权限范围内可见的全部服务器（名称、地址、标签、资产元数据，绝不返回密码或私钥）。', params: '无' },
+  { name: 'test_connection', cat: 'probe', readOnly: true, desc: '测试指定服务器的 SSH 连通性、网络延迟和 SHA-256 主机指纹校验是否通过。', params: 'server' },
+  { name: 'server_snapshot', cat: 'probe', readOnly: true, desc: '一键采集服务器健康快照：系统版本、内核、运行时长、CPU 核数与使用率、内存、Swap、多挂载点磁盘、实时网速、监听端口、Docker 及异常服务统计。', params: 'server' },
+  { name: 'tail_log', cat: 'inspect', readOnly: true, desc: '通过 SFTP 从末尾安全追踪文本日志最后 N 行（如 Nginx/应用日志，受远端允许路径限制，拒绝二进制文件）。', params: 'server, remotePath, lines(1-2000)' },
+  { name: 'docker_status', cat: 'inspect', readOnly: true, desc: '结构化查询 Docker 容器列表（ID、名称、镜像、运行状态与端口映射），无 Docker 时友好提示。', params: 'server, includeStopped, filterName?' },
+  { name: 'docker_logs', cat: 'inspect', readOnly: true, desc: '安全读取指定 Docker 容器末尾日志，支持按相对时间过滤（如 10m、2h），不走任意 shell 拼接。', params: 'server, container, lines, since?' },
+  { name: 'service_status', cat: 'inspect', readOnly: true, desc: '结构化列出 systemd 服务单元状态（可只查 failed 异常服务，或指定某个单元如 nginx）。', params: 'server, failedOnly, unit?' },
+  { name: 'service_logs', cat: 'inspect', readOnly: true, desc: '读取指定 systemd 服务单元的最近 journalctl 系统日志（支持如 30m、2h 等时间范围）。', params: 'server, unit, lines, since?' },
+  { name: 'execute_command', cat: 'exec', readOnly: false, desc: '在单台服务器上执行非交互式 SSH 命令，返回退出码、stdout 与 stderr（最长超时 1800 秒）。', params: 'server, command, timeoutSeconds?' },
+  { name: 'batch_execute', cat: 'exec', readOnly: false, desc: '按标签或指定的服务器清单，并发在多台主机上同时执行同一条非交互式命令并汇总结果。', params: 'command, tag?, servers?, timeoutSeconds?' },
+  { name: 'start_job', cat: 'job', readOnly: false, desc: '在远端后台启动长耗时任务（状态与输出保存在 ~/.serverpilot-jobs），断线或重启服务不丢失。', params: 'server, command, timeoutSeconds?' },
+  { name: 'job_status', cat: 'job', readOnly: true, desc: '查询后台任务运行状态（running/exited/killed）、退出码，支持增量偏移或读取末尾输出。', params: 'server, jobId, offset?, tailBytes?' },
+  { name: 'job_kill', cat: 'job', readOnly: false, desc: '安全终止运行中的后台任务进程组（终止前会校对进程启动时间以防 PID 复用误杀）。', params: 'server, jobId' },
+  { name: 'job_list', cat: 'job', readOnly: true, desc: '列出目标服务器 ~/.serverpilot-jobs 中最近的后台任务记录。', params: 'server, limit?' },
+  { name: 'job_cleanup', cat: 'job', readOnly: false, desc: '清理远端指定小时数之前已结束的历史后台任务目录以释放磁盘空间。', params: 'server, olderThanHours?' },
+  { name: 'list_directory', cat: 'file', readOnly: true, desc: '通过 SFTP 浏览远端目录的文件、子目录、大小、权限和修改时间（遵循允许路径设置）。', params: 'server, remotePath' },
+  { name: 'read_file', cat: 'file', readOnly: true, desc: '分页读取远端 UTF-8 文本文件（单次最大 1 MiB，整文件读完时自动附带 sha256 校验值）。', params: 'server, remotePath, offset?, length?' },
+  { name: 'write_file', cat: 'file', readOnly: false, desc: '直接通过 SFTP 写入或追加 UTF-8 文本到远端文件（单次最大 2 MiB，无需 shell 引号转义）。', params: 'server, remotePath, content, append?, mode?' },
+  { name: 'patch_file', cat: 'file', readOnly: false, desc: '精确替换远端文本文件中的局部片段（支持传入 read_file 返回的 expectedSha256 进行乐观锁防覆盖）。', params: 'server, remotePath, oldText, newText, replaceAll?, expectedSha256?' },
+  { name: 'list_staged_files', cat: 'file', readOnly: true, desc: '列出 ServerPilot 服务端暂存区（staging）中的文件（注意：位于管理机，而非 AI 客户端本机）。', params: '无' },
+  { name: 'upload_file', cat: 'file', readOnly: false, desc: '将管理机暂存区文件上传到目标服务器绝对路径（最大 512 MiB，默认禁止静默覆盖）。', params: 'server, stagingFile, remotePath, overwrite?' },
+  { name: 'download_file', cat: 'file', readOnly: false, desc: '将目标服务器文件下载到管理机暂存区（最大 512 MiB，永不覆盖暂存区已有同名文件）。', params: 'server, remotePath, stagingFile' }
+];
+let currentMcpToolCat = 'all';
+
+function renderMcpTools(cat = currentMcpToolCat) {
+  currentMcpToolCat = cat;
+  $$('#mcp-tool-filters button').forEach(btn => {
+    const active = btn.dataset.toolCat === cat;
+    btn.classList.toggle('primary', active);
+    btn.classList.toggle('secondary', !active);
+  });
+  const rows = cat === 'all' ? MCP_TOOLS_CATALOG : MCP_TOOLS_CATALOG.filter(t => t.cat === cat);
+  const tbody = $('#mcp-tools-rows');
+  if (!tbody) return;
+  tbody.innerHTML = rows.map(t => `<tr>
+    <td class="mono" style="white-space:nowrap;font-weight:600;color:var(--ink)">${escapeHtml(t.name)}</td>
+    <td><span class="badge ${t.readOnly ? 'blue' : 'ok'}">${t.readOnly ? '只读可用' : '需读写'}</span></td>
+    <td style="font-size:12.5px;line-height:1.55">${escapeHtml(t.desc)}</td>
+    <td class="mono" style="font-size:11.5px;color:var(--muted)">${escapeHtml(t.params)}</td>
+  </tr>`).join('');
+}
+
+$('#mcp-tool-filters').onclick = e => {
+  const b = e.target.closest('[data-tool-cat]');
+  if (b) renderMcpTools(b.dataset.toolCat);
+};
+
 // --- MCP Access & Tokens ---
 function renderMcpSnippets(sampleToken = '<你的独立MCP令牌>') {
   const url = location.origin + '/mcp';
   $('#mcp-url').textContent = url;
   $('#mcp-snippet-codex').textContent = `[mcp_servers.serverpilot]\nurl = "${url}"\nbearer_token_env_var = "SERVERPILOT_MCP_TOKEN"\n\n# 启动 Codex 前设置环境变量：\n# export SERVERPILOT_MCP_TOKEN="${sampleToken}"`;
   $('#mcp-snippet-claude').textContent = `claude mcp add --transport http serverpilot ${url} \\\n  --header "Authorization: Bearer ${sampleToken}"`;
+  $('#mcp-ai-guide').textContent = `使用 ServerPilot MCP 管理服务器时请遵守：\n1. 先调用 list_servers 获取可见服务器，优先用 server_snapshot / tail_log / docker_status / docker_logs / service_status / service_logs 只读排查；\n2. 修改配置文件前先 read_file 获取 sha256，再用 patch_file 传入 expectedSha256，避免并发覆盖；\n3. 编译/备份等耗时超过 60 秒的操作请用 start_job + job_status；\n4. list_staged_files / upload_file / download_file 操作的是管理机暂存区，非本地电脑磁盘。`;
+  renderMcpTools();
 }
+
+$('#copy-mcp-prompt').onclick = () => copyText($('#mcp-ai-guide').textContent, 'AI 协作规范已复制');
 
 $$('[data-mcp-tab]').forEach(b => b.onclick = () => {
   $$('[data-mcp-tab]').forEach(x => x.classList.toggle('active', x === b));

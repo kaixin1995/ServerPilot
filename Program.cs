@@ -107,7 +107,22 @@ builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("login", l =>
 }));
 var mcpJsonOptions = new JsonSerializerOptions(McpJsonUtilities.DefaultOptions);
 mcpJsonOptions.TypeInfoResolverChain.Insert(0, ApiJsonContext.Default);
-builder.Services.AddMcpServer().WithHttpTransport(o => o.SessionMode = HttpServerSessionMode.Stateless).WithTools<SshTools>(mcpJsonOptions);
+builder.Services.AddMcpServer(o =>
+{
+    o.ServerInstructions = """
+        ServerPilot SSH & Server Management MCP Gateway.
+        1. Call list_servers first to discover configured servers (IDs, names, tags, metadata; credentials are never returned).
+        2. Prefer read-only inspection tools before execute_command whenever possible:
+           - server_snapshot: OS, kernel, uptime, CPU, memory, swap, multi-mount disks, live network speed, ports, Docker and systemd summary.
+           - tail_log: read trailing lines of remote UTF-8 log files over SFTP (respects allowedRemotePaths).
+           - docker_status / docker_logs: structured Docker container state and container logs.
+           - service_status / service_logs: structured systemd unit status and journalctl logs.
+           - list_directory / read_file: browse and read remote UTF-8 files (read_file returns sha256 when whole file is read).
+        3. For text edits, prefer patch_file over write_file and pass expectedSha256 from read_file to guard against concurrent edits.
+        4. For long-running tasks (>60s, builds, backups), use start_job + job_status + job_kill instead of blocking execute_command.
+        5. list_staged_files, upload_file, and download_file use the ServerPilot host's staging directory, NOT the AI client's local disk.
+        """;
+}).WithHttpTransport(o => o.SessionMode = HttpServerSessionMode.Stateless).WithTools<SshTools>(mcpJsonOptions);
 
 var app = builder.Build();
 app.Services.GetRequiredService<ServerStore>().Initialize();
@@ -461,6 +476,11 @@ app.MapPost("/direct-leases/{leaseId}/consume", async Task<IResult> (string leas
 });
 
 app.MapMcp("/mcp");
+
+var spaIndexPath = Path.Combine(app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot"), "index.html");
+foreach (var spaRoute in new[] { "/servers", "/keys", "/batch", "/files", "/connect", "/audit", "/settings", "/security" })
+    app.MapGet(spaRoute, () => TypedResults.PhysicalFile(spaIndexPath, "text/html; charset=utf-8"));
+
 app.Run();
 
 static string ClientIp(HttpContext ctx) => ctx.Connection.RemoteIpAddress?.ToString() ?? "";
