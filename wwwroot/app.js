@@ -2154,19 +2154,21 @@ function renderDirectSnippets() {
   const scpHost = l.host.includes(':') && !l.host.startsWith('[') ? `[${l.host}]` : l.host;
   const keyText = l.privateKey.trimEnd();
   const psKeyEsc = keyText;
+  const psLocal = localPath.replace(/'/g, "''");
+  const psRemoteTarget = `${l.username}@${scpHost}:${remotePath}`.replace(/'/g, "''");
 
   $('#direct-ps-scp').textContent =
 `$k = "$env:TEMP\\sp_${l.id}.key"
 @'
 ${psKeyEsc}
-'@ | Set-Content -Encoding ascii -NoNewline $k
-icacls $k /inheritance:r /grant:r "$(whoami):R" | Out-Null
-$j = Start-Job { param($u,$t) Start-Sleep 4; try { Invoke-RestMethod -Method Post -Uri $u -Headers @{ Authorization = "Bearer $t" } | Out-Null } catch {} } -ArgumentList "${consumeUrl}","${l.consumeToken}"
+'@ | Set-Content -Encoding ascii $k
+icacls $k /inheritance:r /grant:r "$(whoami):F" | Out-Null
+$j = Start-Job { param($u,$t) Start-Sleep 12; try { Invoke-RestMethod -Method Post -Uri $u -Headers @{ Authorization = "Bearer $t" } | Out-Null } catch {} } -ArgumentList '${consumeUrl}','${l.consumeToken}'
 try {
-  scp -i $k -P ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "${localPath}" "${l.username}@${scpHost}:${remotePath}"
+  scp -i $k -P ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new '${psLocal}' '${psRemoteTarget}'
 } finally {
   Remove-Item $k -Force -ErrorAction SilentlyContinue
-  try { Invoke-RestMethod -Method Post -Uri "${consumeUrl}" -Headers @{ Authorization = "Bearer ${l.consumeToken}" } | Out-Null } catch {}
+  try { Invoke-RestMethod -Method Post -Uri '${consumeUrl}' -Headers @{ Authorization = 'Bearer ${l.consumeToken}' } | Out-Null } catch {}
   Remove-Job $j -Force -ErrorAction SilentlyContinue
 }`;
 
@@ -2174,36 +2176,38 @@ try {
 `$k = "$env:TEMP\\sp_${l.id}.key"
 @'
 ${psKeyEsc}
-'@ | Set-Content -Encoding ascii -NoNewline $k
-icacls $k /inheritance:r /grant:r "$(whoami):R" | Out-Null
-$j = Start-Job { param($u,$t) Start-Sleep 4; try { Invoke-RestMethod -Method Post -Uri $u -Headers @{ Authorization = "Bearer $t" } | Out-Null } catch {} } -ArgumentList "${consumeUrl}","${l.consumeToken}"
+'@ | Set-Content -Encoding ascii $k
+icacls $k /inheritance:r /grant:r "$(whoami):F" | Out-Null
+$j = Start-Job { param($u,$t) Start-Sleep 12; try { Invoke-RestMethod -Method Post -Uri $u -Headers @{ Authorization = "Bearer $t" } | Out-Null } catch {} } -ArgumentList '${consumeUrl}','${l.consumeToken}'
 try {
   ssh -i $k -p ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ${l.username}@${l.host}
 } finally {
   Remove-Item $k -Force -ErrorAction SilentlyContinue
-  try { Invoke-RestMethod -Method Post -Uri "${consumeUrl}" -Headers @{ Authorization = "Bearer ${l.consumeToken}" } | Out-Null } catch {}
+  try { Invoke-RestMethod -Method Post -Uri '${consumeUrl}' -Headers @{ Authorization = 'Bearer ${l.consumeToken}' } | Out-Null } catch {}
   Remove-Job $j -Force -ErrorAction SilentlyContinue
 }`;
 
   const bashLocal = localPath.replace(/'/g, "'\\''");
   const bashRemote = remotePath.replace(/'/g, "'\\''");
   $('#direct-bash-scp').textContent =
-`k=$(mktemp /tmp/sp_${l.id}.XXXXXX) && trap 'rm -f "$k"' EXIT
+`k=$(mktemp /tmp/sp_${l.id}.XXXXXX)
 cat > "$k" <<'EOF'
 ${keyText}
 EOF
 chmod 600 "$k"
-(sleep 4 && curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true) &
+(sleep 12 && curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true) &
+BG=$!; trap 'kill $BG 2>/dev/null || true; rm -f "$k"' EXIT
 scp -i "$k" -P ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new '${bashLocal}' '${l.username}@${scpHost}:${bashRemote}'
 curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true`;
 
   $('#direct-bash-ssh').textContent =
-`k=$(mktemp /tmp/sp_${l.id}.XXXXXX) && trap 'rm -f "$k"' EXIT
+`k=$(mktemp /tmp/sp_${l.id}.XXXXXX)
 cat > "$k" <<'EOF'
 ${keyText}
 EOF
 chmod 600 "$k"
-(sleep 4 && curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true) &
+(sleep 12 && curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true) &
+BG=$!; trap 'kill $BG 2>/dev/null || true; rm -f "$k"' EXIT
 ssh -i "$k" -p ${l.port} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath="/tmp/sp-cm-%r@%h:%p" -o ControlPersist=10m -o ServerAliveInterval=30 ${l.username}@${l.host}
 curl -sf -X POST -H "Authorization: Bearer ${l.consumeToken}" "${consumeUrl}" >/dev/null 2>&1 || true`;
 

@@ -513,18 +513,23 @@ namespace ServerPilot
                 try
                 {
                     var pending = store.GetPendingCleanupLeases();
-                    foreach (var rec in pending)
+                    if (pending.Count > 0)
                     {
-                        if (stoppingToken.IsCancellationRequested) break;
-                        try
+                        using var sem = new SemaphoreSlim(4);
+                        await Task.WhenAll(pending.Select(async rec =>
                         {
-                            var consumed = rec.View.Status == "consumed" || rec.View.ConsumedAt is not null;
-                            await ssh.RevokeDirectLeaseAsync(rec.View.Id, consumed, "lease-cleanup", stoppingToken, isExpiryCleanup: !consumed && rec.View.Status != "revoked");
-                        }
-                        catch (Exception ex)
-                        {
-                            logger.LogDebug(ex, "清理短时直连公钥 {LeaseId} 时暂未成功，将在下次重试。", rec.View.Id);
-                        }
+                            await sem.WaitAsync(stoppingToken);
+                            try
+                            {
+                                var consumed = rec.View.Status == "consumed" || rec.View.ConsumedAt is not null;
+                                await ssh.RevokeDirectLeaseAsync(rec.View.Id, consumed, "lease-cleanup", stoppingToken, isExpiryCleanup: !consumed && rec.View.Status != "revoked");
+                            }
+                            catch (Exception ex)
+                            {
+                                logger.LogDebug(ex, "清理短时直连公钥 {LeaseId} 时暂未成功，将在下次重试。", rec.View.Id);
+                            }
+                            finally { sem.Release(); }
+                        }));
                     }
                     if (DateTimeOffset.UtcNow - lastPrune > TimeSpan.FromHours(1))
                     {

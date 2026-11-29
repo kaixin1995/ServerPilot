@@ -62,6 +62,7 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, ConcurrentStack<PooledItem<SshClient>>> _sshPool = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentStack<PooledItem<SftpClient>>> _sftpPool = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ServerSnapshot> _snapshots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
     public SshOperations(ServerStore store, AppOptions options, NotificationService notifications, ILogger<SshOperations> logger)
@@ -928,7 +929,14 @@ public sealed class SshOperations : IDisposable
             await sem.WaitAsync(ct);
             try
             {
-                var r = await Logged(srv.Id, actor, "key.deploy", s => ExecuteCoreAsync(s, script, 30, ct), key.Name, x => x.ExitCode);
+                var gate = _authKeyLocks.GetOrAdd(srv.Id, _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync(ct);
+                CommandResult r;
+                try
+                {
+                    r = await Logged(srv.Id, actor, "key.deploy", s => ExecuteCoreAsync(s, script, 30, ct), key.Name, x => x.ExitCode);
+                }
+                finally { gate.Release(); }
                 if (r.ExitCode != 0)
                     return new DeployKeyItemResult(srv.Id, srv.Name, false, false, false, string.IsNullOrWhiteSpace(r.Stderr) ? $"退出码 {r.ExitCode}" : r.Stderr.Trim());
                 var already = r.Stdout.Contains("__SP_EXISTS__", StringComparison.Ordinal);
@@ -974,7 +982,7 @@ public sealed class SshOperations : IDisposable
             touch "$auth"
             chmod 600 "$auth"
             USE_EXP=0
-            SSH_VER=$(ssh -V 2>&1 | sed -n 's/.*OpenSSH_\([0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -n 1)
+            SSH_VER=$( (sshd -V 2>&1 || ssh -V 2>&1 || true) | sed -n 's/.*OpenSSH_\([0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -n 1 )
             if [ -n "$SSH_VER" ]; then
               MAJ=$(echo "$SSH_VER" | awk '{print $1}'); MIN=$(echo "$SSH_VER" | awk '{print $2}')
               if [ "$MAJ" -gt 7 ] || { [ "$MAJ" -eq 7 ] && [ "$MIN" -ge 7 ]; }; then USE_EXP=1; fi
@@ -984,7 +992,7 @@ public sealed class SshOperations : IDisposable
               NOW_S=$(date +%s 2>/dev/null || echo "")
               if [ -n "$NOW_S" ]; then
                 TARGET_S=$((NOW_S + {{ttlSeconds}}))
-                EXP_TIME=$(date -d "@$TARGET_S" "+%Y%m%d%H%M%S" 2>/dev/null || python3 -c "import time; print(time.strftime('%Y%m%d%H%M%S', time.localtime($TARGET_S)))" 2>/dev/null || echo "")
+                EXP_TIME=$(date -d "@$TARGET_S" "+%Y%m%d%H%M%S" 2>/dev/null || date -D %s -d "$TARGET_S" "+%Y%m%d%H%M%S" 2>/dev/null || python3 -c "import time; print(time.strftime('%Y%m%d%H%M%S', time.localtime($TARGET_S)))" 2>/dev/null || echo "")
               fi
             fi
             pub=$(printf '%s' '{{pubB64}}' | base64 -d)
@@ -1000,12 +1008,20 @@ public sealed class SshOperations : IDisposable
             echo '__SP_LEASE_OK__'
             """;
 
-        var r = await Logged(stored.View.Id, actor, "direct.create", s => ExecuteCoreAsync(s, script, 25, ct), $"{commentTag} ({ttlSeconds}s)", x => x.ExitCode);
-        if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_OK__", StringComparison.Ordinal))
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "注入临时直连公钥失败。" : r.Stderr.Trim());
+        var gate = _authKeyLocks.GetOrAdd(stored.View.Id, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        CommandResult r;
+        string createdAt;
+        try
+        {
+            r = await Logged(stored.View.Id, actor, "direct.create", s => ExecuteCoreAsync(s, script, 25, ct), $"{commentTag} ({ttlSeconds}s)", x => x.ExitCode);
+            if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_OK__", StringComparison.Ordinal))
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "注入临时直连公钥失败。" : r.Stderr.Trim());
+            createdAt = store.CreateDirectLease(stored.View, leaseId, commentTag, matchToken, consumeToken, ttlSeconds, note, expiresAt);
+        }
+        finally { gate.Release(); }
 
         var expirySupported = !r.Stdout.Contains("__SP_EXPIRY__=NONE", StringComparison.Ordinal) && r.Stdout.Contains("__SP_EXPIRY__=", StringComparison.Ordinal);
-        var createdAt = store.CreateDirectLease(stored.View, leaseId, commentTag, matchToken, consumeToken, ttlSeconds, note, expiresAt);
         return new DirectLeaseCreatedResult(
             leaseId, stored.View.Id, stored.View.Name, stored.View.Host, stored.View.Port, stored.View.Username,
             stored.View.HostFingerprint, privateKey, publicKey, commentTag, consumeToken,
@@ -1014,49 +1030,58 @@ public sealed class SshOperations : IDisposable
 
     public async Task<DirectLeaseView> RevokeDirectLeaseAsync(string leaseId, bool consumed, string actor, CancellationToken ct = default, bool isExpiryCleanup = false)
     {
-        var rec = store.GetDirectLease(leaseId) ?? throw new ArgumentException("找不到指定的直连租约。");
-        if (rec.View.CleanedAt is not null) return rec.View;
+        var initial = store.GetDirectLease(leaseId) ?? throw new ArgumentException("找不到指定的直连租约。");
+        if (initial.View.CleanedAt is not null) return initial.View;
 
-        var tagB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(rec.View.CommentTag));
-        var tokB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(rec.KeyMatch));
-        var script = $$"""
-            set -e
-            auth="$HOME/.ssh/authorized_keys"
-            if [ -f "$auth" ]; then
-              tag=$(printf '%s' '{{tagB64}}' | base64 -d)
-              tok=$(printf '%s' '{{tokB64}}' | base64 -d)
-              tmp="$auth.sp.$$"
-              trap 'rm -f "$tmp"' EXIT
-              awk -v tag="$tag" -v tok="$tok" 'index($0, tag)==0 && index($0, tok)==0' "$auth" > "$tmp"
-              chmod 600 "$tmp"
-              mv -f "$tmp" "$auth"
-              trap - EXIT
-            fi
-            echo '__SP_LEASE_REMOVED__'
-            """;
-
+        var gate = _authKeyLocks.GetOrAdd(initial.View.ServerId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
         try
         {
-            var server = store.Get(rec.View.ServerId);
-            var r = await Logged(server.View.Id, actor, consumed ? "direct.consume" : (isExpiryCleanup ? "direct.expire" : "direct.revoke"),
-                s => ExecuteCoreAsync(s, script, 25, ct), rec.View.CommentTag, x => x.ExitCode);
-            if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_REMOVED__", StringComparison.Ordinal))
-                throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "清理临时直连公钥失败。" : r.Stderr.Trim());
+            var rec = store.GetDirectLease(leaseId) ?? throw new ArgumentException("找不到指定的直连租约。");
+            if (rec.View.CleanedAt is not null) return rec.View;
 
-            var finalStatus = consumed ? "consumed" : (isExpiryCleanup ? "expired" : "revoked");
-            store.MarkDirectLeaseCleaned(leaseId, finalStatus, consumed);
+            var tagB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(rec.View.CommentTag));
+            var tokB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(rec.KeyMatch));
+            var script = $$"""
+                set -e
+                auth="$HOME/.ssh/authorized_keys"
+                if [ -f "$auth" ]; then
+                  tag=$(printf '%s' '{{tagB64}}' | base64 -d)
+                  tok=$(printf '%s' '{{tokB64}}' | base64 -d)
+                  tmp=$(mktemp "${auth}.sp.XXXXXX" 2>/dev/null || printf '%s' "${auth}.sp.$$")
+                  trap 'rm -f "$tmp"' EXIT
+                  awk -v tag="$tag" -v tok="$tok" 'index($0, tag)==0 && index($0, tok)==0' "$auth" > "$tmp"
+                  chmod 600 "$tmp"
+                  mv -f "$tmp" "$auth"
+                  trap - EXIT
+                fi
+                echo '__SP_LEASE_REMOVED__'
+                """;
+
+            try
+            {
+                var server = store.Get(rec.View.ServerId);
+                var r = await Logged(server.View.Id, actor, consumed ? "direct.consume" : (isExpiryCleanup ? "direct.expire" : "direct.revoke"),
+                    s => ExecuteCoreAsync(s, script, 25, ct), rec.View.CommentTag, x => x.ExitCode);
+                if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_REMOVED__", StringComparison.Ordinal))
+                    throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "清理临时直连公钥失败。" : r.Stderr.Trim());
+
+                var finalStatus = consumed ? "consumed" : (isExpiryCleanup ? "expired" : "revoked");
+                store.MarkDirectLeaseCleaned(leaseId, finalStatus, consumed);
+            }
+            catch (ArgumentException)
+            {
+                // Target server was deleted from ServerStore; mark lease orphaned/cleaned so cleanup loop stops retrying
+                store.MarkDirectLeaseCleaned(leaseId, isExpiryCleanup ? "expired" : "revoked", consumed);
+            }
+            catch
+            {
+                store.MarkDirectLeaseCleanupPending(leaseId, consumed);
+                throw;
+            }
+            return store.GetDirectLease(leaseId)!.View;
         }
-        catch (ArgumentException)
-        {
-            // Target server was deleted from ServerStore; mark lease orphaned/cleaned so cleanup loop stops retrying
-            store.MarkDirectLeaseCleaned(leaseId, isExpiryCleanup ? "expired" : "revoked", consumed);
-        }
-        catch
-        {
-            store.MarkDirectLeaseCleanupPending(leaseId, consumed);
-            throw;
-        }
-        return store.GetDirectLease(leaseId)!.View;
+        finally { gate.Release(); }
     }
 
     // --- Staging & Path Validation ---
