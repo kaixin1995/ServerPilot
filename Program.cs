@@ -424,11 +424,11 @@ api.MapGet("/mcp-clients", (ServerStore store) => TypedResults.Ok(store.ListMcpC
 api.MapDelete("/mcp-clients/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteMcpClient(id); return TypedResults.Ok(new OkResponse(true)); }));
 api.MapDelete("/mcp-clients", (ServerStore store) => { store.ClearMcpClients(); return TypedResults.Ok(new OkResponse(true)); });
 
-api.MapGet("/audit", (ServerStore store, int page = 1, int pageSize = 50, string? server = null, string? actor = null, string? result = null, string? q = null) =>
-    Safe(() => TypedResults.Ok(store.AuditList(page, pageSize, server, actor, result, q))));
-api.MapGet("/audit/export", (ServerStore store, string format = "json", string? server = null, string? actor = null, string? result = null, string? q = null) => Safe(() =>
+api.MapGet("/audit", (ServerStore store, int page = 1, int pageSize = 50, string? server = null, string? actor = null, string? result = null, string? q = null, string? category = null) =>
+    Safe(() => TypedResults.Ok(store.AuditList(page, pageSize, server, actor, result, q, category))));
+api.MapGet("/audit/export", (ServerStore store, string format = "json", string? server = null, string? actor = null, string? result = null, string? q = null, string? category = null) => Safe(() =>
 {
-    var rows = store.AuditExport(server, actor, result, q);
+    var rows = store.AuditExport(server, actor, result, q, category);
     if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
     {
         var sb = new StringBuilder();

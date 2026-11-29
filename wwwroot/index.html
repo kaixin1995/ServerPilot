@@ -507,7 +507,14 @@
         <div class="panel-heading">
           <div class="toolbar">
             <input id="audit-q" class="search" placeholder="搜索服务器、操作、来源、客户端或 IP">
-            <select id="audit-result" style="width:120px">
+            <select id="audit-category" style="width:130px">
+              <option value="">全部类型</option>
+              <option value="keys">密钥与令牌</option>
+              <option value="mcp">MCP 调用</option>
+              <option value="ssh">SSH 与文件</option>
+              <option value="security">登录与拦截</option>
+            </select>
+            <select id="audit-result" style="width:110px">
               <option value="">全部结果</option>
               <option value="success">仅成功</option>
               <option value="failed">仅失败</option>

@@ -2601,6 +2601,7 @@ $('#mcp-client-rows').onclick = async e => {
   const aud = e.target.closest('[data-mc-audit]');
   if (aud) {
     $('#audit-q').value = aud.dataset.mcAudit || '';
+    if ($('#audit-category')) $('#audit-category').value = '';
     $('#audit-result').value = '';
     await activateView('audit', { push: true });
     return;
@@ -2622,8 +2623,10 @@ $('#mcp-client-rows').onclick = async e => {
 function auditFilterParams() {
   const params = new URLSearchParams();
   const q = $('#audit-q').value.trim();
+  const category = $('#audit-category')?.value || '';
   const result = $('#audit-result').value;
   if (q) params.set('q', q);
+  if (category) params.set('category', category);
   if (result) params.set('result', result);
   return params;
 }
@@ -2687,6 +2690,8 @@ $('#audit-prev').onclick = () => loadAudit(auditPage - 1);
 $('#audit-next').onclick = () => loadAudit(auditPage + 1);
 $('#refresh-audit').onclick = () => loadAudit(auditPage);
 $('#audit-filter-btn').onclick = () => loadAudit(1);
+$('#audit-category').onchange = () => loadAudit(1);
+$('#audit-result').onchange = () => loadAudit(1);
 $('#audit-q').addEventListener('keydown', e => { if (e.key === 'Enter') loadAudit(1); });
 
 // --- Security, Settings, Notifications & Backup ---

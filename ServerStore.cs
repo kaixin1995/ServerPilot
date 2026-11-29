@@ -323,7 +323,7 @@ public sealed class ServerStore(AppOptions options)
     public void BindServerToSharedKey(string serverId, string sharedKeyId)
     {
         var server = Get(serverId);
-        _ = GetSharedKey(sharedKeyId);
+        var key = GetSharedKeySummary(sharedKeyId);
         var newCred = new Credential(null, null, null, server.Credential.ProxyUrl);
         var updated = DateTimeOffset.UtcNow.ToString("O");
         using var c = Open(); using var cmd = c.CreateCommand();
@@ -333,7 +333,7 @@ public sealed class ServerStore(AppOptions options)
         cmd.Parameters.AddWithValue("$at", updated);
         cmd.Parameters.AddWithValue("$id", server.View.Id);
         cmd.ExecuteNonQuery();
-        Audit("web", server.View.Name, "server.bind_key", "success");
+        Audit("web", server.View.Name, "server.bind_key", "success", $"绑定密钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})", alwaysRecordDetail: true);
         ServerChanged?.Invoke(server.View.Id);
     }
 
@@ -463,13 +463,31 @@ public sealed class ServerStore(AppOptions options)
         cleanClients.ExecuteNonQuery();
     }
 
-    private static (string Where, Dictionary<string, object> Params) BuildAuditFilter(string? server, string? actor, string? result, string? query)
+    private static (string Where, Dictionary<string, object> Params) BuildAuditFilter(string? server, string? actor, string? result, string? query, string? category = null)
     {
         var clauses = new List<string>();
         var p = new Dictionary<string, object>();
         if (!string.IsNullOrWhiteSpace(server)) { clauses.Add("server_name LIKE $server"); p["$server"] = "%" + server.Trim() + "%"; }
         if (!string.IsNullOrWhiteSpace(actor)) { clauses.Add("actor LIKE $actor"); p["$actor"] = "%" + actor.Trim() + "%"; }
         if (!string.IsNullOrWhiteSpace(result)) { clauses.Add("result = $result"); p["$result"] = result.Trim(); }
+        if (!string.IsNullOrWhiteSpace(category))
+        {
+            switch (category.Trim().ToLowerInvariant())
+            {
+                case "keys":
+                    clauses.Add("(action LIKE 'key.%' OR action LIKE 'mcp_token.%' OR action LIKE 'direct.%' OR action = 'server.bind_key')");
+                    break;
+                case "mcp":
+                    clauses.Add("(actor LIKE 'mcp:%' OR action LIKE 'mcp.%')");
+                    break;
+                case "ssh":
+                    clauses.Add("(action LIKE 'ssh.%' OR action LIKE 'sftp.%' OR action LIKE 'docker.%' OR action LIKE 'service.%')");
+                    break;
+                case "security":
+                    clauses.Add("(action = 'command.guard' OR action LIKE 'auth.%' OR action = 'mcp.auth_failed')");
+                    break;
+            }
+        }
         if (!string.IsNullOrWhiteSpace(query))
         {
             clauses.Add("(server_name LIKE $q OR action LIKE $q OR detail LIKE $q OR actor LIKE $q OR client_ip LIKE $q OR client_name LIKE $q)");
@@ -478,11 +496,11 @@ public sealed class ServerStore(AppOptions options)
         return (clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : "", p);
     }
 
-    public AuditPageResult AuditList(int page, int pageSize, string? server = null, string? actor = null, string? result = null, string? query = null)
+    public AuditPageResult AuditList(int page, int pageSize, string? server = null, string? actor = null, string? result = null, string? query = null, string? category = null)
     {
         if (page < 1 || pageSize is < 1 or > 100) throw new ArgumentException("页码无效，每页数量应在 1–100 之间。");
         CleanupAudit();
-        var (where, parameters) = BuildAuditFilter(server, actor, result, query);
+        var (where, parameters) = BuildAuditFilter(server, actor, result, query, category);
         using var c = Open(); using var transaction = c.BeginTransaction();
         using var count = c.CreateCommand(); count.Transaction = transaction; count.CommandText = "SELECT COUNT(*) FROM audit" + where;
         foreach (var (k, v) in parameters) count.Parameters.AddWithValue(k, v);
@@ -496,10 +514,10 @@ public sealed class ServerStore(AppOptions options)
         return new(rows, page, pageSize, total, totalPages);
     }
 
-    public List<AuditItem> AuditExport(string? server = null, string? actor = null, string? result = null, string? query = null)
+    public List<AuditItem> AuditExport(string? server = null, string? actor = null, string? result = null, string? query = null, string? category = null)
     {
         CleanupAudit();
-        var (where, parameters) = BuildAuditFilter(server, actor, result, query);
+        var (where, parameters) = BuildAuditFilter(server, actor, result, query, category);
         using var c = Open(); using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip,client_name FROM audit" + where + " ORDER BY id DESC LIMIT 5000";
         foreach (var (k, v) in parameters) cmd.Parameters.AddWithValue(k, v);
@@ -641,7 +659,9 @@ public sealed class ServerStore(AppOptions options)
         var encrypted = cmd.ExecuteScalar() as string ?? throw new ArgumentException("找不到指定的共享私钥。"); return Decrypt(encrypted);
     }
 
-    public SharedKeySummary AddSharedKey(SharedKeyInput input)
+    public SharedKeySummary AddSharedKey(SharedKeyInput input) => AddSharedKeyCore(input, generated: false);
+
+    private SharedKeySummary AddSharedKeyCore(SharedKeyInput input, bool generated)
     {
         var name = Required(input.Name, "密钥名称", 80); var privateKey = input.PrivateKey;
         var notes = Optional(input.Notes, 500);
@@ -662,7 +682,9 @@ public sealed class ServerStore(AppOptions options)
         cmd.Parameters.AddWithValue("$notes", notes);
         cmd.Parameters.AddWithValue("$updated", now);
         try { cmd.ExecuteNonQuery(); } catch (SqliteException exception) when (exception.SqliteErrorCode == 19) { throw new ArgumentException("密钥名称已存在。"); }
-        Audit("web", "-", "key.create", "success", name);
+        var action = generated ? "key.generate" : "key.import";
+        var detail = $"{(generated ? "在线生成密钥" : "导入私钥")}：{name} · 算法：{meta.Algorithm} · 指纹：{meta.Fingerprint}{(meta.HasPassphrase ? " · 含口令" : "")}";
+        Audit("web", "-", action, "success", detail, alwaysRecordDetail: true);
         return new(id, name, meta.Algorithm, meta.Fingerprint, meta.PublicKey, meta.HasPassphrase, notes, now, now, []);
     }
 
@@ -670,7 +692,7 @@ public sealed class ServerStore(AppOptions options)
     {
         var name = Required(input.Name, "密钥名称", 80);
         var privateKey = GeneratePrivateKeyPem(input.Algorithm ?? "ed25519");
-        return AddSharedKey(new SharedKeyInput(name, privateKey, null, input.Notes));
+        return AddSharedKeyCore(new SharedKeyInput(name, privateKey, null, input.Notes), generated: true);
     }
 
     public SharedKeySummary UpdateSharedKey(string id, SharedKeyUpdateInput input)
@@ -680,12 +702,14 @@ public sealed class ServerStore(AppOptions options)
         var notes = Optional(input.Notes, 500);
         var now = DateTimeOffset.UtcNow.ToString("O");
         var rotating = !string.IsNullOrWhiteSpace(input.PrivateKey);
+        KeyMetadata? rotatedMeta = null;
         using var c = Open();
         using var cmd = c.CreateCommand();
         if (rotating)
         {
             if (input.PrivateKey!.Length > 65536 || (input.Passphrase?.Length ?? 0) > 4096) throw new ArgumentException("私钥或口令过长。");
             var meta = InspectPrivateKey(input.PrivateKey, input.Passphrase, name);
+            rotatedMeta = meta;
             cmd.CommandText = "UPDATE shared_keys SET name=$name,credential=$cred,algorithm=$alg,fingerprint=$fp,public_key=$pub,has_passphrase=$hp,notes=$notes,updated_at=$at WHERE id=$id";
             cmd.Parameters.AddWithValue("$cred", Encrypt(new Credential(null, input.PrivateKey, input.Passphrase)));
             cmd.Parameters.AddWithValue("$alg", meta.Algorithm);
@@ -703,13 +727,27 @@ public sealed class ServerStore(AppOptions options)
         cmd.Parameters.AddWithValue("$id", existing.Id);
         try { cmd.ExecuteNonQuery(); } catch (SqliteException e) when (e.SqliteErrorCode == 19) { throw new ArgumentException("密钥名称已存在。"); }
         if (rotating) ServerChanged?.Invoke(existing.Id);
-        Audit("web", "-", rotating ? "key.rotate" : "key.update", "success", name);
+        var detail = rotating && rotatedMeta is not null
+            ? $"轮换密钥：{name} · 新算法：{rotatedMeta.Algorithm} · 新指纹：{rotatedMeta.Fingerprint}（原指纹：{existing.Fingerprint}）"
+            : $"更新密钥：{name} · 算法：{existing.Algorithm} · 指纹：{existing.Fingerprint}";
+        Audit("web", "-", rotating ? "key.rotate" : "key.update", "success", detail, alwaysRecordDetail: true);
         return GetSharedKeySummary(existing.Id);
     }
 
     public void DeleteSharedKey(string id)
     {
         using var c = Open();
+        string keyName = "", keyAlg = "", keyFp = "";
+        using (var info = c.CreateCommand())
+        {
+            info.CommandText = "SELECT name, algorithm, fingerprint FROM shared_keys WHERE id=$id";
+            info.Parameters.AddWithValue("$id", id);
+            using var r = info.ExecuteReader();
+            if (!r.Read()) throw new ArgumentException("找不到指定的共享私钥。");
+            keyName = r.GetString(0);
+            keyAlg = r.GetString(1);
+            keyFp = r.GetString(2);
+        }
         using (var chk = c.CreateCommand())
         {
             chk.CommandText = "SELECT name FROM servers WHERE shared_key_id=$id ORDER BY name";
@@ -725,7 +763,7 @@ public sealed class ServerStore(AppOptions options)
         }
         using var cmd = c.CreateCommand(); cmd.CommandText = "DELETE FROM shared_keys WHERE id=$id"; cmd.Parameters.AddWithValue("$id", id);
         if (cmd.ExecuteNonQuery() == 0) throw new ArgumentException("找不到指定的共享私钥。");
-        Audit("web", "-", "key.delete", "success");
+        Audit("web", "-", "key.delete", "success", $"删除密钥：{keyName} · 算法：{keyAlg} · 指纹：{keyFp}", alwaysRecordDetail: true);
     }
 
     // --- MCP Tokens ---
@@ -769,7 +807,9 @@ public sealed class ServerStore(AppOptions options)
         cmd.Parameters.AddWithValue("$exp", expiresAt is null ? DBNull.Value : expiresAt);
         cmd.Parameters.AddWithValue("$at", createdAt);
         try { cmd.ExecuteNonQuery(); } catch (SqliteException e) when (e.SqliteErrorCode == 19) { throw new ArgumentException("令牌名称已存在。"); }
-        Audit("web", "-", "mcp_token.create", "success", name);
+        var scopeDesc = string.IsNullOrEmpty(tags) ? "全部服务器" : "标签 " + tags;
+        var expDesc = input.ExpiresInDays.HasValue ? $"{input.ExpiresInDays.Value} 天" : "永不过期";
+        Audit("web", "-", "mcp_token.create", "success", $"签发令牌：{name} ({prefix}) · 权限：{(input.ReadOnly ? "只读" : "读写")} · 范围：{scopeDesc} · 有效期：{expDesc}", alwaysRecordDetail: true);
         return new(new McpTokenView(id, name, prefix, input.ReadOnly, tags, serverIds, expiresAt, null, createdAt, false), plainToken);
     }
 
@@ -802,20 +842,44 @@ public sealed class ServerStore(AppOptions options)
 
     public void RevokeMcpToken(string id)
     {
-        using var c = Open(); using var cmd = c.CreateCommand();
+        using var c = Open();
+        string tokName = "", tokPrefix = "";
+        using (var info = c.CreateCommand())
+        {
+            info.CommandText = "SELECT name, prefix FROM mcp_tokens WHERE id=$id";
+            info.Parameters.AddWithValue("$id", id);
+            using var r = info.ExecuteReader();
+            if (!r.Read()) throw new ArgumentException("找不到指定的 MCP 令牌。");
+            tokName = r.GetString(0);
+            tokPrefix = r.GetString(1);
+        }
+        using var cmd = c.CreateCommand();
         cmd.CommandText = "UPDATE mcp_tokens SET revoked=1 WHERE id=$id";
         cmd.Parameters.AddWithValue("$id", id);
         if (cmd.ExecuteNonQuery() == 0) throw new ArgumentException("找不到指定的 MCP 令牌。");
-        Audit("web", "-", "mcp_token.revoke", "success");
+        Audit("web", "-", "mcp_token.revoke", "success", $"吊销令牌：{tokName} ({tokPrefix})", alwaysRecordDetail: true);
     }
 
     public void DeleteMcpToken(string id)
     {
-        using var c = Open(); using var cmd = c.CreateCommand();
+        using var c = Open();
+        string tokName = "", tokPrefix = "";
+        bool wasRevoked = false;
+        using (var info = c.CreateCommand())
+        {
+            info.CommandText = "SELECT name, prefix, revoked FROM mcp_tokens WHERE id=$id";
+            info.Parameters.AddWithValue("$id", id);
+            using var r = info.ExecuteReader();
+            if (!r.Read()) throw new ArgumentException("找不到指定的 MCP 令牌。");
+            tokName = r.GetString(0);
+            tokPrefix = r.GetString(1);
+            wasRevoked = r.GetInt32(2) != 0;
+        }
+        using var cmd = c.CreateCommand();
         cmd.CommandText = "DELETE FROM mcp_tokens WHERE id=$id";
         cmd.Parameters.AddWithValue("$id", id);
         if (cmd.ExecuteNonQuery() == 0) throw new ArgumentException("找不到指定的 MCP 令牌。");
-        Audit("web", "-", "mcp_token.delete", "success");
+        Audit("web", "-", "mcp_token.delete", "success", $"删除令牌：{tokName} ({tokPrefix} · 原状态：{(wasRevoked ? "已吊销" : "有效")})", alwaysRecordDetail: true);
     }
 
     // --- MCP Client Discovery & Attribution ---

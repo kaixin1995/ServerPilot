@@ -545,7 +545,7 @@ public sealed class SshOperations : IDisposable
         throw new InvalidOperationException("SFTP 连接重试失败。");
     }
 
-    private async Task<T> Logged<T>(string serverId, string actor, string action, Func<StoredServer, Task<T>> perform, string? detail = null, Func<T, int?>? exitCodeSelector = null)
+    private async Task<T> Logged<T>(string serverId, string actor, string action, Func<StoredServer, Task<T>> perform, string? detail = null, Func<T, int?>? exitCodeSelector = null, bool alwaysRecordDetail = false)
     {
         var server = store.Get(serverId);
         var sw = Stopwatch.StartNew();
@@ -553,14 +553,14 @@ public sealed class SshOperations : IDisposable
         {
             var result = await perform(server);
             sw.Stop();
-            store.Audit(actor, server.View.Name, action, "success", detail, exitCodeSelector?.Invoke(result), sw.ElapsedMilliseconds);
+            store.Audit(actor, server.View.Name, action, "success", detail, exitCodeSelector?.Invoke(result), sw.ElapsedMilliseconds, alwaysRecordDetail: alwaysRecordDetail);
             return result;
         }
         catch (Exception e)
         {
             sw.Stop();
             logger.LogWarning("SSH operation {Action} failed for {Server}; error type {ErrorType} ({Detail})", action, server.View.Name, e.GetType().Name, e is System.Net.Sockets.SocketException se ? se.SocketErrorCode.ToString() : e.HResult.ToString("X8"));
-            store.Audit(actor, server.View.Name, action, "failed", detail, null, sw.ElapsedMilliseconds);
+            store.Audit(actor, server.View.Name, action, "failed", detail, null, sw.ElapsedMilliseconds, alwaysRecordDetail: alwaysRecordDetail);
             throw;
         }
     }
@@ -1106,7 +1106,7 @@ public sealed class SshOperations : IDisposable
                 CommandResult r;
                 try
                 {
-                    r = await Logged(srv.Id, actor, "key.deploy", s => ExecuteCoreAsync(s, script, 30, ct), key.Name, x => x.ExitCode);
+                    r = await Logged(srv.Id, actor, "key.deploy", s => ExecuteCoreAsync(s, script, 30, ct), $"下发公钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})", x => x.ExitCode, alwaysRecordDetail: true);
                 }
                 finally { gate.Release(); }
                 if (r.ExitCode != 0)
@@ -1186,7 +1186,9 @@ public sealed class SshOperations : IDisposable
         string createdAt;
         try
         {
-            r = await Logged(stored.View.Id, actor, "direct.create", s => ExecuteCoreAsync(s, script, 25, ct), $"{commentTag} ({ttlSeconds}s)", x => x.ExitCode);
+            var cleanNote = (note ?? "").Trim();
+            var createDetail = $"生成直连临时公钥：{commentTag} · 有效期：{ttlSeconds}s{(string.IsNullOrEmpty(cleanNote) ? "" : " · 备注：" + cleanNote)}";
+            r = await Logged(stored.View.Id, actor, "direct.create", s => ExecuteCoreAsync(s, script, 25, ct), createDetail, x => x.ExitCode, alwaysRecordDetail: true);
             if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_OK__", StringComparison.Ordinal))
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "注入临时直连公钥失败。" : r.Stderr.Trim());
             createdAt = store.CreateDirectLease(stored.View, leaseId, commentTag, matchToken, consumeToken, ttlSeconds, note, expiresAt);
@@ -1230,11 +1232,14 @@ public sealed class SshOperations : IDisposable
                 echo '__SP_LEASE_REMOVED__'
                 """;
 
+            var actionName = consumed ? "direct.consume" : (isExpiryCleanup ? "direct.expire" : "direct.revoke");
+            var reasonDesc = consumed ? "直连后已自动焚毁" : (isExpiryCleanup ? "到期已自动清理" : "手动撤销临时公钥");
+            var revokeDetail = $"{reasonDesc}：{rec.View.CommentTag}{(string.IsNullOrWhiteSpace(rec.View.Note) ? "" : " · 备注：" + rec.View.Note)}";
             try
             {
                 var server = store.Get(rec.View.ServerId);
-                var r = await Logged(server.View.Id, actor, consumed ? "direct.consume" : (isExpiryCleanup ? "direct.expire" : "direct.revoke"),
-                    s => ExecuteCoreAsync(s, script, 25, ct), rec.View.CommentTag, x => x.ExitCode);
+                var r = await Logged(server.View.Id, actor, actionName,
+                    s => ExecuteCoreAsync(s, script, 25, ct), revokeDetail, x => x.ExitCode, alwaysRecordDetail: true);
                 if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_REMOVED__", StringComparison.Ordinal))
                     throw new InvalidOperationException(string.IsNullOrWhiteSpace(r.Stderr) ? "清理临时直连公钥失败。" : r.Stderr.Trim());
 
@@ -1245,6 +1250,7 @@ public sealed class SshOperations : IDisposable
             {
                 // Target server was deleted from ServerStore; mark lease orphaned/cleaned so cleanup loop stops retrying
                 store.MarkDirectLeaseCleaned(leaseId, isExpiryCleanup ? "expired" : "revoked", consumed);
+                store.Audit(actor, rec.View.ServerName, actionName, "success", revokeDetail + "（目标主机记录已删除）", alwaysRecordDetail: true);
             }
             catch
             {
