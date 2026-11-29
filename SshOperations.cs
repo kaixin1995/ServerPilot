@@ -1062,6 +1062,44 @@ public sealed class SshOperations : IDisposable
         return new BatchExecuteResult(command, results.Count, succeeded, results.Count - succeeded, results);
     }
 
+    private void VerifySharedKeyLogin(StoredServer server, string keyId)
+    {
+        var keyCred = store.GetSharedKeyCredential(keyId);
+        if (string.IsNullOrWhiteSpace(keyCred.PrivateKey))
+            throw new InvalidOperationException("共享私钥内容为空。");
+
+        var verifyView = server.View with
+        {
+            AuthType = "privateKey",
+            UseServiceKey = false,
+            TryKeyboard = false
+        };
+        var verifyServer = new StoredServer(
+            verifyView,
+            new Credential(null, keyCred.PrivateKey, keyCred.Passphrase, server.Credential.ProxyUrl));
+
+        var tunnel = BuildJumpTunnel(server);
+        SshClient? client = null;
+        try
+        {
+            var conn = Connection(verifyServer, options, tunnel?.BoundHost, tunnel?.BoundPort);
+            conn.Timeout = TimeSpan.FromSeconds(12);
+            client = new SshClient(conn);
+            Pin(client, server.View);
+            client.Connect();
+            using var cmd = client.CreateCommand(":");
+            cmd.CommandTimeout = TimeSpan.FromSeconds(10);
+            cmd.Execute();
+            if (cmd.ExitStatus != 0)
+                throw new InvalidOperationException($"新私钥登录成功但测试命令退出码异常 ({cmd.ExitStatus})。");
+        }
+        finally
+        {
+            try { client?.Dispose(); } catch { }
+            try { tunnel?.Dispose(); } catch { }
+        }
+    }
+
     // --- Deploy Public Key to Remote ~/.ssh/authorized_keys ---
     public async Task<DeployKeyResult> DeploySharedKey(string keyId, List<string>? serverIds, bool bindAfterDeploy, string actor, CancellationToken ct)
     {
@@ -1086,13 +1124,20 @@ public sealed class SshOperations : IDisposable
             chmod 600 "$auth"
             pub=$(printf '%s' '{{pubB64}}' | base64 -d)
             tok=$(printf '%s' '{{tokB64}}' | base64 -d)
+            [ -n "$pub" ] && [ -n "$tok" ] || { echo '__SP_DECODE_FAILED__'; exit 1; }
             if grep -Fq "$tok" "$auth" 2>/dev/null; then
-              echo '__SP_EXISTS__'
+              status='__SP_EXISTS__'
             else
               if [ -s "$auth" ] && [ -n "$(tail -c 1 "$auth" 2>/dev/null)" ]; then printf '\n' >> "$auth"; fi
               printf '%s\n' "$pub" >> "$auth"
-              echo '__SP_ADDED__'
+              status='__SP_ADDED__'
             fi
+            command -v restorecon >/dev/null 2>&1 && restorecon -F "$HOME/.ssh" "$auth" 2>/dev/null || true
+            if ! grep -Fq "$tok" "$auth" 2>/dev/null; then
+              echo '__SP_WRITE_FAILED__'
+              exit 1
+            fi
+            echo "$status"
             """;
 
         using var sem = new SemaphoreSlim(6);
@@ -1109,22 +1154,47 @@ public sealed class SshOperations : IDisposable
                     r = await Logged(srv.Id, actor, "key.deploy", s => ExecuteCoreAsync(s, script, 30, ct), $"下发公钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})", x => x.ExitCode, alwaysRecordDetail: true);
                 }
                 finally { gate.Release(); }
-                if (r.ExitCode != 0)
-                    return new DeployKeyItemResult(srv.Id, srv.Name, false, false, false, string.IsNullOrWhiteSpace(r.Stderr) ? $"退出码 {r.ExitCode}" : r.Stderr.Trim());
+                if (r.ExitCode != 0 || r.Stdout.Contains("__SP_WRITE_FAILED__", StringComparison.Ordinal) || r.Stdout.Contains("__SP_DECODE_FAILED__", StringComparison.Ordinal))
+                    return new DeployKeyItemResult(srv.Id, srv.Name, false, false, false, string.IsNullOrWhiteSpace(r.Stderr) ? $"写入失败（退出码 {r.ExitCode}）" : r.Stderr.Trim(), Verified: false);
                 var already = r.Stdout.Contains("__SP_EXISTS__", StringComparison.Ordinal);
+
+                // Always verify real SSH login using ONLY the newly deployed private key before reporting success or binding.
+                var stored = store.Get(srv.Id);
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    await Task.Run(() => VerifySharedKeyLogin(stored, key.Id), ct);
+                    sw.Stop();
+                    store.Audit(actor, srv.Name, "key.deploy_verify", "success", $"新私钥实测登录通过：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 耗时 {sw.ElapsedMilliseconds}ms", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true);
+                }
+                catch (Exception vex)
+                {
+                    sw.Stop();
+                    var reason = Errors.Public(vex);
+                    store.Audit(actor, srv.Name, "key.deploy_verify", "failed", $"新私钥实测登录失败：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 原因：{reason} · 已中止自动绑定并保留原凭证", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true);
+                    return new DeployKeyItemResult(
+                        srv.Id,
+                        srv.Name,
+                        false,
+                        already,
+                        false,
+                        $"公钥已写入，但使用新私钥实测 SSH 登录失败（{reason}）。为防止失联，已中止自动绑定并保留原认证方式。请检查远端 sshd_config 的 PubkeyAuthentication、AuthorizedKeysFile、$HOME 权限(StrictModes) 或 SELinux。",
+                        Verified: false);
+                }
+
                 var bound = false;
                 if (bindAfterDeploy)
                 {
                     store.BindServerToSharedKey(srv.Id, key.Id);
                     bound = true;
                 }
-                var msg = already ? "公钥已存在" : "公钥已写入 ~/.ssh/authorized_keys";
-                if (bound) msg += "，并已自动绑定此密钥";
-                return new DeployKeyItemResult(srv.Id, srv.Name, true, already, bound, msg);
+                var msg = (already ? "公钥已存在" : "公钥已写入 ~/.ssh/authorized_keys") + "，并已用新私钥实测登录通过";
+                if (bound) msg += "，已自动绑定此密钥（原凭证已归档可回滚）";
+                return new DeployKeyItemResult(srv.Id, srv.Name, true, already, bound, msg, Verified: true);
             }
             catch (Exception e)
             {
-                return new DeployKeyItemResult(srv.Id, srv.Name, false, false, false, Errors.Public(e));
+                return new DeployKeyItemResult(srv.Id, srv.Name, false, false, false, Errors.Public(e), Verified: false);
             }
             finally { sem.Release(); }
         });

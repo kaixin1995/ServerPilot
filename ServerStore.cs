@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -25,6 +26,9 @@ public sealed class ServerStore(AppOptions options)
     private readonly string _connectionString = new SqliteConnectionStringBuilder { DataSource = Path.Combine(options.DataDirectory, "serverpilot.db"), Mode = SqliteOpenMode.ReadWriteCreate }.ToString();
     private readonly ConcurrentDictionary<string, (string Name, string Version, DateTimeOffset At)> _mcpIdentityCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _authFailAuditCooldown = new(StringComparer.Ordinal);
+    private readonly object _keyBackupLock = new();
+
+    private string KeyBackupDirectory => Path.Combine(options.DataDirectory, "key-backups");
 
     public event Action<string>? ServerChanged;
 
@@ -70,6 +74,17 @@ public sealed class ServerStore(AppOptions options)
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, credential TEXT NOT NULL, created_at TEXT NOT NULL,
                 algorithm TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL DEFAULT '',
                 has_passphrase INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS shared_key_history(
+                id TEXT PRIMARY KEY, original_key_id TEXT NOT NULL, name TEXT NOT NULL,
+                algorithm TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL DEFAULT '',
+                has_passphrase INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '',
+                credential TEXT NOT NULL, reason TEXT NOT NULL, archived_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS shared_key_hist_at_idx ON shared_key_history(archived_at DESC);
+            CREATE TABLE IF NOT EXISTS server_credential_history(
+                id TEXT PRIMARY KEY, server_id TEXT NOT NULL, server_name TEXT NOT NULL,
+                auth_type TEXT NOT NULL, shared_key_id TEXT NOT NULL DEFAULT '', shared_key_name TEXT NOT NULL DEFAULT '',
+                credential TEXT NOT NULL, reason TEXT NOT NULL, archived_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS srv_cred_hist_idx ON server_credential_history(server_id, archived_at DESC);
             CREATE TABLE IF NOT EXISTS mcp_tokens(
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, prefix TEXT NOT NULL,
                 token_hash TEXT NOT NULL UNIQUE, read_only INTEGER NOT NULL DEFAULT 0,
@@ -96,6 +111,7 @@ public sealed class ServerStore(AppOptions options)
         BackfillSharedKeyMetadata(c);
         SeedDefaultSnippets(c);
         CleanupAudit();
+        EnsureInitialKeyBackup();
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(Path.Combine(options.DataDirectory, "serverpilot.db"), UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
@@ -294,7 +310,17 @@ public sealed class ServerStore(AppOptions options)
             throw new ArgumentException("流量重置日应在 1–31 之间。");
 
         var updated = DateTimeOffset.UtcNow.ToString("O");
-        using var c = Open(); using var cmd = c.CreateCommand();
+        using var c = Open();
+        if (previous is not null)
+        {
+            var credChanged = !string.Equals(previous.View.AuthType, auth, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(previous.View.SharedKeyId, sharedKeyId, StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrEmpty(input.Password)
+                || !string.IsNullOrWhiteSpace(input.PrivateKey)
+                || !string.IsNullOrEmpty(input.Passphrase);
+            if (credChanged) ArchiveServerCredential(c, previous, "server_update");
+        }
+        using var cmd = c.CreateCommand();
         cmd.CommandText = """
             INSERT INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day)
             VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$credential,$updated,$serviceKey,$keyboard,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset)
@@ -326,15 +352,147 @@ public sealed class ServerStore(AppOptions options)
         var key = GetSharedKeySummary(sharedKeyId);
         var newCred = new Credential(null, null, null, server.Credential.ProxyUrl);
         var updated = DateTimeOffset.UtcNow.ToString("O");
-        using var c = Open(); using var cmd = c.CreateCommand();
+        using var c = Open();
+        ArchiveServerCredential(c, server, "bind_key");
+        using var cmd = c.CreateCommand();
         cmd.CommandText = "UPDATE servers SET auth_type='privateKey', shared_key_id=$keyId, credential=$cred, updated_at=$at WHERE id=$id";
         cmd.Parameters.AddWithValue("$keyId", sharedKeyId);
         cmd.Parameters.AddWithValue("$cred", Encrypt(newCred));
         cmd.Parameters.AddWithValue("$at", updated);
         cmd.Parameters.AddWithValue("$id", server.View.Id);
         cmd.ExecuteNonQuery();
-        Audit("web", server.View.Name, "server.bind_key", "success", $"绑定密钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})", alwaysRecordDetail: true);
+        Audit("web", server.View.Name, "server.bind_key", "success", $"绑定密钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})（原凭证已自动归档）", alwaysRecordDetail: true);
         ServerChanged?.Invoke(server.View.Id);
+    }
+
+    private void ArchiveServerCredential(SqliteConnection c, StoredServer prev, string reason)
+    {
+        var sharedName = "";
+        if (!string.IsNullOrEmpty(prev.View.SharedKeyId))
+        {
+            using var sk = c.CreateCommand();
+            sk.CommandText = "SELECT name FROM shared_keys WHERE id=$id";
+            sk.Parameters.AddWithValue("$id", prev.View.SharedKeyId);
+            sharedName = sk.ExecuteScalar() as string ?? "";
+        }
+        using var ins = c.CreateCommand();
+        ins.CommandText = """
+            INSERT INTO server_credential_history(id,server_id,server_name,auth_type,shared_key_id,shared_key_name,credential,reason,archived_at)
+            VALUES($id,$sid,$sname,$auth,$skid,$skname,$cred,$reason,$at)
+            """;
+        ins.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
+        ins.Parameters.AddWithValue("$sid", prev.View.Id);
+        ins.Parameters.AddWithValue("$sname", prev.View.Name);
+        ins.Parameters.AddWithValue("$auth", prev.View.AuthType);
+        ins.Parameters.AddWithValue("$skid", prev.View.SharedKeyId);
+        ins.Parameters.AddWithValue("$skname", sharedName);
+        ins.Parameters.AddWithValue("$cred", Encrypt(prev.Credential));
+        ins.Parameters.AddWithValue("$reason", reason);
+        ins.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
+        ins.ExecuteNonQuery();
+
+        using var prune = c.CreateCommand();
+        prune.CommandText = """
+            DELETE FROM server_credential_history
+            WHERE server_id=$sid AND id NOT IN (
+                SELECT id FROM server_credential_history WHERE server_id=$sid ORDER BY archived_at DESC LIMIT 15
+            )
+            """;
+        prune.Parameters.AddWithValue("$sid", prev.View.Id);
+        prune.ExecuteNonQuery();
+    }
+
+    public List<ServerCredentialHistoryView> ListServerCredentialHistory(string serverId)
+    {
+        var server = Get(serverId);
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = """
+            SELECT id,server_id,server_name,auth_type,shared_key_id,shared_key_name,reason,archived_at
+            FROM server_credential_history
+            WHERE server_id=$sid
+            ORDER BY archived_at DESC LIMIT 15
+            """;
+        cmd.Parameters.AddWithValue("$sid", server.View.Id);
+        using var r = cmd.ExecuteReader();
+        var list = new List<ServerCredentialHistoryView>();
+        while (r.Read())
+        {
+            var authType = r.GetString(3);
+            var skid = r.GetString(4);
+            var skname = r.GetString(5);
+            var summary = authType == "password"
+                ? "SSH 密码认证"
+                : !string.IsNullOrEmpty(skid)
+                    ? $"共享密钥：{(string.IsNullOrEmpty(skname) ? skid : skname)}"
+                    : "服务器独立私钥";
+            list.Add(new(r.GetString(0), r.GetString(1), r.GetString(2), authType, skid, skname, summary, r.GetString(6), r.GetString(7)));
+        }
+        return list;
+    }
+
+    public ServerView RestoreServerCredentialHistory(string serverId, string historyId)
+    {
+        var current = Get(serverId);
+        using var c = Open();
+        string authType, sharedKeyId, sharedKeyName, encCred;
+        using (var sel = c.CreateCommand())
+        {
+            sel.CommandText = "SELECT auth_type,shared_key_id,shared_key_name,credential FROM server_credential_history WHERE id=$hid AND server_id=$sid";
+            sel.Parameters.AddWithValue("$hid", historyId);
+            sel.Parameters.AddWithValue("$sid", current.View.Id);
+            using var r = sel.ExecuteReader();
+            if (!r.Read()) throw new ArgumentException("找不到指定的历史凭证记录。");
+            authType = r.GetString(0);
+            sharedKeyId = r.GetString(1);
+            sharedKeyName = r.GetString(2);
+            encCred = r.GetString(3);
+        }
+
+        var restoredCred = Decrypt(encCred);
+        var effectiveSharedKeyId = sharedKeyId;
+        var effectiveCred = new Credential(restoredCred.Password, restoredCred.PrivateKey, restoredCred.Passphrase, current.Credential.ProxyUrl ?? restoredCred.ProxyUrl);
+
+        if (authType == "privateKey" && !string.IsNullOrEmpty(sharedKeyId))
+        {
+            // Ensure referenced shared key still exists; if deleted, recover private key material from shared_key_history as inline privateKey
+            using var chk = c.CreateCommand();
+            chk.CommandText = "SELECT COUNT(*) FROM shared_keys WHERE id=$id";
+            chk.Parameters.AddWithValue("$id", sharedKeyId);
+            if ((long)chk.ExecuteScalar()! == 0)
+            {
+                using var hsel = c.CreateCommand();
+                hsel.CommandText = "SELECT credential FROM shared_key_history WHERE original_key_id=$id ORDER BY archived_at DESC LIMIT 1";
+                hsel.Parameters.AddWithValue("$id", sharedKeyId);
+                if (hsel.ExecuteScalar() is string histEnc)
+                {
+                    var hk = Decrypt(histEnc);
+                    effectiveSharedKeyId = "";
+                    effectiveCred = new Credential(null, hk.PrivateKey, hk.Passphrase, current.Credential.ProxyUrl);
+                }
+                else
+                {
+                    throw new ArgumentException("原关联的共享密钥已不存在且无历史归档，无法恢复。");
+                }
+            }
+        }
+
+        ArchiveServerCredential(c, current, "before_restore");
+        var updated = DateTimeOffset.UtcNow.ToString("O");
+        using (var upd = c.CreateCommand())
+        {
+            upd.CommandText = "UPDATE servers SET auth_type=$auth, shared_key_id=$skid, credential=$cred, updated_at=$at WHERE id=$id";
+            upd.Parameters.AddWithValue("$auth", authType);
+            upd.Parameters.AddWithValue("$skid", effectiveSharedKeyId);
+            upd.Parameters.AddWithValue("$cred", Encrypt(effectiveCred));
+            upd.Parameters.AddWithValue("$at", updated);
+            upd.Parameters.AddWithValue("$id", current.View.Id);
+            upd.ExecuteNonQuery();
+        }
+        var desc = authType == "password" ? "SSH 密码认证" : (!string.IsNullOrEmpty(sharedKeyName) ? $"共享密钥 {sharedKeyName}" : "独立私钥");
+        Audit("web", current.View.Name, "server.restore_credential", "success", $"已回滚至历史凭证：{desc}", alwaysRecordDetail: true);
+        ServerChanged?.Invoke(current.View.Id);
+        return Get(current.View.Id).View;
     }
 
     private void ValidateJumpChain(string serverId, string jumpServerId)
@@ -475,7 +633,7 @@ public sealed class ServerStore(AppOptions options)
             switch (category.Trim().ToLowerInvariant())
             {
                 case "keys":
-                    clauses.Add("(action LIKE 'key.%' OR action LIKE 'mcp_token.%' OR action LIKE 'direct.%' OR action = 'server.bind_key')");
+                    clauses.Add("(action LIKE 'key.%' OR action LIKE 'mcp_token.%' OR action LIKE 'direct.%' OR action = 'server.bind_key' OR action = 'server.restore_credential')");
                     break;
                 case "mcp":
                     clauses.Add("(actor LIKE 'mcp:%' OR action LIKE 'mcp.%')");
@@ -653,6 +811,8 @@ public sealed class ServerStore(AppOptions options)
         ListSharedKeys().FirstOrDefault(k => string.Equals(k.Id, id, StringComparison.OrdinalIgnoreCase))
         ?? throw new ArgumentException("找不到指定的共享私钥。");
 
+    internal Credential GetSharedKeyCredential(string id) => GetSharedKey(id);
+
     private Credential GetSharedKey(string id)
     {
         using var c = Open(); using var cmd = c.CreateCommand(); cmd.CommandText = "SELECT credential FROM shared_keys WHERE id=$id"; cmd.Parameters.AddWithValue("$id", id);
@@ -685,6 +845,7 @@ public sealed class ServerStore(AppOptions options)
         var action = generated ? "key.generate" : "key.import";
         var detail = $"{(generated ? "在线生成密钥" : "导入私钥")}：{name} · 算法：{meta.Algorithm} · 指纹：{meta.Fingerprint}{(meta.HasPassphrase ? " · 含口令" : "")}";
         Audit("web", "-", action, "success", detail, alwaysRecordDetail: true);
+        SafeWriteAutoKeyBackup();
         return new(id, name, meta.Algorithm, meta.Fingerprint, meta.PublicKey, meta.HasPassphrase, notes, now, now, []);
     }
 
@@ -710,6 +871,7 @@ public sealed class ServerStore(AppOptions options)
             if (input.PrivateKey!.Length > 65536 || (input.Passphrase?.Length ?? 0) > 4096) throw new ArgumentException("私钥或口令过长。");
             var meta = InspectPrivateKey(input.PrivateKey, input.Passphrase, name);
             rotatedMeta = meta;
+            ArchiveSharedKey(c, existing.Id, "rotated");
             cmd.CommandText = "UPDATE shared_keys SET name=$name,credential=$cred,algorithm=$alg,fingerprint=$fp,public_key=$pub,has_passphrase=$hp,notes=$notes,updated_at=$at WHERE id=$id";
             cmd.Parameters.AddWithValue("$cred", Encrypt(new Credential(null, input.PrivateKey, input.Passphrase)));
             cmd.Parameters.AddWithValue("$alg", meta.Algorithm);
@@ -728,9 +890,10 @@ public sealed class ServerStore(AppOptions options)
         try { cmd.ExecuteNonQuery(); } catch (SqliteException e) when (e.SqliteErrorCode == 19) { throw new ArgumentException("密钥名称已存在。"); }
         if (rotating) ServerChanged?.Invoke(existing.Id);
         var detail = rotating && rotatedMeta is not null
-            ? $"轮换密钥：{name} · 新算法：{rotatedMeta.Algorithm} · 新指纹：{rotatedMeta.Fingerprint}（原指纹：{existing.Fingerprint}）"
+            ? $"轮换密钥：{name} · 新算法：{rotatedMeta.Algorithm} · 新指纹：{rotatedMeta.Fingerprint}（原指纹：{existing.Fingerprint}，旧密钥已自动归档至历史）"
             : $"更新密钥：{name} · 算法：{existing.Algorithm} · 指纹：{existing.Fingerprint}";
         Audit("web", "-", rotating ? "key.rotate" : "key.update", "success", detail, alwaysRecordDetail: true);
+        if (rotating) SafeWriteAutoKeyBackup();
         return GetSharedKeySummary(existing.Id);
     }
 
@@ -761,9 +924,640 @@ public sealed class ServerStore(AppOptions options)
                 throw new ArgumentException($"该密钥正被服务器（{sample}）使用，请先更换这些服务器的认证方式后再删除。");
             }
         }
+        ArchiveSharedKey(c, id, "deleted");
         using var cmd = c.CreateCommand(); cmd.CommandText = "DELETE FROM shared_keys WHERE id=$id"; cmd.Parameters.AddWithValue("$id", id);
         if (cmd.ExecuteNonQuery() == 0) throw new ArgumentException("找不到指定的共享私钥。");
-        Audit("web", "-", "key.delete", "success", $"删除密钥：{keyName} · 算法：{keyAlg} · 指纹：{keyFp}", alwaysRecordDetail: true);
+        Audit("web", "-", "key.delete", "success", $"删除密钥：{keyName} · 算法：{keyAlg} · 指纹：{keyFp}（已自动归档至历史密钥）", alwaysRecordDetail: true);
+        SafeWriteAutoKeyBackup();
+    }
+
+    private static void ArchiveSharedKey(SqliteConnection c, string keyId, string reason, SqliteTransaction? tx = null)
+    {
+        string name = "", cred = "", alg = "", fp = "", pub = "", notes = "";
+        int hp = 0;
+        using (var sel = c.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT name,credential,algorithm,fingerprint,public_key,has_passphrase,notes FROM shared_keys WHERE id=$id";
+            sel.Parameters.AddWithValue("$id", keyId);
+            using var r = sel.ExecuteReader();
+            if (!r.Read()) return;
+            name = r.GetString(0);
+            cred = r.GetString(1);
+            alg = r.GetString(2);
+            fp = r.GetString(3);
+            pub = r.GetString(4);
+            hp = r.GetInt32(5);
+            notes = r.GetString(6);
+        }
+        using var ins = c.CreateCommand();
+        ins.Transaction = tx;
+        ins.CommandText = """
+            INSERT INTO shared_key_history(id,original_key_id,name,credential,algorithm,fingerprint,public_key,has_passphrase,notes,reason,archived_at)
+            VALUES($id,$orig,$name,$cred,$alg,$fp,$pub,$hp,$notes,$reason,$at)
+            """;
+        ins.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
+        ins.Parameters.AddWithValue("$orig", keyId);
+        ins.Parameters.AddWithValue("$name", name);
+        ins.Parameters.AddWithValue("$cred", cred);
+        ins.Parameters.AddWithValue("$alg", alg);
+        ins.Parameters.AddWithValue("$fp", fp);
+        ins.Parameters.AddWithValue("$pub", pub);
+        ins.Parameters.AddWithValue("$hp", hp);
+        ins.Parameters.AddWithValue("$notes", notes);
+        ins.Parameters.AddWithValue("$reason", reason);
+        ins.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
+        ins.ExecuteNonQuery();
+    }
+
+    public List<SharedKeyHistoryView> ListSharedKeyHistory()
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id,original_key_id,name,algorithm,fingerprint,public_key,has_passphrase,notes,reason,archived_at FROM shared_key_history ORDER BY archived_at DESC LIMIT 200";
+        using var r = cmd.ExecuteReader();
+        var list = new List<SharedKeyHistoryView>();
+        while (r.Read())
+        {
+            list.Add(new(
+                r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3),
+                r.GetString(4), r.GetString(5), r.GetInt32(6) != 0, r.GetString(7),
+                r.GetString(8), r.GetString(9)));
+        }
+        return list;
+    }
+
+    public SharedKeySummary RestoreSharedKeyFromHistory(string historyId, string? newName = null)
+    {
+        using var c = Open();
+        string origName, encCred, alg, fp, pub, notes;
+        int hp;
+        using (var sel = c.CreateCommand())
+        {
+            sel.CommandText = "SELECT name,credential,algorithm,fingerprint,public_key,has_passphrase,notes FROM shared_key_history WHERE id=$id";
+            sel.Parameters.AddWithValue("$id", historyId);
+            using var r = sel.ExecuteReader();
+            if (!r.Read()) throw new ArgumentException("找不到指定的历史密钥记录。");
+            origName = r.GetString(0);
+            encCred = r.GetString(1);
+            alg = r.GetString(2);
+            fp = r.GetString(3);
+            pub = r.GetString(4);
+            hp = r.GetInt32(5);
+            notes = r.GetString(6);
+        }
+
+        // Validate credential is still decryptable
+        _ = Decrypt(encCred);
+
+        var baseName = string.IsNullOrWhiteSpace(newName) ? origName : Required(newName, "密钥名称", 80);
+        var finalName = baseName;
+        var exists = false;
+        using (var chk = c.CreateCommand())
+        {
+            chk.CommandText = "SELECT COUNT(*) FROM shared_keys WHERE name=$name COLLATE NOCASE";
+            chk.Parameters.AddWithValue("$name", finalName);
+            exists = (long)chk.ExecuteScalar()! > 0;
+        }
+        if (exists)
+        {
+            var stamp = DateTimeOffset.UtcNow.ToString("MMddHHmmss");
+            var prefix = baseName.Length > 62 ? baseName[..62] : baseName;
+            finalName = $"{prefix}-恢复-{stamp}";
+        }
+
+        var id = Guid.NewGuid().ToString("N");
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        using (var ins = c.CreateCommand())
+        {
+            ins.CommandText = "INSERT INTO shared_keys(id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at) VALUES($id,$name,$cred,$created,$alg,$fp,$pub,$hp,$notes,$updated)";
+            ins.Parameters.AddWithValue("$id", id);
+            ins.Parameters.AddWithValue("$name", finalName);
+            ins.Parameters.AddWithValue("$cred", encCred);
+            ins.Parameters.AddWithValue("$created", now);
+            ins.Parameters.AddWithValue("$alg", alg);
+            ins.Parameters.AddWithValue("$fp", fp);
+            ins.Parameters.AddWithValue("$pub", pub);
+            ins.Parameters.AddWithValue("$hp", hp);
+            ins.Parameters.AddWithValue("$notes", notes);
+            ins.Parameters.AddWithValue("$updated", now);
+            ins.ExecuteNonQuery();
+        }
+        Audit("web", "-", "key.restore", "success", $"从历史密钥恢复：{finalName}（原名：{origName} · 算法：{alg} · 指纹：{fp}）", alwaysRecordDetail: true);
+        SafeWriteAutoKeyBackup();
+        return GetSharedKeySummary(id);
+    }
+
+    public void DeleteSharedKeyHistory(string historyId)
+    {
+        using var c = Open();
+        string name = "", alg = "", fp = "";
+        using (var sel = c.CreateCommand())
+        {
+            sel.CommandText = "SELECT name,algorithm,fingerprint FROM shared_key_history WHERE id=$id";
+            sel.Parameters.AddWithValue("$id", historyId);
+            using var r = sel.ExecuteReader();
+            if (!r.Read()) throw new ArgumentException("找不到指定的历史密钥记录。");
+            name = r.GetString(0);
+            alg = r.GetString(1);
+            fp = r.GetString(2);
+        }
+        using var del = c.CreateCommand();
+        del.CommandText = "DELETE FROM shared_key_history WHERE id=$id";
+        del.Parameters.AddWithValue("$id", historyId);
+        del.ExecuteNonQuery();
+        Audit("web", "-", "key.history_delete", "success", $"永久清理历史密钥：{name} · 算法：{alg} · 指纹：{fp}", alwaysRecordDetail: true);
+        SafeWriteAutoKeyBackup();
+    }
+
+    private void EnsureInitialKeyBackup()
+    {
+        try
+        {
+            var status = GetKeyBackupStatus();
+            if (status.AutoBackupCount == 0 && (status.ActiveKeyCount > 0 || status.HistoryKeyCount > 0))
+                WriteAutoKeyBackup();
+        }
+        catch { /* Non-fatal on startup */ }
+    }
+
+    private void SafeWriteAutoKeyBackup()
+    {
+        try { WriteAutoKeyBackup(); }
+        catch { /* Avoid failing key mutations if backup dir temporarily unavailable */ }
+    }
+
+    private byte[] DeriveAutoBackupKey() =>
+        HMACSHA256.HashData(options.EncryptionKey, Encoding.UTF8.GetBytes("ServerPilot-key-autobackup-v1"));
+
+    private KeyVaultBackupBundle BuildKeyVaultBundle(List<string>? keyIds = null, bool includeHistory = true)
+    {
+        var filterSet = keyIds is { Count: > 0 }
+            ? keyIds.Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
+
+        var keys = new List<BackupSharedKeyRecord>();
+        var history = new List<BackupKeyHistoryRecord>();
+        using var c = Open();
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at FROM shared_keys ORDER BY name";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var id = r.GetString(0);
+                var name = r.GetString(1);
+                if (filterSet is not null && !filterSet.Contains(id) && !filterSet.Contains(name)) continue;
+                keys.Add(new(id, name, Decrypt(r.GetString(2)), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetInt32(7) != 0, r.GetString(8), r.GetString(9)));
+            }
+        }
+        if (includeHistory)
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT id,original_key_id,name,algorithm,fingerprint,public_key,has_passphrase,notes,credential,reason,archived_at FROM shared_key_history ORDER BY archived_at DESC";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var origId = r.GetString(1);
+                var name = r.GetString(2);
+                if (filterSet is not null && !filterSet.Contains(origId) && !filterSet.Contains(name)) continue;
+                history.Add(new(r.GetString(0), origId, name, r.GetString(3), r.GetString(4), r.GetString(5), r.GetInt32(6) != 0, r.GetString(7), Decrypt(r.GetString(8)), r.GetString(9), r.GetString(10)));
+            }
+        }
+        return new KeyVaultBackupBundle(1, DateTimeOffset.UtcNow.ToString("O"), keys, history);
+    }
+
+    public void WriteAutoKeyBackup()
+    {
+        lock (_keyBackupLock)
+        {
+            var bundle = BuildKeyVaultBundle(null, includeHistory: true);
+            if (bundle.Keys.Count == 0 && bundle.History.Count == 0) return;
+
+            Directory.CreateDirectory(KeyBackupDirectory);
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(KeyBackupDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+                catch { }
+            }
+
+            var plain = JsonSerializer.SerializeToUtf8Bytes(bundle, StorageJsonContext.Default.KeyVaultBackupBundle);
+            var nonce = RandomNumberGenerator.GetBytes(12);
+            var tag = new byte[16];
+            var cipher = new byte[plain.Length];
+            var key = DeriveAutoBackupKey();
+            try
+            {
+                using var aes = new AesGcm(key, 16);
+                aes.Encrypt(nonce, plain, cipher, tag);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plain);
+                CryptographicOperations.ZeroMemory(key);
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var env = new BackupEnvelope(2, now.ToString("O"), "auto-master-key-v1", Convert.ToBase64String(nonce), Convert.ToBase64String(tag), Convert.ToBase64String(cipher));
+            var json = JsonSerializer.SerializeToUtf8Bytes(env, StorageJsonContext.Default.BackupEnvelope);
+
+            var fileName = $"keys-auto-{now:yyyyMMdd-HHmmss-fff}.spkeys.enc";
+            var finalPath = Path.Combine(KeyBackupDirectory, fileName);
+            var tempPath = finalPath + ".tmp";
+            File.WriteAllBytes(tempPath, json);
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(tempPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+                catch { }
+            }
+            File.Move(tempPath, finalPath, overwrite: true);
+
+            // Retain latest 30 automatic encrypted snapshots
+            var files = Directory.GetFiles(KeyBackupDirectory, "keys-auto-*.spkeys.enc")
+                .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            for (var i = 30; i < files.Count; i++)
+            {
+                try { File.Delete(files[i]); } catch { }
+            }
+        }
+    }
+
+    public KeyBackupStatusView GetKeyBackupStatus()
+    {
+        var activeCount = 0;
+        var historyCount = 0;
+        using (var c = Open())
+        {
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT COUNT(*) FROM shared_keys";
+                activeCount = Convert.ToInt32(cmd.ExecuteScalar());
+            }
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT COUNT(*) FROM shared_key_history";
+                historyCount = Convert.ToInt32(cmd.ExecuteScalar());
+            }
+        }
+
+        int backupCount = 0;
+        string? latestAt = null;
+        if (Directory.Exists(KeyBackupDirectory))
+        {
+            var files = Directory.GetFiles(KeyBackupDirectory, "keys-auto-*.spkeys.enc")
+                .Select(p => new FileInfo(p))
+                .OrderByDescending(fi => fi.LastWriteTimeUtc)
+                .ToList();
+            backupCount = files.Count;
+            if (files.Count > 0)
+                latestAt = new DateTimeOffset(files[0].LastWriteTimeUtc, TimeSpan.Zero).ToString("O");
+        }
+        return new KeyBackupStatusView(backupCount, latestAt, "data/key-backups", activeCount, historyCount);
+    }
+
+    private static byte[] EncryptOpenSslAes256Cbc(byte[] plain, string passphrase)
+    {
+        var salt = RandomNumberGenerator.GetBytes(8);
+        var keyAndIv = Rfc2898DeriveBytes.Pbkdf2(Encoding.UTF8.GetBytes(passphrase), salt, 200_000, HashAlgorithmName.SHA256, 48);
+        try
+        {
+            using var aes = Aes.Create();
+            aes.KeySize = 256;
+            aes.Mode = CipherMode.CBC;
+            aes.Padding = PaddingMode.PKCS7;
+            aes.Key = keyAndIv[..32];
+            aes.IV = keyAndIv[32..48];
+            using var ms = new MemoryStream();
+            ms.Write("Salted__"u8);
+            ms.Write(salt);
+            using (var cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write, leaveOpen: true))
+                cs.Write(plain, 0, plain.Length);
+            return ms.ToArray();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyAndIv);
+        }
+    }
+
+    private static string SanitizeArchiveFileName(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (var ch in name.Trim())
+        {
+            if (char.IsLetterOrDigit(ch) || ch is '-' or '_' or '.') sb.Append(ch);
+            else if (ch > 127 && !char.IsControl(ch) && ch is not ('/' or '\\')) sb.Append(ch);
+            else sb.Append('_');
+        }
+        var res = sb.ToString().Trim('.', '_', '-');
+        if (string.IsNullOrWhiteSpace(res)) res = "ssh-key";
+        return res.Length > 64 ? res[..64] : res;
+    }
+
+    public byte[] ExportKeysZip(string passphrase, List<string>? keyIds, bool includeHistory)
+    {
+        if (string.IsNullOrWhiteSpace(passphrase) || passphrase.Length is < 8 or > 1024)
+            throw new ArgumentException("导出加密口令长度应在 8–1024 个字符之间。");
+
+        var bundle = BuildKeyVaultBundle(keyIds, includeHistory);
+        if (bundle.Keys.Count == 0 && bundle.History.Count == 0)
+            throw new ArgumentException("没有可导出的 SSH 密钥。");
+
+        var boundMap = ListSharedKeys().ToDictionary(k => k.Id, k => k.ServerNames, StringComparer.OrdinalIgnoreCase);
+
+        // 1. Encrypt vault.spkeys.enc using AES-256-GCM + PBKDF2-SHA256 (150k)
+        var vaultPlain = JsonSerializer.SerializeToUtf8Bytes(bundle, StorageJsonContext.Default.KeyVaultBackupBundle);
+        var vaultSalt = RandomNumberGenerator.GetBytes(16);
+        var vaultNonce = RandomNumberGenerator.GetBytes(12);
+        var vaultTag = new byte[16];
+        var vaultCipher = new byte[vaultPlain.Length];
+        var vaultKey = DeriveBackupKey(passphrase, vaultSalt);
+        try
+        {
+            using var aes = new AesGcm(vaultKey, 16);
+            aes.Encrypt(vaultNonce, vaultPlain, vaultCipher, vaultTag);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(vaultPlain);
+            CryptographicOperations.ZeroMemory(vaultKey);
+        }
+        var vaultEnvelope = new BackupEnvelope(1, bundle.ExportedAt, Convert.ToBase64String(vaultSalt), Convert.ToBase64String(vaultNonce), Convert.ToBase64String(vaultTag), Convert.ToBase64String(vaultCipher));
+        var vaultBytes = JsonSerializer.SerializeToUtf8Bytes(vaultEnvelope, StorageJsonContext.Default.BackupEnvelope);
+
+        using var zipMs = new MemoryStream();
+        var manifestItems = new List<KeyVaultManifestItem>();
+        var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        string UniqueBase(string folder, string rawName)
+        {
+            var baseName = SanitizeArchiveFileName(rawName);
+            var candidate = $"{folder}/{baseName}";
+            var seq = 2;
+            while (!usedPaths.Add(candidate))
+            {
+                candidate = $"{folder}/{baseName}-{seq++}";
+            }
+            return candidate;
+        }
+
+        using (var archive = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true, Encoding.UTF8))
+        {
+            static void WriteEntry(ZipArchive z, string entryName, byte[] data)
+            {
+                var e = z.CreateEntry(entryName, CompressionLevel.Optimal);
+                using var s = e.Open();
+                s.Write(data, 0, data.Length);
+            }
+
+            WriteEntry(archive, "vault.spkeys.enc", vaultBytes);
+
+            foreach (var k in bundle.Keys)
+            {
+                var stem = UniqueBase("keys", k.Name);
+                var pubPath = stem + ".pub";
+                var keyEncPath = stem + ".key.enc";
+                WriteEntry(archive, pubPath, Encoding.UTF8.GetBytes((k.PublicKey ?? "").Trim() + "\n"));
+                var pkBytes = Encoding.UTF8.GetBytes(k.Credential.PrivateKey ?? "");
+                try { WriteEntry(archive, keyEncPath, EncryptOpenSslAes256Cbc(pkBytes, passphrase)); }
+                finally { CryptographicOperations.ZeroMemory(pkBytes); }
+                if (!string.IsNullOrEmpty(k.Credential.Passphrase))
+                {
+                    var ppBytes = Encoding.UTF8.GetBytes(k.Credential.Passphrase);
+                    try { WriteEntry(archive, stem + ".passphrase.enc", EncryptOpenSslAes256Cbc(ppBytes, passphrase)); }
+                    finally { CryptographicOperations.ZeroMemory(ppBytes); }
+                }
+                manifestItems.Add(new(k.Name, k.Algorithm, k.Fingerprint, pubPath, keyEncPath, k.HasPassphrase, false, "", boundMap.GetValueOrDefault(k.Id) ?? []));
+            }
+
+            foreach (var h in bundle.History)
+            {
+                var stamp = DateTimeOffset.TryParse(h.ArchivedAt, out var dt) ? dt.UtcDateTime.ToString("yyyyMMdd-HHmmss") : "archive";
+                var stem = UniqueBase("history", $"{h.Name}-{stamp}");
+                var pubPath = stem + ".pub";
+                var keyEncPath = stem + ".key.enc";
+                WriteEntry(archive, pubPath, Encoding.UTF8.GetBytes((h.PublicKey ?? "").Trim() + "\n"));
+                var pkBytes = Encoding.UTF8.GetBytes(h.Credential.PrivateKey ?? "");
+                try { WriteEntry(archive, keyEncPath, EncryptOpenSslAes256Cbc(pkBytes, passphrase)); }
+                finally { CryptographicOperations.ZeroMemory(pkBytes); }
+                if (!string.IsNullOrEmpty(h.Credential.Passphrase))
+                {
+                    var ppBytes = Encoding.UTF8.GetBytes(h.Credential.Passphrase);
+                    try { WriteEntry(archive, stem + ".passphrase.enc", EncryptOpenSslAes256Cbc(ppBytes, passphrase)); }
+                    finally { CryptographicOperations.ZeroMemory(ppBytes); }
+                }
+                manifestItems.Add(new(h.Name, h.Algorithm, h.Fingerprint, pubPath, keyEncPath, h.HasPassphrase, true, h.ArchivedAt, []));
+            }
+
+            var manifest = new KeyVaultManifest(1, bundle.ExportedAt, "AES-256-CBC (OpenSSL Salted__) + AES-256-GCM (vault.spkeys.enc)", "PBKDF2-HMAC-SHA256", 200_000, manifestItems);
+            WriteEntry(archive, "MANIFEST.json", JsonSerializer.SerializeToUtf8Bytes(manifest, StorageJsonContext.Default.KeyVaultManifest));
+
+            var readme = $"""
+                ServerPilot SSH 密钥加密备份包
+                ============================================
+                导出时间 (UTC): {bundle.ExportedAt}
+                活跃密钥数量: {bundle.Keys.Count}
+                历史归档密钥数量: {bundle.History.Count}
+
+                ⚠️ 安全提示：本压缩包中不包含任何明文私钥或口令！
+                所有私钥均已使用您设置的加密口令加密存储。
+
+                【方式一：在 ServerPilot 网页端一键恢复（推荐）】
+                1. 打开 ServerPilot「SSH 密钥管理」页面；
+                2. 点击「从加密备份恢复」，直接上传本 .zip 文件（或解压出的 vault.spkeys.enc）；
+                3. 输入导出时设置的加密口令即可恢复全部密钥及历史记录。
+
+                【方式二：脱离 ServerPilot 离线恢复单把私钥（OpenSSL）】
+                本压缩包的 keys/ 和 history/ 目录中，每把密钥均提供标准 OpenSSL 加密格式（.key.enc）：
+                Linux / macOS / Git Bash 执行：
+
+                  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+                    -in keys/<密钥名>.key.enc \
+                    -out <密钥名>.key
+                  chmod 600 <密钥名>.key
+
+                若该私钥本身带有私钥口令，对应同名的 .passphrase.enc 可用同一条 openssl 命令解密。
+                """;
+            WriteEntry(archive, "README.txt", Encoding.UTF8.GetBytes(readme));
+        }
+
+        Audit("web", "-", "key.export_zip", "success", $"批量加密导出密钥压缩包 · 活跃 {bundle.Keys.Count} 把 · 历史 {bundle.History.Count} 把", alwaysRecordDetail: true);
+        return zipMs.ToArray();
+    }
+
+    public KeyRestoreResult ImportKeysArchive(string passphrase, byte[] archiveBytes, bool overwriteExisting)
+    {
+        if (archiveBytes is null || archiveBytes.Length < 16 || archiveBytes.Length > 16 * 1024 * 1024)
+            throw new ArgumentException("备份文件为空、格式无效或超过 16 MiB。");
+
+        string envelopeJson;
+        if (archiveBytes.Length >= 4 && archiveBytes[0] == 0x50 && archiveBytes[1] == 0x4B)
+        {
+            using var ms = new MemoryStream(archiveBytes, writable: false);
+            using var zip = new ZipArchive(ms, ZipArchiveMode.Read);
+            var entry = zip.GetEntry("vault.spkeys.enc")
+                ?? zip.Entries.FirstOrDefault(e => e.Name.Equals("vault.spkeys.enc", StringComparison.OrdinalIgnoreCase))
+                ?? throw new ArgumentException("压缩包中未找到 vault.spkeys.enc 加密密钥库文件。");
+            if (entry.Length > 10 * 1024 * 1024)
+                throw new ArgumentException("压缩包内的密钥库文件超过 10 MiB 限制。");
+            using var es = entry.Open();
+            using var outMs = new MemoryStream();
+            var buf = new byte[8192];
+            int n;
+            while ((n = es.Read(buf, 0, buf.Length)) > 0)
+            {
+                if (outMs.Length + n > 10 * 1024 * 1024)
+                    throw new ArgumentException("压缩包内的密钥库文件超过 10 MiB 限制。");
+                outMs.Write(buf, 0, n);
+            }
+            envelopeJson = Encoding.UTF8.GetString(outMs.ToArray());
+        }
+        else
+        {
+            envelopeJson = Encoding.UTF8.GetString(archiveBytes);
+        }
+
+        BackupEnvelope envelope;
+        try { envelope = JsonSerializer.Deserialize(envelopeJson, StorageJsonContext.Default.BackupEnvelope) ?? throw new ArgumentException("密钥备份文件格式无效。"); }
+        catch { throw new ArgumentException("密钥备份文件 JSON 格式无效。"); }
+
+        byte[] nonce, tag, cipher;
+        try
+        {
+            nonce = Convert.FromBase64String(envelope.Nonce);
+            tag = Convert.FromBase64String(envelope.Tag);
+            cipher = Convert.FromBase64String(envelope.Ciphertext);
+        }
+        catch { throw new ArgumentException("密钥备份文件数据损坏。"); }
+
+        byte[] derivedKey;
+        if (envelope.Version == 1)
+        {
+            if (string.IsNullOrWhiteSpace(passphrase))
+                throw new ArgumentException("请输入导出时设置的加密口令。");
+            byte[] salt;
+            try { salt = Convert.FromBase64String(envelope.Salt); }
+            catch { throw new ArgumentException("密钥备份文件盐值损坏。"); }
+            derivedKey = DeriveBackupKey(passphrase, salt);
+        }
+        else if (envelope.Version == 2 && string.Equals(envelope.Salt, "auto-master-key-v1", StringComparison.Ordinal))
+        {
+            derivedKey = DeriveAutoBackupKey();
+        }
+        else
+        {
+            throw new ArgumentException("不支持的密钥备份版本。");
+        }
+
+        var plain = new byte[cipher.Length];
+        KeyVaultBackupBundle bundle;
+        try
+        {
+            using var aes = new AesGcm(derivedKey, 16);
+            aes.Decrypt(nonce, cipher, tag, plain);
+            bundle = JsonSerializer.Deserialize(plain, StorageJsonContext.Default.KeyVaultBackupBundle) ?? throw new ArgumentException("密钥备份内容无效。");
+        }
+        catch (CryptographicException)
+        {
+            throw new ArgumentException(envelope.Version == 2
+                ? "无法使用当前实例主密钥解密此自动备份文件，请确认 SERVERPILOT_ENCRYPTION_KEY 未变更。"
+                : "加密口令不正确或备份文件已损坏。");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            CryptographicOperations.ZeroMemory(derivedKey);
+        }
+
+        int keysImported = 0, keysSkipped = 0, historyImported = 0;
+        var changedIds = new List<string>();
+        using var c = Open();
+        using var tx = c.BeginTransaction();
+
+        foreach (var k in bundle.Keys)
+        {
+            string? existingId = null;
+            using (var chk = c.CreateCommand())
+            {
+                chk.Transaction = tx;
+                chk.CommandText = "SELECT id FROM shared_keys WHERE id=$id OR name=$name COLLATE NOCASE LIMIT 1";
+                chk.Parameters.AddWithValue("$id", k.Id);
+                chk.Parameters.AddWithValue("$name", k.Name);
+                existingId = chk.ExecuteScalar() as string;
+            }
+            if (existingId is not null && !overwriteExisting)
+            {
+                keysSkipped++;
+                continue;
+            }
+            if (existingId is not null)
+            {
+                ArchiveSharedKey(c, existingId, "replaced_by_import", tx);
+                using var upd = c.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE shared_keys SET name=$name,credential=$cred,algorithm=$alg,fingerprint=$fp,public_key=$pub,has_passphrase=$hp,notes=$notes,updated_at=$upd WHERE id=$id";
+                upd.Parameters.AddWithValue("$id", existingId);
+                upd.Parameters.AddWithValue("$name", k.Name);
+                upd.Parameters.AddWithValue("$cred", Encrypt(k.Credential));
+                upd.Parameters.AddWithValue("$alg", k.Algorithm ?? "");
+                upd.Parameters.AddWithValue("$fp", k.Fingerprint ?? "");
+                upd.Parameters.AddWithValue("$pub", k.PublicKey ?? "");
+                upd.Parameters.AddWithValue("$hp", k.HasPassphrase ? 1 : 0);
+                upd.Parameters.AddWithValue("$notes", k.Notes ?? "");
+                upd.Parameters.AddWithValue("$upd", string.IsNullOrEmpty(k.UpdatedAt) ? k.CreatedAt : k.UpdatedAt);
+                upd.ExecuteNonQuery();
+                changedIds.Add(existingId);
+                keysImported++;
+            }
+            else
+            {
+                using var ins = c.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText = "INSERT INTO shared_keys(id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at) VALUES($id,$name,$cred,$at,$alg,$fp,$pub,$hp,$notes,$upd)";
+                ins.Parameters.AddWithValue("$id", k.Id);
+                ins.Parameters.AddWithValue("$name", k.Name);
+                ins.Parameters.AddWithValue("$cred", Encrypt(k.Credential));
+                ins.Parameters.AddWithValue("$at", k.CreatedAt);
+                ins.Parameters.AddWithValue("$alg", k.Algorithm ?? "");
+                ins.Parameters.AddWithValue("$fp", k.Fingerprint ?? "");
+                ins.Parameters.AddWithValue("$pub", k.PublicKey ?? "");
+                ins.Parameters.AddWithValue("$hp", k.HasPassphrase ? 1 : 0);
+                ins.Parameters.AddWithValue("$notes", k.Notes ?? "");
+                ins.Parameters.AddWithValue("$upd", string.IsNullOrEmpty(k.UpdatedAt) ? k.CreatedAt : k.UpdatedAt);
+                ins.ExecuteNonQuery();
+                changedIds.Add(k.Id);
+                keysImported++;
+            }
+        }
+
+        foreach (var h in bundle.History)
+        {
+            using var ins = c.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT OR IGNORE INTO shared_key_history(id,original_key_id,name,credential,algorithm,fingerprint,public_key,has_passphrase,notes,reason,archived_at)
+                VALUES($id,$orig,$name,$cred,$alg,$fp,$pub,$hp,$notes,$reason,$at)
+                """;
+            ins.Parameters.AddWithValue("$id", h.Id);
+            ins.Parameters.AddWithValue("$orig", h.OriginalKeyId);
+            ins.Parameters.AddWithValue("$name", h.Name);
+            ins.Parameters.AddWithValue("$cred", Encrypt(h.Credential));
+            ins.Parameters.AddWithValue("$alg", h.Algorithm ?? "");
+            ins.Parameters.AddWithValue("$fp", h.Fingerprint ?? "");
+            ins.Parameters.AddWithValue("$pub", h.PublicKey ?? "");
+            ins.Parameters.AddWithValue("$hp", h.HasPassphrase ? 1 : 0);
+            ins.Parameters.AddWithValue("$notes", h.Notes ?? "");
+            ins.Parameters.AddWithValue("$reason", h.Reason ?? "imported");
+            ins.Parameters.AddWithValue("$at", h.ArchivedAt);
+            historyImported += ins.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+        foreach (var cid in changedIds) ServerChanged?.Invoke(cid);
+        Audit("web", "-", "key.import_backup", "success", $"从加密备份恢复密钥 · 恢复活跃 {keysImported} 把 · 跳过 {keysSkipped} 把 · 恢复历史 {historyImported} 条", alwaysRecordDetail: true);
+        SafeWriteAutoKeyBackup();
+        return new KeyRestoreResult(keysImported, keysSkipped, historyImported);
     }
 
     // --- MCP Tokens ---
@@ -1646,6 +2440,7 @@ public sealed class ServerStore(AppOptions options)
         SetSetting("command_guard_block_mcp", (bundle.CommandGuardBlockMcpHighRisk ?? true) ? "1" : "0");
         SetSetting("command_guard_custom_rules", bundle.CommandGuardCustomRules ?? "");
         foreach (var s in bundle.Servers) ServerChanged?.Invoke(s.View.Id);
+        if (keysImported > 0) SafeWriteAutoKeyBackup();
         Audit("web", "-", "backup.import", "success", $"servers={serversImported},keys={keysImported},snippets={snippetsImported}");
         return new(serversImported, serversSkipped, keysImported, snippetsImported);
     }

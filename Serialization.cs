@@ -142,8 +142,14 @@ public sealed record SharedKeySummary(string Id, string Name, string Algorithm, 
 public sealed record SharedKeyUpdateInput(string? Name, string? PrivateKey, string? Passphrase, string? Notes);
 public sealed record GenerateKeyInput(string? Name, string? Algorithm = "ed25519", string? Notes = null);
 public sealed record DeployKeyInput(List<string> ServerIds, bool BindAfterDeploy = false);
-public sealed record DeployKeyItemResult(string ServerId, string ServerName, bool Success, bool AlreadyInstalled, bool Bound, string Message);
+public sealed record DeployKeyItemResult(string ServerId, string ServerName, bool Success, bool AlreadyInstalled, bool Bound, string Message, bool Verified = false);
 public sealed record DeployKeyResult(string KeyId, string KeyName, int Total, int Succeeded, int Failed, List<DeployKeyItemResult> Results);
+public sealed record SharedKeyHistoryView(string Id, string OriginalKeyId, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, string Reason, string ArchivedAt);
+public sealed record ServerCredentialHistoryView(string Id, string ServerId, string ServerName, string AuthType, string SharedKeyId, string SharedKeyName, string Summary, string Reason, string ArchivedAt);
+public sealed record KeyBackupStatusView(int AutoBackupCount, string? LatestBackupAt, string DirectoryHint, int ActiveKeyCount, int HistoryKeyCount);
+public sealed record KeyExportZipInput(string? Passphrase, List<string>? KeyIds = null, bool IncludeHistory = true);
+public sealed record KeyRestoreResult(int KeysImported, int KeysSkipped, int HistoryImported);
+public sealed record KeyHistoryRestoreInput(string? Name = null);
 
 public sealed record SnippetInput(string? Name, string? Category, string? Command, string? Description);
 public sealed record SnippetView(string Id, string Name, string Category, string Command, string Description, string UpdatedAt);
@@ -277,6 +283,10 @@ public sealed record TelegramSendPayload(string ChatId, string Text);
 
 // --- Internal Storage Records ---
 internal sealed record PasswordFile(string Salt, string Hash);
+public sealed record BackupKeyHistoryRecord(string Id, string OriginalKeyId, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, Credential Credential, string Reason, string ArchivedAt);
+public sealed record KeyVaultBackupBundle(int Version, string ExportedAt, List<BackupSharedKeyRecord> Keys, List<BackupKeyHistoryRecord> History);
+public sealed record KeyVaultManifestItem(string Name, string Algorithm, string Fingerprint, string PublicKeyFile, string EncryptedPrivateKeyFile, bool HasPassphrase, bool IsHistory, string ArchivedAt, List<string> BoundServers);
+public sealed record KeyVaultManifest(int Version, string ExportedAt, string Cipher, string Kdf, int Iterations, List<KeyVaultManifestItem> Items);
 
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(PasswordFile))]
@@ -284,6 +294,8 @@ internal sealed record PasswordFile(string Salt, string Hash);
 [JsonSerializable(typeof(NotificationConfig))]
 [JsonSerializable(typeof(BackupBundle))]
 [JsonSerializable(typeof(BackupEnvelope))]
+[JsonSerializable(typeof(KeyVaultBackupBundle))]
+[JsonSerializable(typeof(KeyVaultManifest))]
 internal sealed partial class StorageJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
@@ -333,6 +345,14 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(AuditPageResult))]
 [JsonSerializable(typeof(SharedKeySummary))]
 [JsonSerializable(typeof(List<SharedKeySummary>))]
+[JsonSerializable(typeof(SharedKeyHistoryView))]
+[JsonSerializable(typeof(List<SharedKeyHistoryView>))]
+[JsonSerializable(typeof(ServerCredentialHistoryView))]
+[JsonSerializable(typeof(List<ServerCredentialHistoryView>))]
+[JsonSerializable(typeof(KeyBackupStatusView))]
+[JsonSerializable(typeof(KeyExportZipInput))]
+[JsonSerializable(typeof(KeyRestoreResult))]
+[JsonSerializable(typeof(KeyHistoryRestoreInput))]
 [JsonSerializable(typeof(SnippetView))]
 [JsonSerializable(typeof(List<SnippetView>))]
 [JsonSerializable(typeof(McpTokenView))]

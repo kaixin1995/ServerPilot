@@ -311,6 +311,8 @@ api.MapPost("/servers/batch-execute", async (BatchExecuteInput input, ServerStor
 api.MapPost("/servers", (ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(null, input))));
 api.MapPut("/servers/{id}", (string id, ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(id, input))));
 api.MapDelete("/servers/{id}", (string id, ServerStore store) => Safe(() => { store.Delete(id); return TypedResults.Ok(); }));
+api.MapGet("/servers/{id}/credential-history", (string id, ServerStore store) => Safe(() => TypedResults.Ok(store.ListServerCredentialHistory(id))));
+api.MapPost("/servers/{id}/credential-history/{historyId}/restore", (string id, string historyId, ServerStore store) => Safe(() => TypedResults.Ok(store.RestoreServerCredentialHistory(id, historyId))));
 api.MapPost("/servers/{id}/test", async (string id, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Test(id, "web"))));
 api.MapPost("/servers/{id}/execute", async (string id, CommandInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.Execute(id, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous))));
 
@@ -403,6 +405,28 @@ api.MapPost("/servers/{id}/jobs/cleanup", (string id, JobCleanupInput input, Job
 
 // --- Shared Keys, Snippets, MCP Tokens, Audit ---
 api.MapGet("/keys", (ServerStore store) => TypedResults.Ok(store.ListSharedKeys()));
+api.MapGet("/keys/backup-status", (ServerStore store) => Safe(() => TypedResults.Ok(store.GetKeyBackupStatus())));
+api.MapGet("/keys/history", (ServerStore store) => Safe(() => TypedResults.Ok(store.ListSharedKeyHistory())));
+api.MapPost("/keys/history/{id}/restore", (string id, KeyHistoryRestoreInput? input, ServerStore store) => Safe(() => TypedResults.Ok(store.RestoreSharedKeyFromHistory(id, input?.Name))));
+api.MapDelete("/keys/history/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteSharedKeyHistory(id); return TypedResults.Ok(new OkResponse(true)); }));
+api.MapPost("/keys/export-zip", (KeyExportZipInput input, ServerStore store) => Safe(() =>
+{
+    var bytes = store.ExportKeysZip(input.Passphrase ?? "", input.KeyIds, input.IncludeHistory);
+    return TypedResults.File(bytes, "application/zip", $"serverpilot-ssh-keys-{DateTime.UtcNow:yyyyMMdd-HHmmss}.zip");
+}));
+api.MapPost("/keys/import-zip", async (HttpRequest req, ServerStore store, CancellationToken ct) => await SafeAsync(async () =>
+{
+    if (!req.HasFormContentType) throw new ArgumentException("请选择加密密钥备份文件（.zip 或 .spkeys.enc）。");
+    var form = await req.ReadFormAsync(ct);
+    var file = form.Files.GetFile("file") ?? throw new ArgumentException("请选择加密密钥备份文件。");
+    if (file.Length is <= 0 or > 16 * 1024 * 1024) throw new ArgumentException("备份文件为空或超过 16 MiB 限制。");
+    var passphrase = form["passphrase"].ToString() ?? "";
+    var overwrite = string.Equals(form["overwrite"].ToString(), "true", StringComparison.OrdinalIgnoreCase);
+    await using var s = file.OpenReadStream();
+    using var ms = new MemoryStream();
+    await s.CopyToAsync(ms, ct);
+    return TypedResults.Ok(store.ImportKeysArchive(passphrase, ms.ToArray(), overwrite));
+})).DisableAntiforgery();
 api.MapPost("/keys", (SharedKeyInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.AddSharedKey(input))));
 api.MapPost("/keys/generate", (GenerateKeyInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.GenerateSharedKey(input))));
 api.MapPut("/keys/{id}", (string id, SharedKeyUpdateInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.UpdateSharedKey(id, input))));

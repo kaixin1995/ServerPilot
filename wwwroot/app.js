@@ -57,6 +57,9 @@ $$('.close').forEach(el => { el.innerHTML = lineIcon('close'); el.setAttribute('
 // --- State ---
 let servers = [];
 let sharedKeys = [];
+let sharedKeyHistory = [];
+const selectedKeyIds = new Set();
+let currentEditingServerId = '';
 let snapshots = new Map();
 const collectingSnapshots = new Set();
 let serverViewMode = localStorage.getItem('sp_view_mode') === 'table' ? 'table' : 'cards';
@@ -856,11 +859,29 @@ $('#goto-keys-page').onclick = () => {
 
 async function loadSharedKeys(selectedId = null) {
   try {
-    sharedKeys = await api('/api/keys');
+    const [keysRes, histRes, backupRes] = await Promise.all([
+      api('/api/keys'),
+      api('/api/keys/history').catch(() => []),
+      api('/api/keys/backup-status').catch(() => null)
+    ]);
+    sharedKeys = keysRes || [];
+    sharedKeyHistory = histRes || [];
+    const activeSet = new Set(sharedKeys.map(k => k.id));
+    for (const id of [...selectedKeyIds]) {
+      if (!activeSet.has(id)) selectedKeyIds.delete(id);
+    }
+
     $('#nav-keys-count').textContent = sharedKeys.length;
     $('#metric-keys-total').textContent = sharedKeys.length;
     const boundCount = sharedKeys.reduce((acc, k) => acc + (k.serverNames?.length || 0), 0);
     $('#metric-keys-bound').textContent = boundCount;
+    if (backupRes) {
+      $('#metric-keys-backup').textContent = `${backupRes.autoBackupCount} 份`;
+      $('#metric-keys-backup-sub').textContent = backupRes.latestBackupAt
+        ? `最近加密备份：${fmtDate(backupRes.latestBackupAt)}（${backupRes.directoryHint}）`
+        : `变更即自动写入 ${backupRes.directoryHint} 加密快照`;
+    }
+
     const select = $('#shared-key-select');
     const prevVal = selectedId !== null ? selectedId : select.value;
     select.innerHTML = '<option value="">不使用密钥库（手动填写本机专用私钥）</option>' +
@@ -868,13 +889,32 @@ async function loadSharedKeys(selectedId = null) {
     select.value = prevVal || '';
     authFields();
     renderSharedKeys();
+    renderSharedKeyHistory();
     if (servers.length) renderServers();
   } catch (err) { toast(err.message); }
 }
 
-function renderSharedKeys() {
+function updateKeySelectionHint(filteredKeys) {
+  const hint = $('#key-selected-hint');
+  if (hint) {
+    hint.textContent = `已选 ${selectedKeyIds.size} 把`;
+    hint.classList.toggle('hidden', selectedKeyIds.size === 0);
+  }
+  const allChk = $('#key-check-all');
+  if (allChk) {
+    const list = filteredKeys || sharedKeys;
+    allChk.checked = list.length > 0 && list.every(k => selectedKeyIds.has(k.id));
+    allChk.indeterminate = !allChk.checked && list.some(k => selectedKeyIds.has(k.id));
+  }
+}
+
+function getFilteredSharedKeys() {
   const q = ($('#key-search')?.value || '').trim().toLowerCase();
-  const filtered = sharedKeys.filter(k => [k.name, k.algorithm, k.fingerprint, k.notes, ...(k.serverNames || [])].some(v => (v || '').toLowerCase().includes(q)));
+  return sharedKeys.filter(k => [k.name, k.algorithm, k.fingerprint, k.notes, ...(k.serverNames || [])].some(v => (v || '').toLowerCase().includes(q)));
+}
+
+function renderSharedKeys() {
+  const filtered = getFilteredSharedKeys();
   $('#empty-keys').classList.toggle('hidden', sharedKeys.length > 0);
   $('#key-rows').innerHTML = filtered.map(k => {
     const names = k.serverNames || [];
@@ -882,6 +922,7 @@ function renderSharedKeys() {
       ? names.slice(0, 3).map(n => `<span class="badge blue">${escapeHtml(n)}</span>`).join('') + (names.length > 3 ? `<span class="badge">+${names.length - 3}</span>` : '')
       : '<span class="server-sub">暂未绑定</span>';
     return `<tr>
+      <td style="width:36px"><input type="checkbox" data-key-chk="${k.id}" ${selectedKeyIds.has(k.id) ? 'checked' : ''} aria-label="选择密钥"></td>
       <td>
         <div class="server-name">${escapeHtml(k.name)}${k.hasPassphrase ? '<span class="badge warn">带口令</span>' : ''}</div>
         <div class="server-sub">${escapeHtml(k.notes || '无备注')}</div>
@@ -902,10 +943,180 @@ function renderSharedKeys() {
       </td>
     </tr>`;
   }).join('');
+  updateKeySelectionHint(filtered);
+}
+
+function renderSharedKeyHistory() {
+  const cnt = $('#key-history-count');
+  if (cnt) cnt.textContent = `${sharedKeyHistory.length} 条历史`;
+  $('#empty-key-history')?.classList.toggle('hidden', sharedKeyHistory.length > 0);
+  const reasonMap = {
+    rotated: { text: '轮换归档', cls: 'blue' },
+    deleted: { text: '删除归档', cls: 'warn' },
+    replaced_by_import: { text: '导入覆盖归档', cls: 'blue' }
+  };
+  $('#key-history-rows').innerHTML = sharedKeyHistory.map(h => {
+    const r = reasonMap[h.reason] || { text: h.reason || '历史归档', cls: '' };
+    return `<tr>
+      <td>
+        <div class="server-name">${escapeHtml(h.name)}${h.hasPassphrase ? '<span class="badge warn">带口令</span>' : ''}</div>
+        <div class="server-sub">${escapeHtml(h.notes || '无备注')}</div>
+      </td>
+      <td>
+        <div><span class="badge blue">${escapeHtml(h.algorithm || 'SSH')}</span></div>
+        <div class="mono server-sub" title="${escapeHtml(h.fingerprint)}">${escapeHtml(h.fingerprint || '—')}</div>
+      </td>
+      <td><span class="badge ${r.cls}">${escapeHtml(r.text)}</span></td>
+      <td style="font-size:12px;white-space:nowrap">${fmtDate(h.archivedAt)}</td>
+      <td>
+        <div class="row-actions">
+          <button type="button" class="link-button" data-kh-copy="${h.id}">复制公钥</button>
+          <button type="button" class="link-button pill-primary" data-kh-restore="${h.id}">恢复到密钥库</button>
+          <button type="button" class="link-button danger" data-kh-del="${h.id}">永久清理</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
 }
 
 $('#key-search').oninput = renderSharedKeys;
 $('#refresh-keys').onclick = () => loadSharedKeys();
+$('#key-check-all').onchange = e => {
+  const filtered = getFilteredSharedKeys();
+  if (e.target.checked) filtered.forEach(k => selectedKeyIds.add(k.id));
+  else filtered.forEach(k => selectedKeyIds.delete(k.id));
+  renderSharedKeys();
+};
+$('#key-rows').onchange = e => {
+  const chk = e.target.closest('[data-key-chk]');
+  if (!chk) return;
+  if (chk.checked) selectedKeyIds.add(chk.dataset.keyChk);
+  else selectedKeyIds.delete(chk.dataset.keyChk);
+  updateKeySelectionHint(getFilteredSharedKeys());
+};
+
+$('#key-history-rows').onclick = async e => {
+  const copyBtn = e.target.closest('[data-kh-copy]');
+  if (copyBtn) {
+    const h = sharedKeyHistory.find(x => x.id === copyBtn.dataset.khCopy);
+    if (h?.publicKey) copyText(h.publicKey, `已复制历史密钥「${h.name}」的公钥`);
+    return;
+  }
+  const resBtn = e.target.closest('[data-kh-restore]');
+  if (resBtn) {
+    const h = sharedKeyHistory.find(x => x.id === resBtn.dataset.khRestore);
+    if (!h) return;
+    if (!confirm(`确认将历史密钥「${h.name}」(${h.fingerprint}) 恢复到活跃密钥库？`)) return;
+    resBtn.disabled = true;
+    try {
+      const restored = await api(`/api/keys/history/${encodeURIComponent(h.id)}/restore`, { method: 'POST', body: {} });
+      await loadSharedKeys();
+      toast(`已恢复为密钥「${restored.name}」`);
+    } catch (err) { toast(err.message); }
+    finally { resBtn.disabled = false; }
+    return;
+  }
+  const delBtn = e.target.closest('[data-kh-del]');
+  if (delBtn) {
+    const h = sharedKeyHistory.find(x => x.id === delBtn.dataset.khDel);
+    if (!h) return;
+    if (!confirm(`确认永久清理历史密钥「${h.name}」？清理后无法再从本系统找回，建议先执行加密 ZIP 导出备份。`)) return;
+    try {
+      await api(`/api/keys/history/${encodeURIComponent(h.id)}`, { method: 'DELETE' });
+      await loadSharedKeys();
+      toast('历史密钥记录已永久清理');
+    } catch (err) { toast(err.message); }
+  }
+};
+
+$('#open-export-keys-zip').onclick = () => {
+  if (!sharedKeys.length && !sharedKeyHistory.length) return toast('当前没有可导出的 SSH 密钥');
+  $('#key-export-zip-form').reset();
+  $('#export-zip-include-history').checked = true;
+  $('#export-zip-error').textContent = '';
+  $('#export-zip-scope-text').textContent = selectedKeyIds.size > 0
+    ? `已勾选 ${selectedKeyIds.size} 把活跃密钥（仅导出所选密钥）`
+    : `未单独勾选，将导出全部 ${sharedKeys.length} 把活跃密钥`;
+  $('#key-export-zip-dialog').showModal();
+};
+
+$('#key-export-zip-form').onsubmit = async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  const pass = $('#export-zip-pass').value;
+  const pass2 = $('#export-zip-pass2').value;
+  const includeHistory = $('#export-zip-include-history').checked;
+  $('#export-zip-error').textContent = '';
+  if (pass.length < 8) { $('#export-zip-error').textContent = '加密口令长度至少需要 8 位。'; return; }
+  if (pass !== pass2) { $('#export-zip-error').textContent = '两次输入的加密口令不一致。'; return; }
+  b.disabled = true;
+  try {
+    const keyIds = selectedKeyIds.size > 0 ? [...selectedKeyIds] : null;
+    const res = await fetch('/api/keys/export-zip', {
+      method: 'POST',
+      headers: { 'X-ServerPilot': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: pass, keyIds, includeHistory })
+    });
+    if (!res.ok) {
+      let msg = `导出失败 (${res.status})`;
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('content-disposition') || '';
+    const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
+    const filename = m ? decodeURIComponent(m[1].replace(/"/g, '')) : `serverpilot-ssh-keys-${Date.now()}.zip`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    $('#key-export-zip-dialog').close();
+    $('#key-export-zip-form').reset();
+    toast(`已导出加密压缩包：${filename}`);
+  } catch (err) {
+    $('#export-zip-error').textContent = err.message;
+  } finally { b.disabled = false; }
+};
+
+$('#open-import-keys-zip').onclick = () => {
+  $('#key-import-zip-form').reset();
+  $('#import-zip-error').textContent = '';
+  $('#key-import-zip-dialog').showModal();
+};
+
+$('#key-import-zip-form').onsubmit = async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  const file = $('#import-zip-file').files?.[0];
+  const passphrase = $('#import-zip-pass').value || '';
+  const overwrite = $('#import-zip-overwrite').checked;
+  $('#import-zip-error').textContent = '';
+  if (!file) { $('#import-zip-error').textContent = '请选择加密备份文件。'; return; }
+  b.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('passphrase', passphrase);
+    fd.append('overwrite', overwrite ? 'true' : 'false');
+    const res = await fetch('/api/keys/import-zip', {
+      method: 'POST',
+      headers: { 'X-ServerPilot': '1' },
+      body: fd
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) throw new Error(data.error || `恢复失败 (${res.status})`);
+    $('#key-import-zip-dialog').close();
+    await loadSharedKeys();
+    toast(`密钥恢复完成：恢复活跃 ${data.keysImported} 把，历史 ${data.historyImported} 条${data.keysSkipped ? `（跳过 ${data.keysSkipped} 把同名）` : ''}`);
+  } catch (err) {
+    $('#import-zip-error').textContent = err.message;
+  } finally { b.disabled = false; }
+};
 
 function showNewKeyBanner(k) {
   lastCreatedKey = k;
@@ -1010,18 +1221,23 @@ $('#key-deploy-form').onsubmit = async e => {
   const bindAfterDeploy = $('#deploy-bind-after').checked;
   const b = e.submitter;
   b.disabled = true;
-  $('#deploy-results').innerHTML = '<p class="footnote">正在向所选主机下发公钥…</p>';
+  $('#deploy-results').innerHTML = '<p class="footnote">正在向所选主机写入公钥并用新私钥实测 SSH 登录…</p>';
   try {
     const r = await api(`/api/keys/${encodeURIComponent(keyId)}/deploy`, { method: 'POST', body: { serverIds, bindAfterDeploy } });
-    $('#deploy-results').innerHTML = r.results.map(item => `<div class="batch-card">
+    $('#deploy-results').innerHTML = r.results.map(item => {
+      const statusBadge = item.success
+        ? `<span class="badge ok">${item.verified ? '实测登录通过' : (item.alreadyInstalled ? '已存在' : '下发成功')}</span>${item.bound ? ' <span class="badge blue">已绑定</span>' : ''}`
+        : `<span class="badge danger">${item.alreadyInstalled ? '实测失败 · 已中止' : '验证失败 · 已中止'}</span>`;
+      return `<div class="batch-card">
       <div class="batch-card-head">
         <strong>${escapeHtml(item.serverName)}</strong>
-        <span class="badge ${item.success ? 'ok' : 'danger'}">${item.success ? (item.alreadyInstalled ? '已存在' : '下发成功') : '失败'}</span>
+        <div>${statusBadge}</div>
       </div>
       <div style="padding:10px 14px;font-size:12.5px;color:var(--ink-secondary)">${escapeHtml(item.message)}</div>
-    </div>`).join('');
-    if (bindAfterDeploy) await Promise.all([loadServers(), loadSharedKeys()]);
-    toast(`公钥下发完成：成功 ${r.succeeded} / ${r.total}`);
+    </div>`;
+    }).join('');
+    if (bindAfterDeploy && r.succeeded > 0) await Promise.all([loadServers(), loadSharedKeys()]);
+    toast(r.failed > 0 ? `完成：验证通过 ${r.succeeded} / ${r.total}，失败 ${r.failed} 台已保留原凭证` : `公钥下发并实测登录通过：${r.succeeded} / ${r.total}`);
   } catch (err) {
     $('#deploy-results').innerHTML = `<p class="error">${escapeHtml(err.message)}</p>`;
   } finally { b.disabled = false; }
@@ -1050,11 +1266,11 @@ $('#key-rows').onclick = async e => {
   if (delBtn) {
     const k = sharedKeys.find(x => x.id === delBtn.dataset.keyDel);
     if (!k) return;
-    if (!confirm(`确认永久删除共享密钥「${k.name}」？`)) return;
+    if (!confirm(`确认删除共享密钥「${k.name}」？（删除后旧私钥会自动加密保留在“历史归档密钥”中，可随时恢复）`)) return;
     try {
       await api('/api/keys/' + encodeURIComponent(k.id), { method: 'DELETE' });
       await loadSharedKeys();
-      toast('共享密钥已删除');
+      toast('共享密钥已删除，旧版本已归档至历史密钥');
     } catch (err) { toast(err.message); }
   }
 };
@@ -1087,9 +1303,69 @@ function populateJumpSelect(currentServerId = '', selectedJumpId = '') {
   sel.value = selectedJumpId || '';
 }
 
+async function loadServerCredentialHistory(serverId) {
+  const box = $('#server-cred-history-box');
+  const listEl = $('#server-cred-history-list');
+  const sumEl = $('#server-cred-history-summary');
+  if (!box || !listEl) return;
+  if (!serverId) {
+    box.classList.add('hidden');
+    listEl.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  listEl.innerHTML = '<p class="footnote">正在加载历史凭证…</p>';
+  try {
+    const items = await api(`/api/servers/${encodeURIComponent(serverId)}/credential-history`);
+    if (sumEl) sumEl.textContent = `05 · 历史登录凭证归档（${items.length} 条可回滚）`;
+    if (!items.length) {
+      listEl.innerHTML = '<p class="footnote">暂无历史凭证记录（修改密码、更换私钥或绑定共享密钥时会自动保存上一份凭证）。</p>';
+      return;
+    }
+    const reasonLabel = {
+      bind_key: '绑定共享密钥前',
+      before_bind_key: '绑定共享密钥前',
+      update: '修改认证前',
+      before_update: '修改认证前',
+      before_restore: '回滚凭证前'
+    };
+    listEl.innerHTML = items.map(h => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;background:var(--surface)">
+      <div style="min-width:0">
+        <div style="font-size:12.5px;font-weight:600;color:var(--ink)">${escapeHtml(h.summary)}</div>
+        <div class="footnote" style="margin:2px 0 0">${escapeHtml(reasonLabel[h.reason] || h.reason)} · ${fmtDate(h.archivedAt)}</div>
+      </div>
+      <button type="button" class="button secondary sm" data-restore-cred-id="${escapeHtml(h.id)}">回滚到此凭证</button>
+    </div>`).join('');
+  } catch (err) {
+    listEl.innerHTML = `<p class="error">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+$('#server-cred-history-list')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-restore-cred-id]');
+  if (!btn || !currentEditingServerId) return;
+  if (!confirm('确认将此服务器的认证方式回滚到该历史凭证？（当前凭证也会自动归档，随时可切回）')) return;
+  btn.disabled = true;
+  try {
+    const updated = await api(`/api/servers/${encodeURIComponent(currentEditingServerId)}/credential-history/${encodeURIComponent(btn.dataset.restoreCredId)}/restore`, { method: 'POST', body: {} });
+    await Promise.all([loadServers(), loadSharedKeys(updated.sharedKeyId || '')]);
+    const x = $('#server-form').elements;
+    x.namedItem('authType').value = updated.authType || 'privateKey';
+    $('#shared-key-select').value = updated.sharedKeyId || '';
+    x.namedItem('tryKeyboard').checked = !!updated.tryKeyboard;
+    x.namedItem('useServiceKey').checked = !!updated.useServiceKey;
+    authFields();
+    await loadServerCredentialHistory(currentEditingServerId);
+    toast('已回滚到历史登录凭证，建议点击“测试连接”确认');
+  } catch (err) {
+    toast(err.message);
+  } finally { btn.disabled = false; }
+});
+
 function editServer(s, prefill = null) {
   const f = $('#server-form'), x = f.elements;
   f.reset();
+  currentEditingServerId = s?.id || '';
   lastProbeFp = '';
   $('#apply-probe-fp').classList.add('hidden');
   $('#probe-result').textContent = '';
@@ -1123,6 +1399,8 @@ function editServer(s, prefill = null) {
   x.namedItem('password').placeholder = s ? '留空以保留原密码' : '仅在服务器端加密保存';
   populateJumpSelect(s?.id || '', src.jumpServerId || '');
   loadSharedKeys(s?.sharedKeyId || '').then(() => authFields()).catch(err => toast(err.message));
+  $('#server-cred-history-box').open = false;
+  loadServerCredentialHistory(s?.id || '');
   authFields();
   $('#server-dialog').showModal();
 }

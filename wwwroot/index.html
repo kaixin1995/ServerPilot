@@ -211,6 +211,8 @@
           <p>集中维护多台主机共用的 SSH 私钥；采用引用绑定，轮换密钥后所有关联服务器即时生效。</p>
         </div>
         <div class="page-actions">
+          <button id="open-export-keys-zip" class="button secondary">⬇ 批量加密导出 (ZIP)</button>
+          <button id="open-import-keys-zip" class="button secondary">↑ 恢复加密备份</button>
           <button id="open-import-key" class="button secondary">＋ 导入已有私钥</button>
           <button id="open-generate-key" class="button primary">＋ 生成新密钥对</button>
         </div>
@@ -239,9 +241,9 @@
           <p>正在引用共享密钥的服务器数量</p>
         </div>
         <div class="metric">
-          <small>03 / 集中轮换</small>
-          <strong>自动同步</strong>
-          <p>更新密钥或口令后所有绑定主机即时生效</p>
+          <small>03 / 自动加密备份</small>
+          <strong id="metric-keys-backup" class="ok">0 份</strong>
+          <p id="metric-keys-backup-sub">变更即自动写入 data/key-backups 加密快照</p>
         </div>
       </div>
 
@@ -249,9 +251,10 @@
         <div class="panel-heading">
           <div>
             <h2>密钥库列表</h2>
-            <p>支持查看指纹、一键复制公钥、批量下发至远端 authorized_keys 与安全轮换</p>
+            <p>支持查看指纹、一键复制公钥、勾选批量加密导出 ZIP、实测验证下发与安全轮换</p>
           </div>
           <div class="toolbar">
+            <span id="key-selected-hint" class="badge blue hidden">已选 0 把</span>
             <input id="key-search" class="search" placeholder="搜索密钥名称、指纹或备注">
             <button id="refresh-keys" class="icon-button" title="刷新密钥列表"></button>
           </div>
@@ -259,7 +262,7 @@
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>密钥名称</th><th>算法与指纹</th><th>已绑定主机</th><th>更新时间</th><th></th></tr>
+              <tr><th style="width:36px"><input id="key-check-all" type="checkbox" title="全选 / 取消全选"></th><th>密钥名称</th><th>算法与指纹</th><th>已绑定主机</th><th>更新时间</th><th></th></tr>
             </thead>
             <tbody id="key-rows"></tbody>
           </table>
@@ -271,6 +274,30 @@
               <button id="empty-gen-key" class="button primary">＋ 生成新密钥对</button>
               <button id="empty-imp-key" class="button secondary">＋ 导入已有私钥</button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-heading">
+          <div>
+            <h2>历史归档密钥（轮换 / 删除自动保留）</h2>
+            <p>每次轮换或删除密钥时自动加密归档，防止误删或主机失联后找不回旧私钥；可随时一键恢复或随 ZIP 加密导出。</p>
+          </div>
+          <div class="toolbar">
+            <span id="key-history-count" class="badge">0 条历史</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>原密钥名称</th><th>算法与指纹</th><th>归档原因</th><th>归档时间</th><th></th></tr>
+            </thead>
+            <tbody id="key-history-rows"></tbody>
+          </table>
+          <div id="empty-key-history" class="empty" style="padding:26px 20px">
+            <strong>暂无历史归档密钥</strong>
+            <p style="margin:6px 0 0">当您轮换私钥或删除旧密钥时，原私钥会自动加密保存在这里。</p>
           </div>
         </div>
       </div>
@@ -1074,6 +1101,12 @@
         <label>每月流量重置日 (1-31)<input name="trafficResetDay" type="number" min="1" max="31" placeholder="例如 1"></label>
       </div>
     </details>
+
+    <details id="server-cred-history-box" class="shared-key-manager hidden">
+      <summary id="server-cred-history-summary">05 · 历史登录凭证归档（换密 / 绑定密钥前自动保留，可一键回滚）</summary>
+      <p class="footnote" style="margin-top:6px">每次修改密码、更换私钥或一键绑定共享密钥前，系统会自动将上一份凭证加密归档；回滚本身也可逆，不会丢失当前凭证。</p>
+      <div id="server-cred-history-list" style="margin-top:8px"></div>
+    </details>
     <p id="server-error" class="error"></p>
     <div class="dialog-footer">
       <button type="button" class="button secondary" data-close="server-dialog">取消</button>
@@ -1413,15 +1446,86 @@
       <button type="button" id="deploy-select-none" class="button secondary sm">清空</button>
     </div>
     <div id="deploy-targets" class="target-picker"></div>
+    <div class="hint" style="margin-bottom:12px">
+      <div>
+        <strong>防失联保护：下发后强制用新私钥实测 SSH 登录</strong>
+        <p>写入远端 <code>~/.ssh/authorized_keys</code> 后，服务端会立即用该新私钥发起全新 SSH 登录测试；只有实测通过才判定成功并执行自动绑定，若实测失败会立即中止绑定并保留原认证方式。</p>
+      </div>
+    </div>
     <label class="check-line">
       <input id="deploy-bind-after" type="checkbox">
-      下发成功后，自动将所选服务器切换并绑定为使用此共享密钥认证
-      <small>非常适合新主机先用密码连一次，一键下发公钥后立刻切到密钥认证。</small>
+      实测登录通过后，自动将所选服务器切换并绑定为使用此共享密钥认证
+      <small>切换前会自动将服务器原密码或原私钥归档至「历史登录凭证」，随时可在编辑服务器中一键回滚。</small>
     </label>
     <div id="deploy-results" class="batch-results" style="margin-top:10px"></div>
     <div class="dialog-footer">
       <button type="button" class="button secondary" data-close="key-deploy-dialog">关闭</button>
-      <button type="submit" class="button primary">开始下发 →</button>
+      <button type="submit" class="button primary">下发并实测登录 →</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- DIALOG: Batch Encrypted Export SSH Keys (ZIP) -->
+<dialog id="key-export-zip-dialog">
+  <form id="key-export-zip-form">
+    <div class="dialog-header">
+      <div>
+        <div class="eyebrow">ENCRYPTED KEY ARCHIVE</div>
+        <h2>批量加密导出 SSH 密钥（ZIP）</h2>
+        <p>导出带口令保护的压缩包，压缩包内绝不包含明文私钥。</p>
+      </div>
+      <button type="button" class="close" data-close="key-export-zip-dialog"></button>
+    </div>
+    <div class="hint" style="margin-bottom:14px">
+      <div>
+        <strong id="export-zip-scope-text">将导出全部活跃密钥</strong>
+        <p>ZIP 包内同时包含 <code>vault.spkeys.enc</code>（AES-256-GCM，可一键导入恢复）以及每把密钥独立的 <code>.pub</code> 与 <code>.key.enc</code>（标准 OpenSSL AES-256-CBC + PBKDF2-SHA256，脱离本系统也可离线解密）和 <code>README.txt</code>。</p>
+      </div>
+    </div>
+    <label>设置导出加密口令（至少 8 位）<em>*</em>
+      <input id="export-zip-pass" type="password" required minlength="8" maxlength="1024" autocomplete="new-password" placeholder="请牢记此口令，忘记将无法解密备份包">
+    </label>
+    <label>确认加密口令 <em>*</em>
+      <input id="export-zip-pass2" type="password" required minlength="8" maxlength="1024" autocomplete="new-password" placeholder="再次输入导出加密口令">
+    </label>
+    <label class="check-line">
+      <input id="export-zip-include-history" type="checkbox" checked>
+      同时导出历史归档密钥（包含已轮换 / 已删除的历史版本）
+    </label>
+    <p id="export-zip-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="key-export-zip-dialog">取消</button>
+      <button type="submit" class="button primary">加密并下载 ZIP ↓</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- DIALOG: Restore Encrypted SSH Keys Archive -->
+<dialog id="key-import-zip-dialog">
+  <form id="key-import-zip-form">
+    <div class="dialog-header">
+      <div>
+        <div class="eyebrow">RESTORE KEY ARCHIVE</div>
+        <h2>从加密备份恢复 SSH 密钥</h2>
+        <p>支持上传本系统导出的 .zip 加密包、vault.spkeys.enc 或服务端 data/key-backups 自动加密快照。</p>
+      </div>
+      <button type="button" class="close" data-close="key-import-zip-dialog"></button>
+    </div>
+    <label>选择加密备份文件（.zip / .spkeys.enc）<em>*</em>
+      <input id="import-zip-file" type="file" accept=".zip,.enc,.json" required>
+    </label>
+    <label>导出时设置的加密口令
+      <input id="import-zip-pass" type="password" maxlength="1024" autocomplete="off" placeholder="ZIP / vault.spkeys.enc 必填；服务端自动快照可留空">
+    </label>
+    <label class="check-line">
+      <input id="import-zip-overwrite" type="checkbox">
+      覆盖同名或同 ID 的现有密钥
+      <small>勾选后被覆盖的旧版本仍会自动归档到「历史归档密钥」，不会丢失。</small>
+    </label>
+    <p id="import-zip-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="key-import-zip-dialog">取消</button>
+      <button type="submit" class="button primary">开始解密恢复 ↑</button>
     </div>
   </form>
 </dialog>
