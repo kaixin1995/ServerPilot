@@ -52,14 +52,15 @@ public sealed class SshOperations : IDisposable
     private const int MaxOutputBytes = 512 * 1024;
     private const int MaxReadBytes = 1024 * 1024;
     private const int MaxIdlePerServer = 4;
-    private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(3);
+    private const int MaxChannelsPerSsh = 4;
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromHours(1);
 
     private readonly ServerStore store;
     private readonly AppOptions options;
     private readonly NotificationService notifications;
     private readonly ILogger<SshOperations> logger;
 
-    private readonly ConcurrentDictionary<string, ConcurrentStack<PooledItem<SshClient>>> _sshPool = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SharedSshSlot> _sshSlots = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentStack<PooledItem<SftpClient>>> _sftpPool = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ServerSnapshot> _snapshots = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -74,7 +75,7 @@ public sealed class SshOperations : IDisposable
         foreach (var snap in store.LoadSnapshots())
             _snapshots[snap.ServerId] = snap;
         store.ServerChanged += InvalidateServerPool;
-        _evictionTimer = new Timer(_ => EvictIdle(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        _evictionTimer = new Timer(_ => EvictIdle(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
     }
 
     private sealed class JumpTunnel : IDisposable
@@ -109,14 +110,131 @@ public sealed class SshOperations : IDisposable
 
     private sealed class PooledItem<T>(T client, JumpTunnel? tunnel) : IDisposable where T : BaseClient
     {
+        private int _refs = 1;
+        private int _disposed;
         public T Client { get; } = client;
         public JumpTunnel? Tunnel { get; } = tunnel;
         public DateTime LastUsedUtc { get; set; } = DateTime.UtcNow;
-        public bool IsAlive => Client.IsConnected && (Tunnel?.IsAlive ?? true);
+        public bool IsAlive => Volatile.Read(ref _disposed) == 0 && Client.IsConnected && (Tunnel?.IsAlive ?? true);
+        public int RefCount => Volatile.Read(ref _refs);
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                var cur = Volatile.Read(ref _refs);
+                if (cur <= 0) return false;
+                if (Interlocked.CompareExchange(ref _refs, cur + 1, cur) == cur) return true;
+            }
+        }
+
+        public void ReleaseRef()
+        {
+            if (Interlocked.Decrement(ref _refs) == 0) Dispose();
+        }
+
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             try { Client.Dispose(); } catch { }
             try { Tunnel?.Dispose(); } catch { }
+        }
+    }
+
+    private sealed class SharedSshSlot : IDisposable
+    {
+        private readonly SemaphoreSlim _connectGate = new(1, 1);
+        private readonly SemaphoreSlim _channelGate = new(MaxChannelsPerSsh, MaxChannelsPerSsh);
+        private PooledItem<SshClient>? _current;
+        private DateTime _lastUsedUtc = DateTime.UtcNow;
+        private volatile bool _disposed;
+
+        public async Task<(PooledItem<SshClient> Item, bool Reused)> AcquireAsync(Func<PooledItem<SshClient>> factory, CancellationToken ct)
+        {
+            await _channelGate.WaitAsync(ct);
+            try
+            {
+                var cur = Volatile.Read(ref _current);
+                if (cur is not null && cur.IsAlive && cur.TryAddRef())
+                {
+                    _lastUsedUtc = DateTime.UtcNow;
+                    return (cur, true);
+                }
+
+                await _connectGate.WaitAsync(ct);
+                try
+                {
+                    if (_disposed) throw new ObjectDisposedException(nameof(SharedSshSlot));
+                    cur = _current;
+                    if (cur is not null && cur.IsAlive && cur.TryAddRef())
+                    {
+                        _lastUsedUtc = DateTime.UtcNow;
+                        return (cur, true);
+                    }
+
+                    var old = Interlocked.Exchange(ref _current, null);
+                    old?.ReleaseRef();
+
+                    var created = await Task.Factory.StartNew(factory, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                    if (_disposed)
+                    {
+                        created.Dispose();
+                        throw new ObjectDisposedException(nameof(SharedSshSlot));
+                    }
+                    created.TryAddRef(); // Caller ref (owner ref is initial 1)
+                    _current = created;
+                    _lastUsedUtc = DateTime.UtcNow;
+                    return (created, false);
+                }
+                finally
+                {
+                    _connectGate.Release();
+                }
+            }
+            catch
+            {
+                _channelGate.Release();
+                throw;
+            }
+        }
+
+        public void Release(PooledItem<SshClient> item, bool broken)
+        {
+            _lastUsedUtc = DateTime.UtcNow;
+            item.LastUsedUtc = _lastUsedUtc;
+            if (broken && Interlocked.CompareExchange(ref _current, null, item) == item)
+                item.ReleaseRef(); // Drop owner ref
+            item.ReleaseRef(); // Drop caller ref
+            _channelGate.Release();
+        }
+
+        public bool TryEvictIfIdle(DateTime cutoff)
+        {
+            if (!_connectGate.Wait(0)) return false;
+            try
+            {
+                var cur = _current;
+                if (cur is null) return _lastUsedUtc < cutoff;
+                if (cur.RefCount > 1) return false; // Still in use by active exec channel(s)
+                if (_lastUsedUtc < cutoff || !cur.IsAlive)
+                {
+                    _current = null;
+                    cur.ReleaseRef();
+                    return true;
+                }
+                return false;
+            }
+            finally
+            {
+                _connectGate.Release();
+            }
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            var cur = Interlocked.Exchange(ref _current, null);
+            cur?.ReleaseRef();
         }
     }
 
@@ -141,8 +259,8 @@ public sealed class SshOperations : IDisposable
     private void InvalidateServerPool(string serverId)
     {
         // Evict all keys referencing this server (or jump chains that might involve it)
-        foreach (var k in _sshPool.Keys.ToList())
-            if (_sshPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) item.Dispose();
+        foreach (var k in _sshSlots.Keys.ToList())
+            if (_sshSlots.TryRemove(k, out var slot)) slot.Dispose();
         foreach (var k in _sftpPool.Keys.ToList())
             if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) item.Dispose();
         _snapshots.TryRemove(serverId, out _);
@@ -151,7 +269,12 @@ public sealed class SshOperations : IDisposable
 
     private void EvictIdle()
     {
-        EvictPool(_sshPool);
+        var cutoff = DateTime.UtcNow - IdleTimeout;
+        foreach (var (key, slot) in _sshSlots)
+        {
+            if (slot.TryEvictIfIdle(cutoff))
+                _sshSlots.TryRemove(key, out _);
+        }
         EvictPool(_sftpPool);
     }
 
@@ -175,7 +298,7 @@ public sealed class SshOperations : IDisposable
     {
         _evictionTimer.Dispose();
         store.ServerChanged -= InvalidateServerPool;
-        foreach (var (_, stack) in _sshPool) while (stack.TryPop(out var item)) item.Dispose();
+        foreach (var (_, slot) in _sshSlots) slot.Dispose();
         foreach (var (_, stack) in _sftpPool) while (stack.TryPop(out var item)) item.Dispose();
     }
 
@@ -286,7 +409,7 @@ public sealed class SshOperations : IDisposable
             {
                 var hop = chain[i];
                 var hopClient = new SshClient(Connection(hop, options, nextHost, nextPort));
-                hopClient.KeepAliveInterval = TimeSpan.FromSeconds(30);
+                hopClient.KeepAliveInterval = TimeSpan.FromSeconds(25);
                 Pin(hopClient, hop.View);
                 hopClient.Connect();
                 resources.Add(hopClient);
@@ -321,7 +444,7 @@ public sealed class SshOperations : IDisposable
         try
         {
             client = new SshClient(Connection(server, options, tunnel?.BoundHost, tunnel?.BoundPort));
-            client.KeepAliveInterval = TimeSpan.FromSeconds(30);
+            client.KeepAliveInterval = TimeSpan.FromSeconds(25);
             Pin(client, server.View);
             client.Connect();
             return new PooledItem<SshClient>(client, tunnel);
@@ -343,7 +466,7 @@ public sealed class SshOperations : IDisposable
             client = new SftpClient(Connection(server, options, tunnel?.BoundHost, tunnel?.BoundPort))
             {
                 OperationTimeout = TimeSpan.FromMinutes(3),
-                KeepAliveInterval = TimeSpan.FromSeconds(30)
+                KeepAliveInterval = TimeSpan.FromSeconds(25)
             };
             Pin(client, server.View);
             client.Connect();
@@ -355,22 +478,6 @@ public sealed class SshOperations : IDisposable
             try { tunnel?.Dispose(); } catch { }
             throw;
         }
-    }
-
-    private Task<(Lease<SshClient> Lease, bool FromPool)> RentSshAsync(StoredServer server, CancellationToken ct)
-    {
-        var key = PoolKey(server);
-        if (_sshPool.TryGetValue(key, out var stack))
-        {
-            while (stack.TryPop(out var pooled))
-            {
-                if (pooled.IsAlive) return Task.FromResult((new Lease<SshClient>(this, _sshPool, key, pooled), true));
-                pooled.Dispose();
-            }
-        }
-        return Task.Factory.StartNew(
-            () => (new Lease<SshClient>(this, _sshPool, key, CreateSsh(server)), false),
-            ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 
     private Lease<SftpClient> RentSftp(StoredServer server, out bool fromPool)
@@ -390,19 +497,29 @@ public sealed class SshOperations : IDisposable
 
     private async Task<T> WithSshAsync<T>(StoredServer server, Func<SshClient, Task<T>> action, CancellationToken ct)
     {
+        var key = PoolKey(server);
         for (var attempt = 0; attempt < 2; attempt++)
         {
-            var (lease, fromPool) = await RentSshAsync(server, ct);
-            using var handle = lease;
-            try { return await action(handle.Client); }
-            catch (Exception e) when (attempt == 0 && fromPool && e is SshConnectionException or ObjectDisposedException or IOException or System.Net.Sockets.SocketException)
+            var slot = _sshSlots.GetOrAdd(key, _ => new SharedSshSlot());
+            var (item, reused) = await slot.AcquireAsync(() => CreateSsh(server), ct);
+            var broken = false;
+            try
             {
-                handle.MarkBroken();
+                return await action(item.Client);
             }
-            catch
+            catch (Exception e) when (attempt == 0 && reused && (e is SshConnectionException or ObjectDisposedException or IOException or System.Net.Sockets.SocketException || !item.IsAlive))
             {
-                handle.MarkBroken();
+                broken = true;
+            }
+            catch (Exception e)
+            {
+                if (e is SshConnectionException or ObjectDisposedException or IOException or System.Net.Sockets.SocketException || !item.IsAlive)
+                    broken = true;
                 throw;
+            }
+            finally
+            {
+                slot.Release(item, broken);
             }
         }
         throw new InvalidOperationException("SSH 连接重试失败。");
@@ -449,13 +566,13 @@ public sealed class SshOperations : IDisposable
     }
 
     // --- Core SSH Ops ---
-    public Task<ConnectionTestResult> Test(string id, string actor) => Logged(id, actor, "ssh.test", s => Task.Run(() =>
+    public Task<ConnectionTestResult> Test(string id, string actor) => Logged(id, actor, "ssh.test", async s =>
     {
         var sw = Stopwatch.StartNew();
-        using var item = CreateSsh(s);
+        await ExecuteCoreAsync(s, ":", 15, CancellationToken.None);
         sw.Stop();
-        return new ConnectionTestResult(item.Client.IsConnected, s.View.Name, sw.ElapsedMilliseconds);
-    }));
+        return new ConnectionTestResult(true, s.View.Name, sw.ElapsedMilliseconds);
+    });
 
     public Task<ProbeResult> Probe(string host, int port)
     {
@@ -598,10 +715,15 @@ public sealed class SshOperations : IDisposable
         try
         {
             var canDirectTcp = string.IsNullOrWhiteSpace(server.View.Proxy) && string.IsNullOrWhiteSpace(server.View.JumpServerId);
-            long? rttMs = canDirectTcp ? await MeasureTcpRttAsync(server.View.Host, server.View.Port, ct) : null;
+            var reusePrevRtt = lite && prev is { Online: true, LatencyMs: > 0 }
+                && DateTimeOffset.TryParse(prev.CheckedAt, out var prevRttAt)
+                && (DateTimeOffset.UtcNow - prevRttAt).TotalSeconds < 60;
+            long? rttMs = reusePrevRtt
+                ? prev!.LatencyMs
+                : (canDirectTcp ? await MeasureTcpRttAsync(server.View.Host, server.View.Port, ct) : null);
             var res = await ExecuteCoreAsync(server, script, 20, ct);
             sw.Stop();
-            if (rttMs is null && !canDirectTcp)
+            if (rttMs is null && !canDirectTcp && !lite)
             {
                 try
                 {

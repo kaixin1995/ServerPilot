@@ -67,6 +67,7 @@ let currentView = 'servers';
 let probeTimer = null;
 let snippets = [];
 let tokens = [];
+let mcpClients = [];
 let selected = null;
 let lastCreatedKey = null;
 let currentSftpPath = '/';
@@ -384,7 +385,7 @@ async function activateView(view, { push = true, replace = false } = {}) {
   if (targetView === 'files') await loadFiles();
   if (targetView === 'audit') await loadAudit(1);
   if (targetView === 'batch') { await loadSnippets(); renderBatchTargets(); }
-  if (targetView === 'connect') { await loadTokens(); renderMcpSnippets(); renderMcpTools(); }
+  if (targetView === 'connect') { await Promise.all([loadTokens(), loadMcpClients()]); renderMcpSnippets(); renderMcpTools(); }
   if (targetView === 'security') await loadSettings();
 }
 
@@ -2490,13 +2491,129 @@ $('#token-form').onsubmit = async e => {
 $('#token-rows').onclick = async e => {
   const rev = e.target.closest('[data-tok-revoke]');
   if (rev && confirm('吊销该 MCP 令牌？使用它的 AI 客户端将立即失效。')) {
-    try { await api(`/api/tokens/${rev.dataset.tokRevoke}/revoke`, { method: 'POST' }); await loadTokens(); toast('令牌已吊销'); }
+    try { await api(`/api/tokens/${rev.dataset.tokRevoke}/revoke`, { method: 'POST' }); await Promise.all([loadTokens(), loadMcpClients()]); toast('令牌已吊销'); }
     catch (err) { toast(err.message); }
     return;
   }
   const del = e.target.closest('[data-tok-del]');
   if (del && confirm('永久删除该 MCP 令牌记录？')) {
-    try { await api(`/api/tokens/${del.dataset.tokDel}`, { method: 'DELETE' }); await loadTokens(); toast('令牌已删除'); }
+    try { await api(`/api/tokens/${del.dataset.tokDel}`, { method: 'DELETE' }); await Promise.all([loadTokens(), loadMcpClients()]); toast('令牌已删除'); }
+    catch (err) { toast(err.message); }
+  }
+};
+
+// --- MCP Client Discovery & Attribution ---
+async function loadMcpClients() {
+  try {
+    mcpClients = await api('/api/mcp-clients');
+    renderMcpClients();
+  } catch (err) { toast(err.message); }
+}
+
+function renderMcpClients() {
+  const filter = $('#mcp-client-filter')?.value || 'all';
+  const sumEl = $('#mcp-clients-summary');
+  const authed = mcpClients.filter(c => c.authKind !== 'auth_failed');
+  const activeCnt = authed.filter(c => c.toolCount > 0).length;
+  const warnCnt = authed.filter(c => c.authKind === 'admin_password' || c.multiIpWarning || c.multiClientWarning).length;
+  const failCnt = mcpClients.filter(c => c.authKind === 'auth_failed').length;
+  if (sumEl) {
+    sumEl.classList.toggle('hidden', mcpClients.length === 0);
+    sumEl.innerHTML = `
+      <span class="badge blue">已识别客户端 ${authed.length}</span>
+      <span class="badge ok">已调用工具 ${activeCnt}</span>
+      ${warnCnt > 0 ? `<span class="badge warn">共用/密码提醒 ${warnCnt}</span>` : ''}
+      ${failCnt > 0 ? `<span class="badge danger">401 鉴权拦截 ${failCnt}</span>` : ''}`;
+  }
+
+  const filtered = mcpClients.filter(c => {
+    if (filter === 'active') return c.authKind !== 'auth_failed' && c.toolCount > 0;
+    if (filter === 'handshake') return c.authKind !== 'auth_failed' && c.toolCount === 0;
+    if (filter === 'warn') return c.authKind === 'admin_password' || c.multiIpWarning || c.multiClientWarning;
+    if (filter === 'failed') return c.authKind === 'auth_failed';
+    return true;
+  });
+
+  $('#empty-mcp-clients')?.classList.toggle('hidden', filtered.length > 0);
+  $('#mcp-client-rows').innerHTML = filtered.map(c => {
+    const isFail = c.authKind === 'auth_failed';
+    const isAdmin = c.authKind === 'admin_password';
+    const flags = [];
+    if (isAdmin) flags.push('<span class="badge warn" title="建议改签独立令牌，便于按客户端单独吊销">共用管理员密码</span>');
+    if (c.multiIpWarning) flags.push('<span class="badge warn" title="同一令牌出现在多个不同来源 IP，请注意排查是否串用或泄露">多 IP 共用</span>');
+    if (c.multiClientWarning) flags.push('<span class="badge warn" title="同一令牌被多个不同 AI 工具共用">多工具共用</span>');
+    if (c.tokenRevoked) flags.push('<span class="badge danger">令牌已吊销</span>');
+
+    const authCell = isFail
+      ? `<div><span class="badge danger">鉴权失败 (401)</span></div><div class="server-sub">${escapeHtml(c.tokenName || '无效凭证')}${c.tokenPrefix ? ' · ' + escapeHtml(c.tokenPrefix) : ''}</div>`
+      : isAdmin
+        ? `<div><span class="badge warn">管理员密码</span></div><div class="server-sub mono">mcp:admin</div>`
+        : `<div><strong>${escapeHtml(c.tokenName || '独立令牌')}</strong></div><div class="server-sub mono">${escapeHtml(c.tokenPrefix || '')}</div>`;
+
+    const depthBadge = isFail
+      ? `<span class="badge danger">拦截 ${c.failCount} 次</span>`
+      : c.toolCount > 0
+        ? `<span class="badge ok">活跃调用中</span>`
+        : `<span class="badge blue">已握手待命</span>`;
+
+    const statsLine = isFail
+      ? escapeHtml(c.lastMethod || '401')
+      : `握手 ${c.initCount} · 清单 ${c.listCount} · 调用 ${c.toolCount}${c.lastTool ? ' · 最近 ' + escapeHtml(c.lastTool) : ''}`;
+
+    const auditQuery = c.clientName && c.clientName !== '未声明客户端' ? c.clientName : (c.clientIp || (isAdmin ? 'mcp:admin' : c.tokenName));
+    const canRevoke = c.authKind === 'token' && c.tokenId && !c.tokenRevoked;
+
+    return `<tr>
+      <td>
+        <div class="mcp-client-name"><strong>${escapeHtml(c.clientName || '未声明客户端')}</strong>${c.clientVersion ? `<span class="mcp-client-ver mono">v${escapeHtml(c.clientVersion.replace(/^v/i, ''))}</span>` : ''}</div>
+        ${c.userAgent ? `<div class="server-sub mono mcp-client-ua" title="${escapeHtml(c.userAgent)}">${escapeHtml(c.userAgent)}</div>` : ''}
+        ${flags.length ? `<div class="mcp-client-flags">${flags.join('')}</div>` : ''}
+      </td>
+      <td>${authCell}</td>
+      <td class="mono" style="white-space:nowrap;font-size:12px">${escapeHtml(c.clientIp || '—')}</td>
+      <td>
+        <div>${depthBadge}</div>
+        <div class="server-sub mono" style="margin-top:3px">${statsLine}</div>
+      </td>
+      <td style="font-size:12px;white-space:nowrap">
+        <div>最后：${fmtDate(c.lastSeenAt)}</div>
+        <div class="server-sub">首次：${fmtDate(c.firstSeenAt)}</div>
+      </td>
+      <td>
+        <div class="row-actions">
+          <button type="button" class="link-button secondary-action" data-mc-audit="${escapeHtml(auditQuery)}">查审计</button>
+          ${canRevoke ? `<button type="button" class="link-button danger" data-mc-revoke="${escapeHtml(c.tokenId)}">吊销令牌</button>` : ''}
+          <button type="button" class="link-button" data-mc-del="${escapeHtml(c.id)}">移除</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+$('#mcp-client-filter').onchange = renderMcpClients;
+$('#refresh-mcp-clients').onclick = loadMcpClients;
+$('#clear-mcp-clients').onclick = async () => {
+  if (!confirm('清空所有已发现的 AI 客户端溯源记录？（不影响已签发的 MCP 令牌和历史操作记录）')) return;
+  try { await api('/api/mcp-clients', { method: 'DELETE' }); await loadMcpClients(); toast('已清空客户端记录'); }
+  catch (err) { toast(err.message); }
+};
+$('#mcp-client-rows').onclick = async e => {
+  const aud = e.target.closest('[data-mc-audit]');
+  if (aud) {
+    $('#audit-q').value = aud.dataset.mcAudit || '';
+    $('#audit-result').value = '';
+    await activateView('audit', { push: true });
+    return;
+  }
+  const rev = e.target.closest('[data-mc-revoke]');
+  if (rev && confirm('吊销该客户端使用的 MCP 令牌？所有持有该令牌的 AI 工具将立即失效。')) {
+    try { await api(`/api/tokens/${rev.dataset.mcRevoke}/revoke`, { method: 'POST' }); await Promise.all([loadTokens(), loadMcpClients()]); toast('令牌已吊销'); }
+    catch (err) { toast(err.message); }
+    return;
+  }
+  const del = e.target.closest('[data-mc-del]');
+  if (del) {
+    try { await api(`/api/mcp-clients/${del.dataset.mcDel}`, { method: 'DELETE' }); await loadMcpClients(); toast('已移除记录'); }
     catch (err) { toast(err.message); }
   }
 };
@@ -2528,9 +2645,13 @@ async function loadAudit(page = auditPage) {
     $('#audit-rows').innerHTML = lastAuditItems.map((r, idx) => {
       const badgeCls = r.result === 'success' ? 'ok' : (r.result === 'blocked' ? 'warn' : 'danger');
       const badgeText = r.result === 'success' ? '成功' : (r.result === 'blocked' ? '已拦截' : '失败');
+      const subParts = [r.clientName, r.clientIp].filter(Boolean);
       return `<tr>
       <td style="white-space:nowrap;font-size:12px">${fmtDate(r.at)}</td>
-      <td><span class="badge ${r.actor.startsWith('mcp') ? 'blue' : ''}">${escapeHtml(r.actor)}</span></td>
+      <td>
+        <div><span class="badge ${r.actor.startsWith('mcp') ? 'blue' : ''}">${escapeHtml(r.actor)}</span></div>
+        ${subParts.length ? `<div class="server-sub mono" style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(subParts.join(' · '))}">${escapeHtml(subParts.join(' · '))}</div>` : ''}
+      </td>
       <td>${escapeHtml(r.server)}</td>
       <td class="mono" style="font-size:12px">${escapeHtml(r.action)}</td>
       <td style="white-space:nowrap;font-size:12px">${r.durationMs != null ? r.durationMs + 'ms' : '—'}${r.exitCode != null ? ' · rc=' + r.exitCode : ''}</td>
@@ -2552,7 +2673,9 @@ $('#audit-rows').onclick = e => {
   const resText = r.result === 'success' ? '成功' : (r.result === 'blocked' ? '已拦截' : '失败');
   $('#audit-detail-meta').innerHTML = `
     <div class="audit-meta-item"><small>时间</small><strong>${escapeHtml(fmtDate(r.at))}</strong></div>
-    <div class="audit-meta-item"><small>来源 / 客户端 IP</small><strong>${escapeHtml(r.actor)}${r.clientIp ? ' · ' + escapeHtml(r.clientIp) : ''}</strong></div>
+    <div class="audit-meta-item"><small>来源账号</small><strong>${escapeHtml(r.actor)}</strong></div>
+    <div class="audit-meta-item"><small>识别客户端</small><strong>${escapeHtml(r.clientName || '—')}</strong></div>
+    <div class="audit-meta-item"><small>来源 IP</small><strong class="mono">${escapeHtml(r.clientIp || '—')}</strong></div>
     <div class="audit-meta-item"><small>服务器与操作</small><strong class="mono">${escapeHtml(r.server)} · ${escapeHtml(r.action)}</strong></div>
     <div class="audit-meta-item"><small>执行结果 / 耗时</small><strong>${resText}${r.durationMs != null ? ' · ' + r.durationMs + 'ms' : ''}${r.exitCode != null ? ' · rc=' + r.exitCode : ''}</strong></div>`;
   $('#audit-detail-text').textContent = r.detail || '（无详细命令或路径记录；可在“安全与设置”中开启详情记录）';

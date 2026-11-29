@@ -150,34 +150,71 @@ app.Use(async (ctx, next) =>
     { ctx.Response.StatusCode = 403; return; }
     if (ctx.Request.Path.StartsWithSegments("/mcp"))
     {
+        var ip = ClientIp(ctx);
+        var ua = ctx.Request.Headers.UserAgent.ToString();
         var auth = ctx.Request.Headers.Authorization.ToString();
-        if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-        { ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return; }
-        var rawToken = auth[7..].Trim();
         var store = ctx.RequestServices.GetRequiredService<ServerStore>();
+        if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            store.RecordMcpAccess("auth_failed", "", "未提供 Bearer 令牌", "", ip, ua, $"401:missing_bearer ({ctx.Request.Method})", null, null, null);
+            ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return;
+        }
+        var rawToken = auth[7..].Trim();
         var passwords = ctx.RequestServices.GetRequiredService<AdminPasswordStore>();
         McpAuthContext? mcpAuth = null;
+        string authKind = "auth_failed", tokenId = "", tokenName = "", tokenPrefix = "";
         if (rawToken.StartsWith("sp_", StringComparison.Ordinal))
         {
-            var tokenView = store.AuthenticateMcpToken(rawToken);
-            if (tokenView is not null) mcpAuth = McpAuthContext.FromToken(tokenView);
+            var insp = store.InspectMcpToken(rawToken);
+            if (insp.ValidToken is not null)
+            {
+                mcpAuth = McpAuthContext.FromToken(insp.ValidToken);
+                authKind = "token";
+                tokenId = insp.ValidToken.Id;
+                tokenName = insp.ValidToken.Name;
+                tokenPrefix = insp.ValidToken.Prefix;
+            }
+            else
+            {
+                store.RecordMcpAccess("auth_failed", insp.TokenId ?? "", insp.TokenName ?? "未知独立令牌", insp.TokenPrefix ?? "", ip, ua, $"401:{insp.FailureReason}", null, null, null);
+                ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return;
+            }
         }
         else if (store.GetAllowAdminPasswordForMcp() && passwords.Verify(rawToken))
         {
             mcpAuth = McpAuthContext.Admin;
+            authKind = "admin_password";
+            tokenId = "admin";
+            tokenName = "管理员密码 (共用)";
+            tokenPrefix = "admin";
         }
-        if (mcpAuth is null)
-        { ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return; }
+        else
+        {
+            store.RecordMcpAccess("auth_failed", "", "无效令牌或管理员密码", "", ip, ua, "401:invalid_credentials", null, null, null);
+            ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return;
+        }
+
+        var (rpcMethod, initName, initVersion, toolName) = await TryInspectMcpEnvelopeAsync(ctx.Request, ctx.RequestAborted);
+        if (string.IsNullOrEmpty(rpcMethod)) rpcMethod = ctx.Request.Method;
+        var clientLabel = store.RecordMcpAccess(authKind, tokenId, tokenName, tokenPrefix, ip, ua, rpcMethod, initName, initVersion, toolName);
+
         McpAuthContext.Current.Value = mcpAuth;
+        RequestAuditContext.Current.Value = new AuditAmbient(ip, clientLabel);
         try { await next(); }
-        finally { McpAuthContext.Current.Value = null; }
+        finally
+        {
+            McpAuthContext.Current.Value = null;
+            RequestAuditContext.Current.Value = null;
+        }
         return;
     }
     else if (ctx.Request.Path.StartsWithSegments("/api") && !HttpMethods.IsGet(ctx.Request.Method))
     {
         if (ctx.Request.Headers["X-ServerPilot"].ToString() != "1") { ctx.Response.StatusCode = 403; return; }
     }
-    await next();
+    RequestAuditContext.Current.Value = new AuditAmbient(ClientIp(ctx));
+    try { await next(); }
+    finally { RequestAuditContext.Current.Value = null; }
 });
 app.UseRateLimiter();
 app.UseAuthentication();
@@ -383,6 +420,10 @@ api.MapPost("/tokens", (McpTokenInput input, ServerStore store) => Safe(() => Ty
 api.MapPost("/tokens/{id}/revoke", (string id, ServerStore store) => Safe(() => { store.RevokeMcpToken(id); return TypedResults.Ok(new OkResponse(true)); }));
 api.MapDelete("/tokens/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteMcpToken(id); return TypedResults.Ok(new OkResponse(true)); }));
 
+api.MapGet("/mcp-clients", (ServerStore store) => TypedResults.Ok(store.ListMcpClients()));
+api.MapDelete("/mcp-clients/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteMcpClient(id); return TypedResults.Ok(new OkResponse(true)); }));
+api.MapDelete("/mcp-clients", (ServerStore store) => { store.ClearMcpClients(); return TypedResults.Ok(new OkResponse(true)); });
+
 api.MapGet("/audit", (ServerStore store, int page = 1, int pageSize = 50, string? server = null, string? actor = null, string? result = null, string? q = null) =>
     Safe(() => TypedResults.Ok(store.AuditList(page, pageSize, server, actor, result, q))));
 api.MapGet("/audit/export", (ServerStore store, string format = "json", string? server = null, string? actor = null, string? result = null, string? q = null) => Safe(() =>
@@ -391,9 +432,9 @@ api.MapGet("/audit/export", (ServerStore store, string format = "json", string? 
     if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
     {
         var sb = new StringBuilder();
-        sb.Append('\uFEFF').AppendLine("time,actor,server,action,result,exitCode,durationMs,clientIp,detail");
+        sb.Append('\uFEFF').AppendLine("time,actor,clientName,clientIp,server,action,result,exitCode,durationMs,detail");
         foreach (var r in rows)
-            sb.AppendLine($"{Csv(r.At)},{Csv(r.Actor)},{Csv(r.Server)},{Csv(r.Action)},{Csv(r.Result)},{r.ExitCode?.ToString() ?? ""},{r.DurationMs?.ToString() ?? ""},{Csv(r.ClientIp)},{Csv(r.Detail)}");
+            sb.AppendLine($"{Csv(r.At)},{Csv(r.Actor)},{Csv(r.ClientName)},{Csv(r.ClientIp)},{Csv(r.Server)},{Csv(r.Action)},{Csv(r.Result)},{r.ExitCode?.ToString() ?? ""},{r.DurationMs?.ToString() ?? ""},{Csv(r.Detail)}");
         return TypedResults.File(Encoding.UTF8.GetBytes(sb.ToString()), "text/csv; charset=utf-8", $"serverpilot-audit-{DateTime.UtcNow:yyyyMMdd}.csv");
     }
     var bytes = JsonSerializer.SerializeToUtf8Bytes(rows, ApiJsonContext.Default.ListAuditItem);
@@ -429,7 +470,83 @@ foreach (var spaRoute in new[] { "/servers", "/workspace", "/keys", "/batch", "/
 app.Lifetime.ApplicationStopping.Register(() => app.Services.GetRequiredService<TerminalSessionManager>().Dispose());
 app.Run();
 
-static string ClientIp(HttpContext ctx) => ctx.Connection.RemoteIpAddress?.ToString() ?? "";
+static string ClientIp(HttpContext ctx)
+{
+    var ip = ctx.Connection.RemoteIpAddress;
+    if (ip is null) return "";
+    if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+    return ip.ToString();
+}
+
+static async Task<(string? Method, string? ClientName, string? ClientVersion, string? ToolName)> TryInspectMcpEnvelopeAsync(HttpRequest req, CancellationToken ct)
+{
+    if (!HttpMethods.IsPost(req.Method) || string.IsNullOrEmpty(req.ContentType) || !req.ContentType.Contains("json", StringComparison.OrdinalIgnoreCase))
+        return (null, null, null, null);
+    if (req.ContentLength is > 256 * 1024)
+        return ("tools/call", null, null, null);
+
+    req.EnableBuffering(bufferThreshold: 65536);
+    try
+    {
+        using var ms = new MemoryStream();
+        var buf = new byte[8192];
+        var reachedEof = false;
+        while (ms.Length < 65536)
+        {
+            var n = await req.Body.ReadAsync(buf.AsMemory(0, Math.Min(buf.Length, 65536 - (int)ms.Length)), ct);
+            if (n == 0) { reachedEof = true; break; }
+            ms.Write(buf, 0, n);
+        }
+        if (!reachedEof || ms.Length == 0)
+            return ("tools/call", null, null, null);
+
+        using var doc = JsonDocument.Parse(ms.ToArray());
+        var root = doc.RootElement;
+        if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() > 0)
+        {
+            string? m = null, cn = null, cv = null, tn = null;
+            foreach (var item in root.EnumerateArray())
+            {
+                var (im, icn, icv, itn) = ParseMcpRpcObject(item);
+                if (!string.IsNullOrEmpty(icn)) { cn = icn; cv = icv; }
+                if (!string.IsNullOrEmpty(itn)) tn = itn;
+                if (im is "initialize" or "tools/call" or "tools/list" || m is null) m = im ?? m;
+            }
+            return (m, cn, cv, tn);
+        }
+        return ParseMcpRpcObject(root);
+    }
+    catch
+    {
+        return (null, null, null, null);
+    }
+    finally
+    {
+        try { if (req.Body.CanSeek) req.Body.Position = 0; } catch { }
+    }
+}
+
+static (string? Method, string? ClientName, string? ClientVersion, string? ToolName) ParseMcpRpcObject(JsonElement el)
+{
+    if (el.ValueKind != JsonValueKind.Object) return (null, null, null, null);
+    string? method = el.TryGetProperty("method", out var mp) && mp.ValueKind == JsonValueKind.String ? mp.GetString() : null;
+    string? clientName = null, clientVersion = null, toolName = null;
+    if (el.TryGetProperty("params", out var pr) && pr.ValueKind == JsonValueKind.Object)
+    {
+        if (string.Equals(method, "initialize", StringComparison.OrdinalIgnoreCase)
+            && pr.TryGetProperty("clientInfo", out var ci) && ci.ValueKind == JsonValueKind.Object)
+        {
+            if (ci.TryGetProperty("name", out var np) && np.ValueKind == JsonValueKind.String) clientName = np.GetString();
+            if (ci.TryGetProperty("version", out var vp) && vp.ValueKind == JsonValueKind.String) clientVersion = vp.GetString();
+        }
+        else if (string.Equals(method, "tools/call", StringComparison.OrdinalIgnoreCase)
+            && pr.TryGetProperty("name", out var tp) && tp.ValueKind == JsonValueKind.String)
+        {
+            toolName = tp.GetString();
+        }
+    }
+    return (method, clientName, clientVersion, toolName);
+}
 static string Csv(string? v) => "\"" + (v ?? "").Replace("\"", "\"\"") + "\"";
 static string? ValidatePassword(string? password, string? confirm)
 {

@@ -401,6 +401,39 @@
         </div>
       </div>
 
+      <div class="panel">
+        <div class="panel-heading">
+          <div>
+            <h2>已接入的 AI 工具与调用溯源</h2>
+            <p>自动从认证与 MCP 握手/调用流量中识别接入的 AI 客户端，排查令牌共用、管理员密码直连与 401 异常试探（保留最近 30 天）</p>
+          </div>
+          <div class="toolbar">
+            <select id="mcp-client-filter" style="width:155px">
+              <option value="all">全部记录</option>
+              <option value="active">活跃调用中</option>
+              <option value="handshake">仅握手待命</option>
+              <option value="warn">共用 / 密码提醒</option>
+              <option value="failed">仅 401 拦截</option>
+            </select>
+            <button type="button" id="refresh-mcp-clients" class="button secondary sm">↻ 刷新</button>
+            <button type="button" id="clear-mcp-clients" class="button danger-btn sm">清空记录</button>
+          </div>
+        </div>
+        <div id="mcp-clients-summary" class="mcp-client-summary hidden"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>AI 客户端</th><th>认证凭证</th><th>来源 IP</th><th>接入深度与调用统计</th><th>首次 / 最后活跃</th><th></th></tr>
+            </thead>
+            <tbody id="mcp-client-rows"></tbody>
+          </table>
+          <div id="empty-mcp-clients" class="empty hidden">
+            <strong>暂未发现外部 AI 客户端访问记录</strong>
+            <p>当 Codex、Claude Code、Cursor 等工具启动并连接 <code>/mcp</code> 后，将自动出现在此处。</p>
+          </div>
+        </div>
+      </div>
+
       <div class="panel padded">
         <h2 style="margin-bottom:4px">端点与客户端接入</h2>
         <p class="footnote" style="margin-top:0;margin-bottom:14px">在 AI 客户端填入 Streamable HTTP 地址与上方签发的独立 Bearer 令牌，接入后会自动读取服务说明与工具描述。</p>
@@ -473,7 +506,7 @@
       <div class="panel">
         <div class="panel-heading">
           <div class="toolbar">
-            <input id="audit-q" class="search" placeholder="搜索服务器、操作、来源或详情">
+            <input id="audit-q" class="search" placeholder="搜索服务器、操作、来源、客户端或 IP">
             <select id="audit-result" style="width:120px">
               <option value="">全部结果</option>
               <option value="success">仅成功</option>
@@ -487,7 +520,7 @@
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>时间</th><th>来源</th><th>服务器</th><th>操作</th><th>耗时 / 退出码</th><th>详情（已脱敏）</th><th>结果</th></tr>
+              <tr><th>时间</th><th>来源 / 客户端</th><th>服务器</th><th>操作</th><th>耗时 / 退出码</th><th>详情（已脱敏）</th><th>结果</th></tr>
             </thead>
             <tbody id="audit-rows"></tbody>
           </table>

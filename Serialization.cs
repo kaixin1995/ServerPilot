@@ -136,7 +136,7 @@ public sealed record ParsedSshHost(string Name, string Host, int Port, string Us
 public sealed record SshConfigParseResult(List<ParsedSshHost> Hosts);
 
 // --- Audit, Keys, Snippets, Tokens, Settings, Notifications, Backup ---
-public sealed record AuditItem(string At, string Actor, string Server, string Action, string Result, string Detail, int? ExitCode, long? DurationMs, string ClientIp);
+public sealed record AuditItem(string At, string Actor, string Server, string Action, string Result, string Detail, int? ExitCode, long? DurationMs, string ClientIp, string ClientName = "");
 public sealed record AuditPageResult(List<AuditItem> Items, int Page, int PageSize, long Total, long TotalPages);
 public sealed record SharedKeySummary(string Id, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, string CreatedAt, string UpdatedAt, List<string> ServerNames);
 public sealed record SharedKeyUpdateInput(string? Name, string? PrivateKey, string? Passphrase, string? Notes);
@@ -151,6 +151,27 @@ public sealed record SnippetView(string Id, string Name, string Category, string
 public sealed record McpTokenInput(string? Name, bool ReadOnly = false, string? AllowedTags = null, List<string>? AllowedServerIds = null, int? ExpiresInDays = null);
 public sealed record McpTokenView(string Id, string Name, string Prefix, bool ReadOnly, string AllowedTags, List<string> AllowedServerIds, string? ExpiresAt, string? LastUsedAt, string CreatedAt, bool Revoked);
 public sealed record McpTokenCreatedResult(McpTokenView Token, string PlainToken);
+public sealed record McpClientView(
+    string Id,
+    string AuthKind,
+    string TokenId,
+    string TokenName,
+    string TokenPrefix,
+    string ClientName,
+    string ClientVersion,
+    string UserAgent,
+    string ClientIp,
+    long InitCount,
+    long ListCount,
+    long ToolCount,
+    long FailCount,
+    string LastMethod,
+    string LastTool,
+    string FirstSeenAt,
+    string LastSeenAt,
+    bool TokenRevoked = false,
+    bool MultiIpWarning = false,
+    bool MultiClientWarning = false);
 
 public sealed record NotificationConfig(
     bool Enabled,
@@ -317,6 +338,8 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(McpTokenView))]
 [JsonSerializable(typeof(List<McpTokenView>))]
 [JsonSerializable(typeof(McpTokenCreatedResult))]
+[JsonSerializable(typeof(McpClientView))]
+[JsonSerializable(typeof(List<McpClientView>))]
 [JsonSerializable(typeof(SystemSettingsView))]
 [JsonSerializable(typeof(NotificationConfigView))]
 [JsonSerializable(typeof(NotificationTestResult))]

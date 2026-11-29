@@ -913,11 +913,19 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--primary); outli
 .settings-bottom-grid form { display: flex; flex-direction: column; flex: 1; }
 .settings-bottom-grid form button[type=submit] { margin-top: auto; align-self: flex-start; }
 
-/* MCP Manual Scroll Container */
+/* MCP Manual Scroll Container & Client Attribution */
 .mcp-tools-scroll {
   max-height: 440px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; margin-top: 10px;
 }
 .mcp-tools-scroll thead th { position: sticky; top: 0; z-index: 2; }
+.mcp-client-summary {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--surface-subtle);
+}
+.mcp-client-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-client-ver { font-size: 11px; color: var(--muted); background: var(--surface-subtle); border: 1px solid var(--line); padding: 1px 6px; border-radius: 99px; }
+.mcp-client-ua { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.mcp-client-flags { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 5px; }
 
 /* Audit Clickable Row Detail & Quick Jump */
 .audit-detail-btn {

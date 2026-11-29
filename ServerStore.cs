@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -22,6 +23,8 @@ public sealed record StoredServer(ServerView View, Credential Credential);
 public sealed class ServerStore(AppOptions options)
 {
     private readonly string _connectionString = new SqliteConnectionStringBuilder { DataSource = Path.Combine(options.DataDirectory, "serverpilot.db"), Mode = SqliteOpenMode.ReadWriteCreate }.ToString();
+    private readonly ConcurrentDictionary<string, (string Name, string Version, DateTimeOffset At)> _mcpIdentityCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _authFailAuditCooldown = new(StringComparer.Ordinal);
 
     public event Action<string>? ServerChanged;
 
@@ -49,8 +52,20 @@ public sealed class ServerStore(AppOptions options)
             CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL,
                 server_name TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL,
-                detail TEXT NOT NULL DEFAULT '', exit_code INTEGER, duration_ms INTEGER, client_ip TEXT NOT NULL DEFAULT '');
+                detail TEXT NOT NULL DEFAULT '', exit_code INTEGER, duration_ms INTEGER,
+                client_ip TEXT NOT NULL DEFAULT '', client_name TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS audit_at_idx ON audit(at);
+            CREATE TABLE IF NOT EXISTS mcp_clients(
+                id TEXT PRIMARY KEY, client_key TEXT NOT NULL UNIQUE,
+                auth_kind TEXT NOT NULL, token_id TEXT NOT NULL DEFAULT '',
+                token_name TEXT NOT NULL DEFAULT '', token_prefix TEXT NOT NULL DEFAULT '',
+                client_name TEXT NOT NULL DEFAULT '', client_version TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '', client_ip TEXT NOT NULL DEFAULT '',
+                init_count INTEGER NOT NULL DEFAULT 0, list_count INTEGER NOT NULL DEFAULT 0,
+                tool_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0,
+                last_method TEXT NOT NULL DEFAULT '', last_tool TEXT NOT NULL DEFAULT '',
+                first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS mcp_clients_last_seen_idx ON mcp_clients(last_seen_at);
             CREATE TABLE IF NOT EXISTS shared_keys(
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, credential TEXT NOT NULL, created_at TEXT NOT NULL,
                 algorithm TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL DEFAULT '',
@@ -113,7 +128,8 @@ public sealed class ServerStore(AppOptions options)
             ("detail", "ALTER TABLE audit ADD COLUMN detail TEXT NOT NULL DEFAULT ''"),
             ("exit_code", "ALTER TABLE audit ADD COLUMN exit_code INTEGER"),
             ("duration_ms", "ALTER TABLE audit ADD COLUMN duration_ms INTEGER"),
-            ("client_ip", "ALTER TABLE audit ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''")
+            ("client_ip", "ALTER TABLE audit ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''"),
+            ("client_name", "ALTER TABLE audit ADD COLUMN client_name TEXT NOT NULL DEFAULT ''")
         ]);
     }
 
@@ -399,11 +415,15 @@ public sealed class ServerStore(AppOptions options)
     }
 
     // --- Audit ---
-    public void Audit(string actor, string server, string action, string result, string? detail = null, int? exitCode = null, long? durationMs = null, string? clientIp = null, bool alwaysRecordDetail = false)
+    public void Audit(string actor, string server, string action, string result, string? detail = null, int? exitCode = null, long? durationMs = null, string? clientIp = null, bool alwaysRecordDetail = false, string? clientName = null)
     {
+        var ambient = RequestAuditContext.Current.Value;
+        var effectiveIp = !string.IsNullOrWhiteSpace(clientIp) ? clientIp.Trim() : (ambient?.ClientIp ?? "");
+        var effectiveClient = !string.IsNullOrWhiteSpace(clientName) ? clientName.Trim() : (ambient?.ClientName ?? "");
+        if (effectiveClient.Length > 120) effectiveClient = effectiveClient[..120];
         var storedDetail = !string.IsNullOrEmpty(detail) && (alwaysRecordDetail || GetAuditRecordDetails()) ? RedactDetail(detail) : "";
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "INSERT INTO audit(at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip) VALUES ($at,$actor,$server,$action,$result,$detail,$exitCode,$durationMs,$clientIp)";
+        cmd.CommandText = "INSERT INTO audit(at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip,client_name) VALUES ($at,$actor,$server,$action,$result,$detail,$exitCode,$durationMs,$clientIp,$clientName)";
         cmd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
         cmd.Parameters.AddWithValue("$actor", actor);
         cmd.Parameters.AddWithValue("$server", server);
@@ -412,7 +432,8 @@ public sealed class ServerStore(AppOptions options)
         cmd.Parameters.AddWithValue("$detail", storedDetail);
         cmd.Parameters.AddWithValue("$exitCode", exitCode.HasValue ? exitCode.Value : DBNull.Value);
         cmd.Parameters.AddWithValue("$durationMs", durationMs.HasValue ? durationMs.Value : DBNull.Value);
-        cmd.Parameters.AddWithValue("$clientIp", clientIp ?? "");
+        cmd.Parameters.AddWithValue("$clientIp", effectiveIp);
+        cmd.Parameters.AddWithValue("$clientName", effectiveClient);
         cmd.ExecuteNonQuery();
     }
 
@@ -429,8 +450,17 @@ public sealed class ServerStore(AppOptions options)
 
     public void CleanupAudit()
     {
-        using var c = Open(); using var cmd = c.CreateCommand(); cmd.CommandText = "DELETE FROM audit WHERE at < $cutoff";
-        cmd.Parameters.AddWithValue("$cutoff", DateTimeOffset.UtcNow.AddDays(-30).ToString("O")); cmd.ExecuteNonQuery();
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-30).ToString("O");
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "DELETE FROM audit WHERE at < $cutoff";
+        cmd.Parameters.AddWithValue("$cutoff", cutoff);
+        cmd.ExecuteNonQuery();
+
+        using var cleanClients = c.CreateCommand();
+        cleanClients.CommandText = "DELETE FROM mcp_clients WHERE last_seen_at < $cutoff";
+        cleanClients.Parameters.AddWithValue("$cutoff", cutoff);
+        cleanClients.ExecuteNonQuery();
     }
 
     private static (string Where, Dictionary<string, object> Params) BuildAuditFilter(string? server, string? actor, string? result, string? query)
@@ -442,7 +472,7 @@ public sealed class ServerStore(AppOptions options)
         if (!string.IsNullOrWhiteSpace(result)) { clauses.Add("result = $result"); p["$result"] = result.Trim(); }
         if (!string.IsNullOrWhiteSpace(query))
         {
-            clauses.Add("(server_name LIKE $q OR action LIKE $q OR detail LIKE $q OR actor LIKE $q)");
+            clauses.Add("(server_name LIKE $q OR action LIKE $q OR detail LIKE $q OR actor LIKE $q OR client_ip LIKE $q OR client_name LIKE $q)");
             p["$q"] = "%" + query.Trim() + "%";
         }
         return (clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : "", p);
@@ -458,7 +488,7 @@ public sealed class ServerStore(AppOptions options)
         foreach (var (k, v) in parameters) count.Parameters.AddWithValue(k, v);
         var total = (long)count.ExecuteScalar()!; var totalPages = Math.Max(1, (total + pageSize - 1) / pageSize); page = (int)Math.Min(page, totalPages);
         using var cmd = c.CreateCommand(); cmd.Transaction = transaction;
-        cmd.CommandText = "SELECT at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip FROM audit" + where + " ORDER BY id DESC LIMIT $limit OFFSET $offset";
+        cmd.CommandText = "SELECT at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip,client_name FROM audit" + where + " ORDER BY id DESC LIMIT $limit OFFSET $offset";
         foreach (var (k, v) in parameters) cmd.Parameters.AddWithValue(k, v);
         cmd.Parameters.AddWithValue("$limit", pageSize); cmd.Parameters.AddWithValue("$offset", ((long)page - 1) * pageSize);
         using var r = cmd.ExecuteReader(); var rows = new List<AuditItem>();
@@ -471,7 +501,7 @@ public sealed class ServerStore(AppOptions options)
         CleanupAudit();
         var (where, parameters) = BuildAuditFilter(server, actor, result, query);
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip FROM audit" + where + " ORDER BY id DESC LIMIT 5000";
+        cmd.CommandText = "SELECT at,actor,server_name,action,result,detail,exit_code,duration_ms,client_ip,client_name FROM audit" + where + " ORDER BY id DESC LIMIT 5000";
         foreach (var (k, v) in parameters) cmd.Parameters.AddWithValue(k, v);
         using var r = cmd.ExecuteReader(); var rows = new List<AuditItem>();
         while (r.Read()) rows.Add(ReadAuditItem(r));
@@ -483,7 +513,8 @@ public sealed class ServerStore(AppOptions options)
         r.IsDBNull(5) ? "" : r.GetString(5),
         r.IsDBNull(6) ? null : r.GetInt32(6),
         r.IsDBNull(7) ? null : r.GetInt64(7),
-        r.IsDBNull(8) ? "" : r.GetString(8));
+        r.IsDBNull(8) ? "" : r.GetString(8),
+        r.IsDBNull(9) ? "" : r.GetString(9));
 
     // --- Shared Keys (Reference-Bound Key Vault) ---
     private sealed record KeyMetadata(string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase);
@@ -742,28 +773,32 @@ public sealed class ServerStore(AppOptions options)
         return new(new McpTokenView(id, name, prefix, input.ReadOnly, tags, serverIds, expiresAt, null, createdAt, false), plainToken);
     }
 
-    public McpTokenView? AuthenticateMcpToken(string bearerToken)
+    public sealed record McpTokenInspection(McpTokenView? ValidToken, string FailureReason, string? TokenId = null, string? TokenName = null, string? TokenPrefix = null);
+
+    public McpTokenInspection InspectMcpToken(string bearerToken)
     {
         if (string.IsNullOrWhiteSpace(bearerToken) || !bearerToken.StartsWith("sp_", StringComparison.Ordinal) || bearerToken.Length > 256)
-            return null;
+            return new(null, "bad_format");
         var hash = HashToken(bearerToken);
         using var c = Open(); using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT id,name,prefix,read_only,allowed_tags,allowed_server_ids,expires_at,last_used_at,created_at,revoked FROM mcp_tokens WHERE token_hash=$hash";
         cmd.Parameters.AddWithValue("$hash", hash);
         using var r = cmd.ExecuteReader();
-        if (!r.Read()) return null;
+        if (!r.Read()) return new(null, "unknown_token");
         var token = ReadMcpTokenView(r);
         r.Close();
-        if (token.Revoked) return null;
+        if (token.Revoked) return new(null, "token_revoked", token.Id, token.Name, token.Prefix);
         if (!string.IsNullOrEmpty(token.ExpiresAt) && DateTimeOffset.TryParse(token.ExpiresAt, out var exp) && exp < DateTimeOffset.UtcNow)
-            return null;
+            return new(null, "token_expired", token.Id, token.Name, token.Prefix);
         using var upd = c.CreateCommand();
         upd.CommandText = "UPDATE mcp_tokens SET last_used_at=$at WHERE id=$id";
         upd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
         upd.Parameters.AddWithValue("$id", token.Id);
         upd.ExecuteNonQuery();
-        return token;
+        return new(token, "", token.Id, token.Name, token.Prefix);
     }
+
+    public McpTokenView? AuthenticateMcpToken(string bearerToken) => InspectMcpToken(bearerToken).ValidToken;
 
     public void RevokeMcpToken(string id)
     {
@@ -781,6 +816,257 @@ public sealed class ServerStore(AppOptions options)
         cmd.Parameters.AddWithValue("$id", id);
         if (cmd.ExecuteNonQuery() == 0) throw new ArgumentException("找不到指定的 MCP 令牌。");
         Audit("web", "-", "mcp_token.delete", "success");
+    }
+
+    // --- MCP Client Discovery & Attribution ---
+    private static string Trunc(string? v, int max)
+    {
+        if (string.IsNullOrWhiteSpace(v)) return "";
+        var clean = v.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return clean.Length > max ? clean[..max] : clean;
+    }
+
+    public static string InferClientFromUserAgent(string? ua)
+    {
+        var s = (ua ?? "").Trim();
+        if (s.Length == 0) return "未声明客户端";
+        if (s.Contains("claude-code", StringComparison.OrdinalIgnoreCase) || s.Contains("claude", StringComparison.OrdinalIgnoreCase)) return "Claude Code / Anthropic";
+        if (s.Contains("codex", StringComparison.OrdinalIgnoreCase)) return "Codex CLI";
+        if (s.Contains("cursor", StringComparison.OrdinalIgnoreCase)) return "Cursor";
+        if (s.Contains("antigravity", StringComparison.OrdinalIgnoreCase)) return "Antigravity";
+        if (s.Contains("openmaus", StringComparison.OrdinalIgnoreCase)) return "OpenMausBot";
+        if (s.Contains("windsurf", StringComparison.OrdinalIgnoreCase)) return "Windsurf";
+        if (s.Contains("cline", StringComparison.OrdinalIgnoreCase)) return "Cline";
+        if (s.Contains("cherry", StringComparison.OrdinalIgnoreCase)) return "Cherry Studio";
+        if (s.Contains("powershell", StringComparison.OrdinalIgnoreCase)) return "PowerShell";
+        if (s.Contains("curl/", StringComparison.OrdinalIgnoreCase)) return "curl";
+        if (s.Contains("python-httpx", StringComparison.OrdinalIgnoreCase) || s.Contains("python-requests", StringComparison.OrdinalIgnoreCase)) return "Python HTTP";
+        if (s.Contains("go-http-client", StringComparison.OrdinalIgnoreCase)) return "Go HTTP Client";
+        if (s.Contains("undici", StringComparison.OrdinalIgnoreCase) || s.Contains("node", StringComparison.OrdinalIgnoreCase)) return "Node.js MCP Client";
+        var tok = s.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+        return tok.Length > 48 ? tok[..48] : tok;
+    }
+
+    public string RecordMcpAccess(
+        string authKind,
+        string tokenId,
+        string tokenName,
+        string tokenPrefix,
+        string clientIp,
+        string userAgent,
+        string? rpcMethod,
+        string? initName,
+        string? initVersion,
+        string? toolName)
+    {
+        var nowOffset = DateTimeOffset.UtcNow;
+        var now = nowOffset.ToString("O");
+        var ip = Trunc(clientIp, 64);
+        var ua = Trunc(userAgent, 300);
+        var tid = Trunc(tokenId, 64);
+        var tname = Trunc(tokenName, 80);
+        var tprefix = Trunc(tokenPrefix, 32);
+        var method = Trunc(rpcMethod, 64);
+        var tool = Trunc(toolName, 80);
+
+        var authKey = authKind == "token" ? "token:" + tid : authKind;
+        var cacheKey = $"{authKey}|{ip}|{ua}";
+        string resolvedName;
+        string resolvedVersion;
+
+        if (!string.IsNullOrWhiteSpace(initName))
+        {
+            resolvedName = Trunc(initName, 80);
+            resolvedVersion = Trunc(initVersion, 40);
+            if (_mcpIdentityCache.Count > 2048) _mcpIdentityCache.Clear();
+            _mcpIdentityCache[cacheKey] = (resolvedName, resolvedVersion, nowOffset);
+        }
+        else if (_mcpIdentityCache.TryGetValue(cacheKey, out var cached))
+        {
+            resolvedName = cached.Name;
+            resolvedVersion = cached.Version;
+        }
+        else
+        {
+            resolvedName = "";
+            resolvedVersion = "";
+            using (var lookupConn = Open())
+            using (var lookupCmd = lookupConn.CreateCommand())
+            {
+                lookupCmd.CommandText = """
+                    SELECT client_name, client_version
+                    FROM mcp_clients
+                    WHERE auth_kind=$ak AND token_id=$tid AND client_ip=$ip AND user_agent=$ua AND client_name != ''
+                    ORDER BY last_seen_at DESC LIMIT 1
+                    """;
+                lookupCmd.Parameters.AddWithValue("$ak", authKind);
+                lookupCmd.Parameters.AddWithValue("$tid", tid);
+                lookupCmd.Parameters.AddWithValue("$ip", ip);
+                lookupCmd.Parameters.AddWithValue("$ua", ua);
+                using var lr = lookupCmd.ExecuteReader();
+                if (lr.Read())
+                {
+                    resolvedName = lr.GetString(0);
+                    resolvedVersion = lr.GetString(1);
+                }
+            }
+            if (string.IsNullOrEmpty(resolvedName))
+                resolvedName = InferClientFromUserAgent(ua);
+            else
+                _mcpIdentityCache[cacheKey] = (resolvedName, resolvedVersion, nowOffset);
+        }
+
+        var displayLabel = string.IsNullOrEmpty(resolvedVersion) || resolvedName.EndsWith(resolvedVersion, StringComparison.OrdinalIgnoreCase)
+            ? resolvedName
+            : $"{resolvedName} {resolvedVersion}";
+        if (displayLabel.Length > 120) displayLabel = displayLabel[..120];
+
+        var clientKey = HashToken($"{authKey}|{resolvedName}|{ip}|{ua}");
+        var isInit = string.Equals(method, "initialize", StringComparison.OrdinalIgnoreCase);
+        var isList = string.Equals(method, "tools/list", StringComparison.OrdinalIgnoreCase);
+        var isTool = string.Equals(method, "tools/call", StringComparison.OrdinalIgnoreCase);
+        var isFail = string.Equals(authKind, "auth_failed", StringComparison.OrdinalIgnoreCase);
+        var lastMethodDisplay = !string.IsNullOrEmpty(tool) ? $"tools/call: {tool}" : method;
+
+        bool isNew;
+        using (var c = Open())
+        {
+            using (var chk = c.CreateCommand())
+            {
+                chk.CommandText = "SELECT id FROM mcp_clients WHERE client_key=$ck LIMIT 1";
+                chk.Parameters.AddWithValue("$ck", clientKey);
+                isNew = chk.ExecuteScalar() is null;
+            }
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO mcp_clients(
+                    id,client_key,auth_kind,token_id,token_name,token_prefix,
+                    client_name,client_version,user_agent,client_ip,
+                    init_count,list_count,tool_count,fail_count,
+                    last_method,last_tool,first_seen_at,last_seen_at)
+                VALUES(
+                    $id,$ck,$ak,$tid,$tname,$tprefix,
+                    $cname,$cver,$ua,$ip,
+                    $ic,$lc,$tc,$fc,
+                    $lm,$lt,$at,$at)
+                ON CONFLICT(client_key) DO UPDATE SET
+                    token_name=CASE WHEN excluded.token_name != '' THEN excluded.token_name ELSE mcp_clients.token_name END,
+                    client_version=CASE WHEN excluded.client_version != '' THEN excluded.client_version ELSE mcp_clients.client_version END,
+                    init_count=mcp_clients.init_count + excluded.init_count,
+                    list_count=mcp_clients.list_count + excluded.list_count,
+                    tool_count=mcp_clients.tool_count + excluded.tool_count,
+                    fail_count=mcp_clients.fail_count + excluded.fail_count,
+                    last_method=CASE WHEN excluded.last_method != '' THEN excluded.last_method ELSE mcp_clients.last_method END,
+                    last_tool=CASE WHEN excluded.last_tool != '' THEN excluded.last_tool ELSE mcp_clients.last_tool END,
+                    last_seen_at=excluded.last_seen_at
+                """;
+            cmd.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
+            cmd.Parameters.AddWithValue("$ck", clientKey);
+            cmd.Parameters.AddWithValue("$ak", authKind);
+            cmd.Parameters.AddWithValue("$tid", tid);
+            cmd.Parameters.AddWithValue("$tname", tname);
+            cmd.Parameters.AddWithValue("$tprefix", tprefix);
+            cmd.Parameters.AddWithValue("$cname", resolvedName);
+            cmd.Parameters.AddWithValue("$cver", resolvedVersion);
+            cmd.Parameters.AddWithValue("$ua", ua);
+            cmd.Parameters.AddWithValue("$ip", ip);
+            cmd.Parameters.AddWithValue("$ic", isInit ? 1 : 0);
+            cmd.Parameters.AddWithValue("$lc", isList ? 1 : 0);
+            cmd.Parameters.AddWithValue("$tc", isTool ? 1 : 0);
+            cmd.Parameters.AddWithValue("$fc", isFail ? 1 : 0);
+            cmd.Parameters.AddWithValue("$lm", Trunc(lastMethodDisplay, 120));
+            cmd.Parameters.AddWithValue("$lt", tool);
+            cmd.Parameters.AddWithValue("$at", now);
+            cmd.ExecuteNonQuery();
+        }
+
+        if (isFail)
+        {
+            if (_authFailAuditCooldown.Count > 2048) _authFailAuditCooldown.Clear();
+            var failKey = $"{ip}|{method}|{tname}|{ua}";
+            var shouldAudit = !_authFailAuditCooldown.TryGetValue(failKey, out var prevAt) || (nowOffset - prevAt).TotalSeconds >= 60;
+            if (shouldAudit)
+            {
+                _authFailAuditCooldown[failKey] = nowOffset;
+                var detail = string.IsNullOrEmpty(tname)
+                    ? $"MCP 鉴权被拒绝 ({method})"
+                    : $"MCP 鉴权被拒绝 ({method}) · 令牌：{tname} {tprefix}".Trim();
+                Audit("mcp:unauthenticated", "-", "mcp.auth_failed", "failed", detail, clientIp: ip, alwaysRecordDetail: true, clientName: displayLabel);
+            }
+        }
+        else if (isNew)
+        {
+            var actor = authKind == "admin_password" ? "mcp:admin" : $"mcp:{tname}";
+            var credDesc = authKind == "admin_password" ? "管理员密码" : $"令牌 {tname} ({tprefix})";
+            Audit(actor, "-", "mcp.client_discovered", "success", $"新 AI 客户端接入：{displayLabel} · {credDesc} · 动作 {lastMethodDisplay}", clientIp: ip, alwaysRecordDetail: true, clientName: displayLabel);
+        }
+
+        return displayLabel;
+    }
+
+    public List<McpClientView> ListMcpClients()
+    {
+        CleanupAudit();
+        var raw = new List<McpClientView>();
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = """
+            SELECT mc.id, mc.auth_kind, mc.token_id, mc.token_name, mc.token_prefix,
+                   mc.client_name, mc.client_version, mc.user_agent, mc.client_ip,
+                   mc.init_count, mc.list_count, mc.tool_count, mc.fail_count,
+                   mc.last_method, mc.last_tool, mc.first_seen_at, mc.last_seen_at,
+                   COALESCE(mt.revoked, 0)
+            FROM mcp_clients mc
+            LEFT JOIN mcp_tokens mt ON mc.token_id != '' AND mc.token_id = mt.id
+            ORDER BY mc.last_seen_at DESC
+            LIMIT 200
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            raw.Add(new McpClientView(
+                r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
+                r.GetString(5), r.GetString(6), r.GetString(7), r.GetString(8),
+                r.GetInt64(9), r.GetInt64(10), r.GetInt64(11), r.GetInt64(12),
+                r.GetString(13), r.GetString(14), r.GetString(15), r.GetString(16),
+                r.GetInt32(17) != 0));
+        }
+
+        var tokenIps = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var tokenNames = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var item in raw)
+        {
+            if (item.AuthKind != "token" || string.IsNullOrEmpty(item.TokenId)) continue;
+            if (!tokenIps.TryGetValue(item.TokenId, out var ips)) tokenIps[item.TokenId] = ips = new(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(item.ClientIp)) ips.Add(item.ClientIp);
+            if (!tokenNames.TryGetValue(item.TokenId, out var names)) tokenNames[item.TokenId] = names = new(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(item.ClientName)) names.Add(item.ClientName);
+        }
+
+        return raw.Select(item =>
+        {
+            if (item.AuthKind != "token" || string.IsNullOrEmpty(item.TokenId)) return item;
+            var multiIp = tokenIps.TryGetValue(item.TokenId, out var ips) && ips.Count > 1;
+            var multiName = tokenNames.TryGetValue(item.TokenId, out var names) && names.Count > 1;
+            return item with { MultiIpWarning = multiIp, MultiClientWarning = multiName };
+        }).ToList();
+    }
+
+    public void DeleteMcpClient(string id)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "DELETE FROM mcp_clients WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", id);
+        if (cmd.ExecuteNonQuery() == 0) throw new ArgumentException("找不到指定的客户端记录。");
+    }
+
+    public void ClearMcpClients()
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "DELETE FROM mcp_clients";
+        cmd.ExecuteNonQuery();
+        _mcpIdentityCache.Clear();
+        Audit("web", "-", "mcp_client.clear", "success");
     }
 
     private static string HashToken(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));

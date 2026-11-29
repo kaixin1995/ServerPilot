@@ -4,6 +4,13 @@ using ModelContextProtocol.Server;
 
 namespace ServerPilot;
 
+public sealed record AuditAmbient(string? ClientIp, string? ClientName = null);
+
+public static class RequestAuditContext
+{
+    public static readonly AsyncLocal<AuditAmbient?> Current = new();
+}
+
 public sealed record McpAuthContext(string Actor, bool ReadOnly, HashSet<string> AllowedTags, HashSet<string> AllowedServerIds)
 {
     public static readonly AsyncLocal<McpAuthContext?> Current = new();
