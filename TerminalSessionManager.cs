@@ -104,13 +104,13 @@ public sealed class TerminalSessionManager : IDisposable
                 EnsureCapacity();
                 var rawSession = await Task.Run(() => _ssh.OpenTerminal(stored.View.Id, cols, rows, "web"), ctx.RequestAborted);
                 var sid = Guid.NewGuid().ToString("N");
-                managed = new ManagedTerminalSession(sid, stored.View, rawSession, Math.Clamp(cols, 20, 400), Math.Clamp(rows, 5, 200), OnSessionEnded);
+                managed = new ManagedTerminalSession(sid, stored.View, rawSession, Math.Clamp(cols, 20, 400), Math.Clamp(rows, 5, 200), OnSessionEnded, _logger);
                 _sessions[sid] = managed;
-                managed.StartReader();
             }
         }
         catch (Exception ex)
         {
+            _logger.LogWarning(ex, "Terminal WebSocket SSH connect failed for server {ServerId}", serverId);
             var msg = Encoding.UTF8.GetBytes($"\r\n\x1b[31m[连接失败] {Errors.Public(ex)}\x1b[0m\r\n");
             if (ws.State == WebSocketState.Open)
             {
@@ -120,7 +120,7 @@ public sealed class TerminalSessionManager : IDisposable
             return;
         }
 
-        await managed.AttachWebSocketAsync(ws, cols, rows, resumed, ctx.RequestAborted, _logger, CloseSession);
+        await managed.AttachWebSocketAsync(ws, cols, rows, resumed, ctx.RequestAborted, CloseSession);
     }
 
     private void OnSessionEnded(string sessionId)
@@ -155,7 +155,9 @@ public sealed class TerminalSessionManager : IDisposable
     {
         private readonly TerminalSession _raw;
         private readonly Action<string> _onEnded;
+        private readonly ILogger<TerminalSessionManager> _logger;
         private readonly CancellationTokenSource _sessionCts = new();
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly object _stateLock = new();
         private readonly byte[] _ring = new byte[RingCapacity];
         private int _ringHead;
@@ -165,9 +167,10 @@ public sealed class TerminalSessionManager : IDisposable
         private WebSocket? _attachedWs;
         private CancellationTokenSource? _attachedCts;
         private long _attachGeneration;
+        private int _readerStarted;
         private volatile bool _disposedFlag;
 
-        public ManagedTerminalSession(string sessionId, ServerView server, TerminalSession raw, int cols, int rows, Action<string> onEnded)
+        public ManagedTerminalSession(string sessionId, ServerView server, TerminalSession raw, int cols, int rows, Action<string> onEnded, ILogger<TerminalSessionManager> logger)
         {
             SessionId = sessionId;
             ServerId = server.Id;
@@ -178,6 +181,7 @@ public sealed class TerminalSessionManager : IDisposable
             Username = server.Username;
             _raw = raw;
             _onEnded = onEnded;
+            _logger = logger;
             Cols = cols;
             Rows = rows;
             CreatedAt = DateTimeOffset.UtcNow;
@@ -209,26 +213,33 @@ public sealed class TerminalSessionManager : IDisposable
             }
         }
 
-        public void StartReader()
+        public void EnsureReaderStarted()
         {
-            _ = Task.Run(async () =>
+            if (Interlocked.Exchange(ref _readerStarted, 1) != 0) return;
+            _ = Task.Factory.StartNew(() =>
             {
                 var buf = new byte[8192];
                 try
                 {
-                    while (!_sessionCts.IsCancellationRequested)
+                    while (!_sessionCts.IsCancellationRequested && !_disposedFlag)
                     {
-                        var n = await _raw.Stream.ReadAsync(buf, _sessionCts.Token);
+                        var n = _raw.Stream.Read(buf, 0, buf.Length);
                         if (n <= 0) break;
                         AppendBytes(buf.AsSpan(0, n));
                     }
                 }
-                catch { }
+                catch (Exception ex) when (_disposedFlag || _sessionCts.IsCancellationRequested || ex is ObjectDisposedException or OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Terminal SSH reader ended with error for session {SessionId} ({Host})", SessionId, Host);
+                }
                 finally
                 {
                     _onEnded(SessionId);
                 }
-            }, _sessionCts.Token);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         private void AppendBytes(ReadOnlySpan<byte> data)
@@ -291,8 +302,7 @@ public sealed class TerminalSessionManager : IDisposable
         }
 
         public async Task AttachWebSocketAsync(
-            WebSocket ws, int cols, int rows, bool resumed, CancellationToken requestAborted,
-            ILogger logger, Func<string, bool> closeSession)
+            WebSocket ws, int cols, int rows, bool resumed, CancellationToken requestAborted, Func<string, bool> closeSession)
         {
             CancellationTokenSource? prevCts;
             long myGen;
@@ -313,17 +323,25 @@ public sealed class TerminalSessionManager : IDisposable
                 _liveWake = new SemaphoreSlim(0, 1);
                 myWake = _liveWake;
                 LastActiveAt = DateTimeOffset.UtcNow;
-                replay = resumed ? CopyRingUnsafe() : [];
+                replay = _ringCount > 0 ? CopyRingUnsafe() : [];
             }
+
+            // Start the SSH stream reader only after _attachedWs is registered so initial banner/prompt is never missed
+            EnsureReaderStarted();
 
             if (prevCts is not null)
             {
                 try { await prevCts.CancelAsync(); } catch { }
             }
 
-            Cols = Math.Clamp(cols, 20, 400);
-            Rows = Math.Clamp(rows, 5, 200);
-            _raw.Resize(Cols, Rows);
+            var clCols = Math.Clamp(cols, 20, 400);
+            var clRows = Math.Clamp(rows, 5, 200);
+            if (clCols != Cols || clRows != Rows)
+            {
+                Cols = clCols;
+                Rows = clRows;
+                _raw.Resize(Cols, Rows);
+            }
 
             var explicitClose = false;
             try
@@ -333,7 +351,7 @@ public sealed class TerminalSessionManager : IDisposable
                     ApiJsonContext.Default.TerminalSessionEvent);
                 await ws.SendAsync(hello, WebSocketMessageType.Text, true, myCts.Token);
 
-                if (resumed && replay.Length > 0)
+                if (replay.Length > 0)
                 {
                     for (var off = 0; off < replay.Length; off += CoalesceMaxChunk)
                     {
@@ -374,9 +392,14 @@ public sealed class TerminalSessionManager : IDisposable
                                 try { ctrl = JsonSerializer.Deserialize(data, ApiJsonContext.Default.TerminalControlMessage); } catch { }
                                 if (ctrl?.Type == "resize")
                                 {
-                                    Cols = Math.Clamp(ctrl.Cols, 20, 400);
-                                    Rows = Math.Clamp(ctrl.Rows, 5, 200);
-                                    _raw.Resize(Cols, Rows);
+                                    var nc = Math.Clamp(ctrl.Cols, 20, 400);
+                                    var nr = Math.Clamp(ctrl.Rows, 5, 200);
+                                    if (nc != Cols || nr != Rows)
+                                    {
+                                        Cols = nc;
+                                        Rows = nr;
+                                        _raw.Resize(Cols, Rows);
+                                    }
                                 }
                                 else if (ctrl?.Type == "close")
                                 {
@@ -392,19 +415,24 @@ public sealed class TerminalSessionManager : IDisposable
                             else if (data.Length > 0)
                             {
                                 lock (_stateLock) LastActiveAt = DateTimeOffset.UtcNow;
-                                await _raw.Stream.WriteAsync(data, myCts.Token);
-                                await _raw.Stream.FlushAsync(myCts.Token);
+                                await WriteToShellAsync(data, myCts.Token);
                             }
                         }
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Terminal WS receiver failed for session {SessionId}", SessionId);
+                    }
                     finally { try { myCts.Cancel(); } catch { } }
                 }, myCts.Token);
 
                 await Task.WhenAny(senderTask, receiverTask);
             }
             catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { }
-            catch (Exception ex) { logger.LogDebug(ex, "Terminal session WS ended for {SessionId}", SessionId); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Terminal session WS ended with error for {SessionId}", SessionId); }
             finally
             {
                 try { myCts.Cancel(); } catch { }
@@ -462,6 +490,24 @@ public sealed class TerminalSessionManager : IDisposable
                     if (remaining < 4096)
                         await Task.Delay(6, ct);
                 }
+            }
+        }
+
+        private async Task WriteToShellAsync(byte[] data, CancellationToken ct)
+        {
+            await _writeLock.WaitAsync(ct);
+            try
+            {
+                await Task.Run(() =>
+                {
+                    if (_disposedFlag || _sessionCts.IsCancellationRequested) return;
+                    _raw.Stream.Write(data, 0, data.Length);
+                    _raw.Stream.Flush();
+                }, ct);
+            }
+            finally
+            {
+                _writeLock.Release();
             }
         }
 

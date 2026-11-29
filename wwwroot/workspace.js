@@ -95,8 +95,10 @@
   let suspendedSessions = [];
   const textEncoder = new TextEncoder();
 
-  const ANSI_SPLIT_RX = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])/g;
+  const MAX_ESC_CARRY = 16384;
+  const ANSI_SPLIT_RX = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()*+\-./#%][ -~]|\x1b[@-~])/g;
   const OSC7_RX = /^\x1b\]7;file:\/\/[^/]*(\/[^\x07\x1b]*)/;
+  const HIGHLIGHT_RX = /(\b(?:ERROR|FATAL|CRITICAL|PANIC|FAILED|Exception|Traceback)\b|\b(?:WARN|WARNING|DEPRECATED|TIMEOUT|RETRY)\b|\b(?:SUCCESS|SUCCEEDED|PASSED|ONLINE|READY)\b|\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b|(?:\/var\/log\/[A-Za-z0-9_.\-/]+|\b[A-Za-z0-9_.@-]+\.service\b))/g;
 
   const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {} };
   const saveLayout = () => { try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch {} };
@@ -242,14 +244,82 @@
   }
 
   // --- Safe UTF-8 + ANSI + OSC 7 + TrueColor Highlighter ---
+  function findIncompleteEscapeStart(text) {
+    let i = text.indexOf('\x1b');
+    while (i >= 0) {
+      const next = text[i + 1];
+      if (next === undefined) return i;
+
+      if (next === '[') {
+        let p = i + 2;
+        while (p < text.length && text.charCodeAt(p) >= 0x30 && text.charCodeAt(p) <= 0x3f) p++;
+        while (p < text.length && text.charCodeAt(p) >= 0x20 && text.charCodeAt(p) <= 0x2f) p++;
+        if (p >= text.length) return i;
+        const c = text.charCodeAt(p);
+        if (c < 0x40 || c > 0x7e) {
+          i = text.indexOf('\x1b', i + 2);
+          continue;
+        }
+        i = text.indexOf('\x1b', p + 1);
+        continue;
+      }
+
+      if (next === ']' || next === 'P' || next === 'X' || next === '^' || next === '_') {
+        let p = i + 2;
+        let end = -1;
+        while (p < text.length) {
+          const ch = text[p];
+          if (ch === '\x07') { end = p + 1; break; }
+          if (ch === '\x1b') {
+            if (p + 1 >= text.length) return i;
+            if (text[p + 1] === '\\') { end = p + 2; break; }
+            break;
+          }
+          p++;
+        }
+        if (p >= text.length && end < 0) return i;
+        i = end >= 0 ? text.indexOf('\x1b', end) : p;
+        continue;
+      }
+
+      if ('()*+-./#%'.includes(next)) {
+        if (i + 2 >= text.length) return i;
+        i = text.indexOf('\x1b', i + 3);
+        continue;
+      }
+
+      i = text.indexOf('\x1b', i + 2);
+    }
+    return -1;
+  }
+
+  function updateSgrFg(p, seq) {
+    if (seq === '\x1bc' || seq === '\x1b[!p') { p.sgrFg = false; return; }
+    if (!seq.startsWith('\x1b[') || !seq.endsWith('m')) return;
+    const body = seq.slice(2, -1);
+    if (!body) { p.sgrFg = false; return; }
+    const params = body.split(';').map(x => (x === '' ? 0 : parseInt(x, 10)));
+    for (let i = 0; i < params.length; i++) {
+      const v = params[i];
+      if (v === 0 || v === 39) p.sgrFg = false;
+      else if ((v >= 30 && v <= 37) || (v >= 90 && v <= 97)) p.sgrFg = true;
+      else if (v === 38) {
+        p.sgrFg = true;
+        if (params[i + 1] === 5) i += 2;
+        else if (params[i + 1] === 2) i += 4;
+      }
+    }
+  }
+
   function colorPlainSegment(text) {
-    if (!text || text.indexOf('\r') >= 0) return text;
-    let out = text.replace(/\b(ERROR|FATAL|CRITICAL|PANIC|FAILED|Exception|Traceback)\b/g, '\x1b[38;2;248;113;113m$1\x1b[39m');
-    out = out.replace(/\b(WARN|WARNING|DEPRECATED|TIMEOUT|RETRY)\b/g, '\x1b[38;2;251;191;36m$1\x1b[39m');
-    out = out.replace(/\b(SUCCESS|SUCCEEDED|PASSED|ONLINE|READY)\b/g, '\x1b[38;2;52;211;153m$1\x1b[39m');
-    out = out.replace(/\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b/g, '\x1b[38;2;56;189;248m$&\x1b[39m');
-    out = out.replace(/(?:\/var\/log\/[A-Za-z0-9_.\-/]+|\b[A-Za-z0-9_.@-]+\.service\b)/g, '\x1b[38;2;167;139;250m$&\x1b[39m');
-    return out;
+    if (!text || text.length < 4 || /\r(?!\n)|\x08/.test(text)) return text;
+    return text.replace(HIGHLIGHT_RX, m => {
+      if (/^(?:ERROR|FATAL|CRITICAL|PANIC|FAILED|Exception|Traceback)$/.test(m)) return `\x1b[38;2;248;113;113m${m}\x1b[39m`;
+      if (/^(?:WARN|WARNING|DEPRECATED|TIMEOUT|RETRY)$/.test(m)) return `\x1b[38;2;251;191;36m${m}\x1b[39m`;
+      if (/^(?:SUCCESS|SUCCEEDED|PASSED|ONLINE|READY)$/.test(m)) return `\x1b[38;2;52;211;153m${m}\x1b[39m`;
+      if (/^\d/.test(m)) return `\x1b[38;2;56;189;248m${m}\x1b[39m`;
+      return `\x1b[38;2;167;139;250m${m}\x1b[39m`;
+    });
   }
 
   function processTerminalText(tab, rawText) {
@@ -257,18 +327,17 @@
     if (!rawText) return '';
     let input = (p.escCarry || '') + rawText;
     p.escCarry = '';
-    const lastEsc = input.lastIndexOf('\x1b');
-    if (lastEsc >= 0 && lastEsc > input.length - 64) {
-      const tail = input.slice(lastEsc);
-      const isComplete = /^(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])$/.test(tail);
-      if (!isComplete) {
-        p.escCarry = tail;
-        input = input.slice(0, lastEsc);
-      }
+    const cut = findIncompleteEscapeStart(input);
+    let rawOverflow = '';
+    if (cut >= 0) {
+      const tail = input.slice(cut);
+      input = input.slice(0, cut);
+      if (tail.length > MAX_ESC_CARRY) rawOverflow = tail;
+      else p.escCarry = tail;
     }
-    if (!input) return '';
+    if (!input && !rawOverflow) return '';
 
-    const parts = input.split(ANSI_SPLIT_RX);
+    const parts = input ? input.split(ANSI_SPLIT_RX) : [];
     let out = '';
     const allowHighlight = prefs.highlight && !p.inReplay;
 
@@ -278,15 +347,16 @@
       if (part[0] === '\x1b') {
         const oscMatch = OSC7_RX.exec(part);
         if (oscMatch) handleOsc7Path(tab, oscMatch[1]);
-        if (part.includes('\x1b[?1049h') || part.includes('\x1b[?47h')) p.altScreen = true;
-        else if (part.includes('\x1b[?1049l') || part.includes('\x1b[?47l')) p.altScreen = false;
+        if (part.includes('\x1b[?1049h') || part.includes('\x1b[?1047h') || part.includes('\x1b[?47h')) p.altScreen = true;
+        else if (part.includes('\x1b[?1049l') || part.includes('\x1b[?1047l') || part.includes('\x1b[?47l')) p.altScreen = false;
+        updateSgrFg(p, part);
         out += part;
       } else {
         const inAlt = p.altScreen || p.term?.buffer?.active?.type === 'alternate';
-        out += (allowHighlight && !inAlt) ? colorPlainSegment(part) : part;
+        out += (allowHighlight && !inAlt && !p.sgrFg) ? colorPlainSegment(part) : part;
       }
     }
-    return out;
+    return out + rawOverflow;
   }
 
   function handleOsc7Path(tab, rawPath) {
@@ -327,6 +397,9 @@
       connectWanted: false,
       inReplay: false,
       altScreen: false,
+      sgrFg: false,
+      lastSentCols: 0,
+      lastSentRows: 0,
       hadOutput: false,
       escCarry: '',
       status: 'idle',
@@ -425,6 +498,10 @@
         sendRaw(p, applyVKeyMods(data));
       });
 
+      term.onResize(({ cols, rows }) => {
+        sendTabResize(p, cols, rows);
+      });
+
       term.onSelectionChange(() => {
         if (!prefs.autoCopy || !term.hasSelection()) return;
         clearTimeout(p.autoCopyTimer);
@@ -451,9 +528,14 @@
           }
           return false;
         }
-        if (ev.type === 'keydown' && (isCtrl || isCmd) && ev.shiftKey && k === 'v') {
-          ev.preventDefault();
-          pasteClipboardToTerm(p);
+        if ((isCtrl || isCmd) && ev.shiftKey && k === 'v') {
+          if (window.isSecureContext && navigator.clipboard?.readText) {
+            if (ev.type === 'keydown') {
+              ev.preventDefault();
+              pasteClipboardToTerm(p);
+            }
+            return false;
+          }
           return false;
         }
         if ((isCtrl || isCmd) && !ev.shiftKey && k === 'v') {
@@ -486,10 +568,16 @@
 
     try {
       p.fitAddon?.fit();
-      if (p.ws?.readyState === WebSocket.OPEN && p.term) {
-        p.ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
-      }
+      if (p.term) sendTabResize(p, p.term.cols, p.term.rows);
     } catch {}
+  }
+
+  function sendTabResize(p, cols, rows, force = false) {
+    if (!p || p.ws?.readyState !== WebSocket.OPEN || !cols || !rows) return;
+    if (!force && p.lastSentCols === cols && p.lastSentRows === rows) return;
+    p.lastSentCols = cols;
+    p.lastSentRows = rows;
+    p.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
   }
 
   function writeToTabTerm(tab, text) {
@@ -600,12 +688,17 @@
     p.decoder = new TextDecoder('utf-8', { fatal: false });
     p.escCarry = '';
     p.altScreen = false;
+    p.sgrFg = false;
     p.inReplay = false;
+    p.lastSentCols = 0;
+    p.lastSentRows = 0;
     setTabStatus(tab, 'busy', p.sessionId ? '恢复会话中…' : '连接 SSH 中…');
     if (tab.id === activeTabId) $('#ws-term-overlay')?.classList.add('hidden');
 
     const cols = p.term?.cols || 120;
     const rows = p.term?.rows || 32;
+    p.lastSentCols = cols;
+    p.lastSentRows = rows;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const q = new URLSearchParams({ cols: String(cols), rows: String(rows) });
     if (p.sessionId) q.set('sessionId', p.sessionId);
@@ -618,7 +711,8 @@
       if (p.ws !== ws) return;
       setTabStatus(tab, 'live', `已连接 ${srv.username}@${srv.host}`);
       if (p.term) {
-        ws.send(JSON.stringify({ type: 'resize', cols: p.term.cols, rows: p.term.rows }));
+        try { p.fitAddon?.fit(); } catch {}
+        sendTabResize(p, p.term.cols, p.term.rows);
         if (tab.id === activeTabId) p.term.focus();
       }
     };
@@ -632,6 +726,9 @@
             if (msg.sessionId) p.sessionId = msg.sessionId;
             if (msg.resumed) {
               p.inReplay = true;
+              p.escCarry = '';
+              p.altScreen = false;
+              p.sgrFg = false;
               p.term?.reset();
             } else if (p.hadOutput) {
               writeToTabTerm(tab, '\r\n\x1b[2m─── 原后台会话已结束，已建立新 Shell ───\x1b[0m\r\n');
@@ -640,7 +737,7 @@
             refreshSuspendedSessions(true);
           } else if (msg.type === 'replay_end') {
             p.inReplay = false;
-            writeToTabTerm(tab, `\r\n\x1b[2m─── 已从后台恢复会话 (${p.sessionId.slice(0, 8)}) ───\x1b[0m\r\n`);
+            C().toast(`已从后台恢复会话 (${p.sessionId.slice(0, 8)})`);
           }
         } catch {}
         return;

@@ -1586,8 +1586,17 @@ function connectTerminal() {
     xterm.focus();
   };
   ws.onmessage = ev => {
-    if (ev.data instanceof ArrayBuffer) xterm?.write(new Uint8Array(ev.data));
-    else if (typeof ev.data === 'string') xterm?.write(ev.data);
+    if (ev.data instanceof ArrayBuffer) {
+      xterm?.write(new Uint8Array(ev.data));
+      return;
+    }
+    if (typeof ev.data === 'string') {
+      try {
+        const ctrl = JSON.parse(ev.data);
+        if (ctrl && (ctrl.type === 'session' || ctrl.type === 'replay_end')) return;
+      } catch {}
+      xterm?.write(ev.data);
+    }
   };
   ws.onerror = () => setTermStatus('连接异常', 'danger');
   ws.onclose = () => {
