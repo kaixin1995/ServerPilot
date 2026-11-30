@@ -192,7 +192,9 @@ public sealed record NotificationConfig(
     bool NotifyOnJobEvent,
     string GotifyUrl = "",
     string GotifyToken = "",
-    int GotifyPriority = 5);
+    int GotifyPriority = 5,
+    bool NotifyOnSecurity = true,
+    bool NotifyOnResourceAlert = false);
 
 public sealed record NotificationConfigView(
     bool Enabled,
@@ -207,7 +209,9 @@ public sealed record NotificationConfigView(
     bool NotifyOnJobEvent,
     string GotifyUrl = "",
     bool HasGotifyToken = false,
-    int GotifyPriority = 5);
+    int GotifyPriority = 5,
+    bool NotifyOnSecurity = true,
+    bool NotifyOnResourceAlert = false);
 
 public sealed record SystemSettingsView(
     bool AuditRecordDetails,
@@ -235,8 +239,13 @@ public sealed record NotificationConfigInput(
     bool NotifyOnJobEvent,
     string? GotifyUrl = null,
     string? GotifyToken = null,
-    int? GotifyPriority = null);
+    int? GotifyPriority = null,
+    bool? NotifyOnSecurity = null,
+    bool? NotifyOnResourceAlert = null);
 public sealed record NotificationTestResult(bool Sent, string Message);
+public sealed record BlockedIpView(string Ip, int FailCount, int LockStrikes, string LastSource, string UserAgent, string LockedUntil, int RemainingSeconds);
+public sealed record PanelSecurityStatusView(List<BlockedIpView> BlockedIps, List<string> KnownLoginIps, int RecentFailures10m, int WarnThreshold, int LockThreshold, int LockMinutes);
+public sealed record UnblockIpInput(string? Ip);
 
 public sealed record BackupExportInput(string? Passphrase);
 public sealed record BackupImportInput(string? Passphrase, string? Payload, bool OverwriteExisting = false);
@@ -390,6 +399,10 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(SystemSettingsView))]
 [JsonSerializable(typeof(NotificationConfigView))]
 [JsonSerializable(typeof(NotificationTestResult))]
+[JsonSerializable(typeof(BlockedIpView))]
+[JsonSerializable(typeof(List<BlockedIpView>))]
+[JsonSerializable(typeof(PanelSecurityStatusView))]
+[JsonSerializable(typeof(UnblockIpInput))]
 [JsonSerializable(typeof(BackupEnvelope))]
 [JsonSerializable(typeof(BackupImportResult))]
 [JsonSerializable(typeof(ConnectionTestResult))]

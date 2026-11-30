@@ -3263,10 +3263,66 @@ async function loadSettings() {
     $('#set-notify-login').checked = n.notifyOnLogin;
     $('#set-notify-pwd').checked = n.notifyOnPasswordChange;
     $('#set-notify-alert').checked = n.notifyOnServerAlert;
+    if ($('#set-notify-security')) $('#set-notify-security').checked = n.notifyOnSecurity ?? true;
+    if ($('#set-notify-resource')) $('#set-notify-resource').checked = n.notifyOnResourceAlert ?? false;
     $('#set-notify-job').checked = n.notifyOnJobEvent;
     syncNotifyChannelFields();
+    loadSecurityStatus();
   } catch (err) { toast(err.message); }
 }
+
+async function loadSecurityStatus() {
+  const badgesEl = $('#sec-summary-badges');
+  const blockedEl = $('#sec-blocked-list');
+  const knownEl = $('#sec-known-ips');
+  if (!badgesEl || !blockedEl || !knownEl) return;
+  try {
+    const st = await api('/api/security/status');
+    const blocked = st.blockedIps || [];
+    const known = st.knownLoginIps || [];
+    badgesEl.innerHTML = `
+      <span class="badge ${blocked.length ? 'danger' : 'ok'}">当前封禁 IP：${blocked.length}</span>
+      <span class="badge ${st.recentFailures10m >= st.warnThreshold ? 'warn' : 'blue'}">近 10 分钟鉴权失败：${st.recentFailures10m} 次</span>
+      <span class="badge blue">已知信任登录 IP：${known.length} 个</span>
+      <span class="badge">策略：${st.warnThreshold} 次告警 · ${st.lockThreshold} 次封禁 ${st.lockMinutes} 分钟</span>`;
+    blockedEl.innerHTML = blocked.length
+      ? blocked.map(b => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid rgba(220,38,38,.25);border-radius:8px;margin-bottom:6px;background:var(--danger-bg,#fef2f2)">
+          <div style="min-width:0">
+            <div class="mono" style="font-size:12.5px;font-weight:600;color:var(--danger)">${escapeHtml(b.ip)} <span class="badge danger" style="margin-left:4px">剩余 ${Math.ceil(b.remainingSeconds / 60)} 分钟</span></div>
+            <div class="footnote" style="margin:2px 0 0">来源：${escapeHtml(b.lastSource || '-')} · 失败 ${b.failCount} 次${b.lockStrikes > 1 ? ` · 第 ${b.lockStrikes} 次封禁` : ''}</div>
+          </div>
+          <button type="button" class="button secondary sm" data-unblock-ip="${escapeHtml(b.ip)}">解封</button>
+        </div>`).join('')
+      : '<p class="footnote">当前无被封禁的来源 IP，面板访问状态正常。</p>';
+    knownEl.innerHTML = known.length
+      ? `<div class="toolbar" style="flex-wrap:wrap;gap:6px">${known.map(ip => `<span class="badge mono">${escapeHtml(ip)}</span>`).join('')}</div>`
+      : '<p class="footnote">暂无历史登录 IP 记录。</p>';
+  } catch (err) {
+    blockedEl.innerHTML = `<p class="error">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+$('#refresh-security-status')?.addEventListener('click', loadSecurityStatus);
+$('#sec-blocked-list')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-unblock-ip]');
+  if (!btn) return;
+  const ip = btn.dataset.unblockIp;
+  if (!confirm(`确认解封来源 IP「${ip}」？`)) return;
+  btn.disabled = true;
+  try {
+    await api('/api/security/unblock-ip', { method: 'POST', body: { ip } });
+    toast(`已解封 IP：${ip}`);
+    await loadSecurityStatus();
+  } catch (err) { toast(err.message); btn.disabled = false; }
+});
+$('#revoke-all-sessions-btn')?.addEventListener('click', async () => {
+  if (!confirm('确认强制所有浏览器与设备的面板会话立即下线？（您当前页面也将退出，需要重新输入管理员密码登录）')) return;
+  try {
+    await api('/api/security/revoke-sessions', { method: 'POST', body: {} });
+    toast('已强制下线全部会话');
+    showLogin();
+  } catch (err) { toast(err.message); }
+});
 
 $('#settings-form').onsubmit = async e => {
   e.preventDefault();
@@ -3294,6 +3350,8 @@ $('#settings-form').onsubmit = async e => {
           notifyOnLogin: $('#set-notify-login').checked,
           notifyOnPasswordChange: $('#set-notify-pwd').checked,
           notifyOnServerAlert: $('#set-notify-alert').checked,
+          notifyOnSecurity: $('#set-notify-security')?.checked ?? true,
+          notifyOnResourceAlert: $('#set-notify-resource')?.checked ?? false,
           notifyOnJobEvent: $('#set-notify-job').checked
         }
       }

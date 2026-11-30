@@ -7,11 +7,11 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
 {
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
 
-    public void Fire(string eventType, string title, string message)
+    public void Fire(string eventType, string title, string message, bool highPriority = false)
     {
         _ = Task.Run(async () =>
         {
-            try { await SendIfEnabledAsync(eventType, title, message); }
+            try { await SendIfEnabledAsync(eventType, title, message, highPriority); }
             catch (Exception ex) { logger.LogWarning("发送通知失败 ({Event}): {Type}", eventType, ex.GetType().Name); }
         });
     }
@@ -33,27 +33,29 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
         {
             throw new ArgumentException("请先填写 Webhook 地址并保存。");
         }
-        await DispatchAsync(cfg, "test", "ServerPilot 通知测试", $"这是一条来自 ServerPilot 的测试通知（{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}）。", ct);
+        await DispatchAsync(cfg, "test", "ServerPilot 通知测试", $"这是一条来自 ServerPilot 的测试通知（{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}）。", false, ct);
         return new(true, "测试通知已发送。");
     }
 
-    private async Task SendIfEnabledAsync(string eventType, string title, string message)
+    private async Task SendIfEnabledAsync(string eventType, string title, string message, bool highPriority)
     {
         var cfg = store.GetNotificationConfig();
         if (!cfg.Enabled) return;
         var shouldSend = eventType switch
         {
             "login" => cfg.NotifyOnLogin,
-            "password" => cfg.NotifyOnPasswordChange,
-            "alert" or "guard" => cfg.NotifyOnServerAlert,
+            "password" or "sensitive" or "guard" => cfg.NotifyOnPasswordChange,
+            "security" => cfg.NotifyOnSecurity,
+            "alert" => cfg.NotifyOnServerAlert,
+            "resource" => cfg.NotifyOnResourceAlert,
             "job" => cfg.NotifyOnJobEvent,
             _ => true
         };
         if (!shouldSend) return;
-        await DispatchAsync(cfg, eventType, title, message, CancellationToken.None);
+        await DispatchAsync(cfg, eventType, title, message, highPriority, CancellationToken.None);
     }
 
-    private async Task DispatchAsync(NotificationConfig cfg, string eventType, string title, string message, CancellationToken ct)
+    private async Task DispatchAsync(NotificationConfig cfg, string eventType, string title, string message, bool highPriority, CancellationToken ct)
     {
         string url;
         string json;
@@ -84,7 +86,9 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
                 if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(cfg.GotifyToken)) return;
                 url = baseUrl.EndsWith("/message", StringComparison.OrdinalIgnoreCase) ? baseUrl : baseUrl + "/message";
                 gotifyKey = cfg.GotifyToken.Trim();
-                json = JsonSerializer.Serialize(new GotifyPayload(title, message, Math.Clamp(cfg.GotifyPriority, 0, 10)), ApiJsonContext.Default.GotifyPayload);
+                var basePrio = Math.Clamp(cfg.GotifyPriority, 0, 10);
+                var effectivePrio = highPriority ? Math.Max(basePrio, 8) : basePrio;
+                json = JsonSerializer.Serialize(new GotifyPayload(title, message, effectivePrio), ApiJsonContext.Default.GotifyPayload);
                 break;
             default:
                 url = cfg.WebhookUrl;
@@ -101,7 +105,11 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
             req.Headers.TryAddWithoutValidation("X-Gotify-Key", gotifyKey);
         using var resp = await _http.SendAsync(req, ct);
         if (!resp.IsSuccessStatusCode)
+        {
+            if (cfg.Channel == "gotify" && (int)resp.StatusCode == 400 && !string.IsNullOrEmpty(gotifyKey) && gotifyKey.StartsWith('C'))
+                throw new InvalidOperationException("Gotify 返回 HTTP 400：您填写的是 C 开头的 Client Token（仅用于接收消息），请在 Gotify「Apps / 应用」中改用 A 开头的 Application Token。");
             throw new InvalidOperationException($"通知服务返回 HTTP {(int)resp.StatusCode}。");
+        }
     }
 
     public void Dispose() => _http.Dispose();

@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Http.Features;
@@ -71,6 +72,7 @@ builder.Services.AddSingleton<AdminPasswordStore>();
 builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddSingleton<CommandApprovalService>();
+builder.Services.AddSingleton<PanelSecurityService>();
 builder.Services.AddHostedService<AuditCleanupService>();
 builder.Services.AddSingleton<SshOperations>();
 builder.Services.AddSingleton<TerminalSessionManager>();
@@ -94,8 +96,12 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     o.Events.OnValidatePrincipal = async context =>
     {
         var passwords = context.HttpContext.RequestServices.GetRequiredService<AdminPasswordStore>();
+        var store = context.HttpContext.RequestServices.GetRequiredService<ServerStore>();
         var version = passwords.Version;
-        if (version is null || context.Principal?.FindFirst("password-version")?.Value != version)
+        var epoch = store.GetSessionEpoch();
+        var claimVer = context.Principal?.FindFirst("password-version")?.Value;
+        var claimEpoch = context.Principal?.FindFirst("session-epoch")?.Value;
+        if (version is null || claimVer != version || (!string.IsNullOrEmpty(claimEpoch) && claimEpoch != epoch))
         {
             context.RejectPrincipal();
             await context.HttpContext.SignOutAsync();
@@ -103,10 +109,18 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     };
 });
 builder.Services.AddAuthorization();
-builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("login", l =>
+builder.Services.AddRateLimiter(o =>
 {
-    l.PermitLimit = 10; l.Window = TimeSpan.FromMinutes(1); l.QueueLimit = 0;
-}));
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.AddPolicy("login", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        ClientIp(ctx),
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 30,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
+});
 var mcpJsonOptions = new JsonSerializerOptions(McpJsonUtilities.DefaultOptions);
 mcpJsonOptions.TypeInfoResolverChain.Insert(0, ApiJsonContext.Default);
 builder.Services.AddMcpServer(o =>
@@ -141,8 +155,12 @@ app.Use(async (ctx, next) =>
 {
     ctx.Response.Headers.XContentTypeOptions = "nosniff";
     ctx.Response.Headers.XFrameOptions = "DENY";
+    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+    ctx.Response.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()";
     ctx.Response.Headers.ContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
     ctx.Response.Headers.CacheControl = "no-store";
+    if (ctx.Request.IsHttps)
+        ctx.Response.Headers["Strict-Transport-Security"] = "max-age=31536000";
     if (!options.AllowedHosts.Contains("*", StringComparer.Ordinal) &&
         !options.AllowedHosts.Contains(ctx.Request.Host.Host, StringComparer.OrdinalIgnoreCase))
     { ctx.Response.StatusCode = 400; await ctx.Response.WriteAsync("Invalid Host header."); return; }
@@ -155,9 +173,39 @@ app.Use(async (ctx, next) =>
         var ua = ctx.Request.Headers.UserAgent.ToString();
         var auth = ctx.Request.Headers.Authorization.ToString();
         var store = ctx.RequestServices.GetRequiredService<ServerStore>();
+        var security = ctx.RequestServices.GetRequiredService<PanelSecurityService>();
+        var notifications = ctx.RequestServices.GetRequiredService<NotificationService>();
+
+        var locked = security.CheckLocked(ip);
+        if (locked.IsLocked)
+        {
+            ctx.Response.StatusCode = 429;
+            ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+            await ctx.Response.WriteAsync(locked.Reason);
+            return;
+        }
+
+        void HandleMcpAuthFail(string reasonLabel)
+        {
+            var outcome = security.RecordFailure(ip, "mcp", ua);
+            if (outcome.JustLocked)
+            {
+                store.Audit("mcp:security", "-", "auth.ip_blocked", "blocked", $"MCP 连续鉴权失败 {outcome.FailCount} 次（{reasonLabel}），已封禁 IP {ip} {outcome.LockSeconds / 60} 分钟 · UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+                notifications.Fire("security", "🚨 安全告警：MCP 暴力试探已自动封禁 IP",
+                    $"来源 IP：{ip}\n失败次数：10 分钟内 {outcome.FailCount} 次\n封禁时长：{outcome.LockSeconds / 60} 分钟{(outcome.Escalated ? "（重复触发已升级封禁）" : "")}\n原因：{reasonLabel}\nUA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}", highPriority: true);
+            }
+            else if (outcome.JustWarned)
+            {
+                store.Audit("mcp:security", "-", "auth.brute_warn", "blocked", $"MCP 连续鉴权失败 {outcome.FailCount} 次（{reasonLabel}）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+                notifications.Fire("security", "⚠️ 安全告警：MCP 接口连续鉴权失败",
+                    $"来源 IP：{ip}\n失败次数：10 分钟内 {outcome.FailCount} 次（达 {PanelSecurityService.LockThreshold} 次将自动封禁 IP）\n原因：{reasonLabel}\nUA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}", highPriority: true);
+            }
+        }
+
         if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
         {
             store.RecordMcpAccess("auth_failed", "", "未提供 Bearer 令牌", "", ip, ua, $"401:missing_bearer ({ctx.Request.Method})", null, null, null);
+            HandleMcpAuthFail("缺少 Bearer 令牌");
             ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return;
         }
         var rawToken = auth[7..].Trim();
@@ -178,6 +226,7 @@ app.Use(async (ctx, next) =>
             else
             {
                 store.RecordMcpAccess("auth_failed", insp.TokenId ?? "", insp.TokenName ?? "未知独立令牌", insp.TokenPrefix ?? "", ip, ua, $"401:{insp.FailureReason}", null, null, null);
+                HandleMcpAuthFail($"无效独立令牌 ({insp.FailureReason})");
                 ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return;
             }
         }
@@ -192,8 +241,11 @@ app.Use(async (ctx, next) =>
         else
         {
             store.RecordMcpAccess("auth_failed", "", "无效令牌或管理员密码", "", ip, ua, "401:invalid_credentials", null, null, null);
+            HandleMcpAuthFail("无效令牌或管理员密码");
             ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return;
         }
+
+        security.RecordAuthSuccess(ip);
 
         var (rpcMethod, initName, initVersion, toolName) = await TryInspectMcpEnvelopeAsync(ctx.Request, ctx.RequestAborted);
         if (string.IsNullOrEmpty(rpcMethod)) rpcMethod = ctx.Request.Method;
@@ -225,33 +277,83 @@ app.UseStaticFiles();
 
 app.MapPost("/api/setup", async Task<IResult> (PasswordSetupInput input, AdminPasswordStore passwords, ServerStore store, HttpContext ctx) =>
 {
+    var ip = ClientIp(ctx);
     var error = ValidatePassword(input.NewPassword, input.ConfirmPassword);
     if (error is not null) return TypedResults.BadRequest(new ErrorResponse(error));
     string? version;
     try { version = passwords.Initialize(input.NewPassword!); }
     catch (IOException) { return ServerError("密码保存失败，请检查数据目录权限。"); }
     catch (UnauthorizedAccessException) { return ServerError("密码保存失败，请检查数据目录权限。"); }
-    if (version is null) return TypedResults.BadRequest(new ErrorResponse("管理员密码已设置，请直接登录。"));
-    var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version)], CookieAuthenticationDefaults.AuthenticationScheme);
+    if (version is null)
+    {
+        store.Audit("web", "-", "auth.setup", "blocked", "尝试重复初始化管理员密码（已拒绝）", clientIp: ip, alwaysRecordDetail: true);
+        return TypedResults.BadRequest(new ErrorResponse("管理员密码已设置，请直接登录。"));
+    }
+    var epoch = store.GetSessionEpoch();
+    store.RecordKnownLoginIp(ip);
+    var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version), new Claim("session-epoch", epoch)], CookieAuthenticationDefaults.AuthenticationScheme);
     await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity));
-    store.Audit("web", "-", "auth.setup", "success", null, null, null, ClientIp(ctx));
+    store.Audit("web", "-", "auth.setup", "success", "首次设置管理员密码", clientIp: ip, alwaysRecordDetail: true);
     return TypedResults.Ok(new OkResponse(true));
 }).RequireRateLimiting("login");
 
-app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, HttpContext ctx) =>
+app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
 {
     if (!passwords.IsConfigured) return TypedResults.BadRequest(new ErrorResponse("尚未设置管理员密码，请先完成首次设置。"));
     var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+
     var version = passwords.Authenticate(input.Password ?? "");
     if (version is null)
     {
-        store.Audit("web", "-", "auth.login", "failed", null, null, null, ip);
+        var fail = security.RecordFailure(ip, "web-login", ua);
+        store.Audit("web", "-", "auth.login", "failed", $"管理员密码错误（10 分钟内第 {fail.FailCount} 次）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+        if (fail.JustLocked)
+        {
+            store.Audit("web", "-", "auth.ip_blocked", "blocked", $"连续输错管理员密码 {fail.FailCount} 次，已自动封禁 IP {ip} {fail.LockSeconds / 60} 分钟", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("security", "🚨 安全告警：有人连续输错密码，已自动封禁 IP",
+                $"来源 IP：{ip}\n错误次数：10 分钟内连续 {fail.FailCount} 次\n处置动作：已自动封禁该 IP {fail.LockSeconds / 60} 分钟{(fail.Escalated ? "（重复触发已升级封禁）" : "")}\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}", highPriority: true);
+            ctx.Response.Headers["Retry-After"] = fail.LockSeconds.ToString();
+            return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse($"连续密码错误过多，来源 IP ({ip}) 已被临时封禁 {fail.LockSeconds / 60} 分钟。"), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+        }
+        if (fail.JustWarned)
+        {
+            store.Audit("web", "-", "auth.brute_warn", "blocked", $"连续输错管理员密码 {fail.FailCount} 次（接近封禁阈值）", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("security", "⚠️ 安全告警：有人连续输入错误密码",
+                $"来源 IP：{ip}\n错误次数：10 分钟内已连续错误 {fail.FailCount} 次（达 {PanelSecurityService.LockThreshold} 次将自动封禁 IP）\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}", highPriority: true);
+        }
         return TypedResults.Unauthorized();
     }
-    var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version)], CookieAuthenticationDefaults.AuthenticationScheme);
+
+    var epoch = store.GetSessionEpoch();
+    var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version), new Claim("session-epoch", epoch)], CookieAuthenticationDefaults.AuthenticationScheme);
     await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity));
-    store.Audit("web", "-", "auth.login", "success", null, null, null, ip);
-    notifications.Fire("login", "ServerPilot 管理员登录", $"来源 IP：{ip}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}");
+    var loginOutcome = security.RecordWebLoginSuccess(ip, store);
+    var loginDetail = loginOutcome.HadRecentFailures
+        ? $"登录成功（注意：近 10 分钟内存在连续错误密码记录）· UA: {ua}"
+        : (loginOutcome.IsNewIp ? $"新 IP 首次登录面板 · UA: {ua}" : $"登录成功 · UA: {ua}");
+    store.Audit("web", "-", "auth.login", "success", loginDetail, clientIp: ip, alwaysRecordDetail: true);
+
+    if (loginOutcome.HadRecentFailures)
+    {
+        notifications.Fire("security", "🚨 严重安全告警：连续输错密码后面板登录成功",
+            $"来源 IP：{ip}{(loginOutcome.IsNewIp ? "（新 IP！）" : "")}\n近期失败：本 IP {loginOutcome.RecentFailuresFromIp} 次 / 全局 {loginOutcome.RecentGlobalFailures} 次\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}\n⚠️ 若非本人操作，请立即进入「安全与设置」点击「强制所有会话下线」并修改管理员密码！", highPriority: true);
+    }
+    else if (loginOutcome.IsNewIp)
+    {
+        notifications.Fire("security", "⚠️ 安全提醒：新 IP 登录管理面板",
+            $"来源 IP：{ip}（首次出现）\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}\n若非本人操作，请立即在「安全与设置」点击「强制所有会话下线」并修改密码。", highPriority: true);
+    }
+    else
+    {
+        notifications.Fire("login", "ServerPilot 管理员登录", $"来源 IP：{ip}\n设备：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}");
+    }
     return TypedResults.Ok(new OkResponse(true));
 }).RequireRateLimiting("login");
 
@@ -262,29 +364,67 @@ app.MapPost("/api/logout", async (HttpContext ctx) => { await ctx.SignOutAsync()
 var api = app.MapGroup("/api").RequireAuthorization();
 
 // --- Account & Settings ---
-api.MapPost("/password", async Task<IResult> (PasswordChangeInput input, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, HttpContext ctx) =>
+api.MapPost("/password", async Task<IResult> (PasswordChangeInput input, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
 {
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+
     var error = ValidatePassword(input.NewPassword, input.ConfirmPassword);
     if (error is not null) return TypedResults.BadRequest(new ErrorResponse(error));
     try
     {
-        if (!passwords.Change(input.CurrentPassword ?? "", input.NewPassword!)) return TypedResults.BadRequest(new ErrorResponse("当前密码不正确。"));
+        if (!passwords.Change(input.CurrentPassword ?? "", input.NewPassword!))
+        {
+            var fail = security.RecordFailure(ip, "password-change", ua);
+            store.Audit("web", "-", "auth.password_change", "failed", $"修改密码时当前密码错误（第 {fail.FailCount} 次）", clientIp: ip, alwaysRecordDetail: true);
+            if (fail.JustLocked || fail.JustWarned)
+                notifications.Fire("security", "⚠️ 安全告警：修改密码校验连续失败", $"来源 IP：{ip}\n失败次数：{fail.FailCount} 次", highPriority: true);
+            return TypedResults.BadRequest(new ErrorResponse("当前密码不正确。"));
+        }
     }
     catch (IOException) { return ServerError("密码保存失败，请检查数据目录权限。"); }
     catch (UnauthorizedAccessException) { return ServerError("密码保存失败，请检查数据目录权限。"); }
-    store.Audit("web", "-", "auth.password_change", "success", null, null, null, ClientIp(ctx));
-    notifications.Fire("password", "ServerPilot 密码已修改", $"来源 IP：{ClientIp(ctx)}\n旧会话已失效。");
+    store.RotateSessionEpoch();
+    store.Audit("web", "-", "auth.password_change", "success", "管理员密码已修改，全部旧会话已失效", clientIp: ip, alwaysRecordDetail: true);
+    notifications.Fire("password", "敏感操作：ServerPilot 管理员密码已修改", $"来源 IP：{ip}\n所有旧会话已强制失效。", highPriority: true);
     await ctx.SignOutAsync();
     return TypedResults.Ok(new PasswordChangedResponse(true));
 }).RequireRateLimiting("login");
+
+api.MapGet("/security/status", (PanelSecurityService security, ServerStore store) => TypedResults.Ok(security.GetStatus(store)));
+api.MapPost("/security/unblock-ip", (UnblockIpInput input, PanelSecurityService security, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    var target = (input.Ip ?? "").Trim();
+    if (string.IsNullOrEmpty(target)) throw new ArgumentException("请指定要解封的 IP 地址。");
+    security.UnblockIp(target);
+    store.Audit("web", "-", "auth.ip_unblocked", "success", $"管理员手动解封 IP：{target}", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(new OkResponse(true));
+}));
+api.MapPost("/security/revoke-sessions", async (ServerStore store, NotificationService notifications, HttpContext ctx) =>
+{
+    var ip = ClientIp(ctx);
+    store.RotateSessionEpoch();
+    store.Audit("web", "-", "auth.revoke_sessions", "success", "管理员已强制下线所有网页会话", clientIp: ip, alwaysRecordDetail: true);
+    notifications.Fire("security", "🚨 安全操作：已强制所有面板会话下线", $"操作来源 IP：{ip}\n所有浏览器与设备均需重新输入管理员密码登录。", highPriority: true);
+    await ctx.SignOutAsync();
+    return TypedResults.Ok(new OkResponse(true));
+});
 
 api.MapGet("/settings", (ServerStore store) => TypedResults.Ok(store.GetSystemSettings()));
 api.MapPut("/settings", (SystemSettingsInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.SaveSystemSettings(input))));
 api.MapPost("/notifications/test", async (NotificationService notifications, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await notifications.SendTestAsync(ct))));
 
 // --- Backup Export / Import ---
-api.MapPost("/backup/export", (BackupExportInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.ExportBackup(input.Passphrase ?? ""))));
-api.MapPost("/backup/import", (BackupImportInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.ImportBackup(input.Passphrase ?? "", input.Payload ?? "", input.OverwriteExisting))));
+api.MapPost("/backup/export", (BackupExportInput input, ServerStore store, NotificationService notifications, HttpContext ctx) => Safe(() =>
+{
+    var env = store.ExportBackup(input.Passphrase ?? "");
+    notifications.Fire("sensitive", "敏感操作：已导出全量加密配置备份", $"来源 IP：{ClientIp(ctx)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}", highPriority: true);
+    return TypedResults.Ok(env);
+})).RequireRateLimiting("login");
+api.MapPost("/backup/import", (BackupImportInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.ImportBackup(input.Passphrase ?? "", input.Payload ?? "", input.OverwriteExisting)))).RequireRateLimiting("login");
 
 // --- Servers, Snapshots, Import, Batch ---
 api.MapGet("/servers", (ServerStore store) => TypedResults.Ok(store.List()));
@@ -414,24 +554,49 @@ api.MapGet("/keys/backup-status", (ServerStore store) => Safe(() => TypedResults
 api.MapGet("/keys/history", (ServerStore store) => Safe(() => TypedResults.Ok(store.ListSharedKeyHistory())));
 api.MapPost("/keys/history/{id}/restore", (string id, KeyHistoryRestoreInput? input, ServerStore store) => Safe(() => TypedResults.Ok(store.RestoreSharedKeyFromHistory(id, input?.Name))));
 api.MapDelete("/keys/history/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteSharedKeyHistory(id); return TypedResults.Ok(new OkResponse(true)); }));
-api.MapPost("/keys/export-zip", (KeyExportZipInput input, ServerStore store, HttpContext ctx) => Safe(() =>
+api.MapPost("/keys/export-zip", (KeyExportZipInput input, ServerStore store, NotificationService notifications, HttpContext ctx) => Safe(() =>
 {
     var bytes = store.ExportKeysZip(input.Passphrase ?? "", input.KeyIds, input.IncludeHistory, input.Mode);
     ctx.Response.Headers.CacheControl = "no-store";
+    notifications.Fire("sensitive", "敏感操作：已批量加密导出 SSH 密钥压缩包", $"来源 IP：{ClientIp(ctx)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}", highPriority: true);
     return TypedResults.File(bytes, "application/zip", $"serverpilot-ssh-keys-{DateTime.UtcNow:yyyyMMdd-HHmmss}.zip");
-}));
-api.MapPost("/keys/{id}/download", (string id, KeyDownloadInput input, AdminPasswordStore passwords, ServerStore store, HttpContext ctx) => Safe(() =>
+})).RequireRateLimiting("login");
+api.MapPost("/keys/{id}/download", (string id, KeyDownloadInput input, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) => Safe(() =>
 {
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
     var fmt = (input.Format ?? "key").Trim().ToLowerInvariant();
-    if (fmt != "pub" && !passwords.Verify(input.AdminPassword ?? ""))
+    if (fmt != "pub")
     {
-        store.Audit("web", "-", "key.download", "failed", $"尝试下载私钥（.{fmt}）时管理员密码校验失败", alwaysRecordDetail: true);
-        return TypedResults.BadRequest(new ErrorResponse("管理员密码不正确，已拒绝下载私钥。"));
+        var locked = security.CheckLocked(ip);
+        if (locked.IsLocked)
+        {
+            ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+            return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+        }
+        if (!passwords.Verify(input.AdminPassword ?? ""))
+        {
+            var fail = security.RecordFailure(ip, "key-download", ua);
+            store.Audit("web", "-", "key.download", "failed", $"尝试下载私钥（.{fmt}）时管理员密码校验失败（第 {fail.FailCount} 次）", clientIp: ip, alwaysRecordDetail: true);
+            if (fail.JustLocked)
+            {
+                store.Audit("web", "-", "auth.ip_blocked", "blocked", $"下载私钥连续输错管理员密码 {fail.FailCount} 次，已封禁 IP {ip}", clientIp: ip, alwaysRecordDetail: true);
+                notifications.Fire("security", "🚨 安全告警：下载私钥连续输错密码，已封禁 IP", $"来源 IP：{ip}\n错误次数：{fail.FailCount} 次\n封禁时长：{fail.LockSeconds / 60} 分钟", highPriority: true);
+            }
+            else if (fail.JustWarned)
+            {
+                notifications.Fire("security", "⚠️ 安全告警：下载私钥连续校验密码失败", $"来源 IP：{ip}\n错误次数：{fail.FailCount} 次", highPriority: true);
+            }
+            return TypedResults.BadRequest(new ErrorResponse("管理员密码不正确，已拒绝下载私钥。"));
+        }
+        security.RecordAuthSuccess(ip);
     }
     var (bytes, contentType, fileName) = store.ExportSingleKeyFile(id, input.FromHistory, fmt, input.ZipPassphrase);
+    if (fmt != "pub")
+        notifications.Fire("sensitive", "敏感操作：已下载 SSH 私钥文件", $"文件：{fileName}（.{fmt}）\n来源 IP：{ip}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}", highPriority: true);
     ctx.Response.Headers.CacheControl = "no-store";
     return TypedResults.File(bytes, contentType, fileName);
-}));
+})).RequireRateLimiting("login");
 api.MapPost("/keys/import-zip", async (HttpRequest req, ServerStore store, CancellationToken ct) => await SafeAsync(async () =>
 {
     if (!req.HasFormContentType) throw new ArgumentException("请选择加密密钥备份文件（.zip 或 .spkeys.enc）。");
@@ -458,7 +623,13 @@ api.MapPut("/snippets/{id}", (string id, SnippetInput input, ServerStore store) 
 api.MapDelete("/snippets/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteSnippet(id); return TypedResults.Ok(); }));
 
 api.MapGet("/tokens", (ServerStore store) => TypedResults.Ok(store.ListMcpTokens()));
-api.MapPost("/tokens", (McpTokenInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.CreateMcpToken(input))));
+api.MapPost("/tokens", (McpTokenInput input, ServerStore store, NotificationService notifications, HttpContext ctx) => Safe(() =>
+{
+    var created = store.CreateMcpToken(input);
+    notifications.Fire("sensitive", "敏感操作：已签发新 MCP 访问令牌",
+        $"令牌：{created.Token.Name} ({created.Token.Prefix})\n权限：{(created.Token.ReadOnly ? "只读" : "读写")}\n来源 IP：{ClientIp(ctx)}", highPriority: true);
+    return TypedResults.Ok(created);
+}));
 api.MapPost("/tokens/{id}/revoke", (string id, ServerStore store) => Safe(() => { store.RevokeMcpToken(id); return TypedResults.Ok(new OkResponse(true)); }));
 api.MapDelete("/tokens/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteMcpToken(id); return TypedResults.Ok(new OkResponse(true)); }));
 

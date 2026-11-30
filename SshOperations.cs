@@ -61,9 +61,17 @@ public sealed class SshOperations : IDisposable
     private readonly CommandApprovalService approvals;
     private readonly ILogger<SshOperations> logger;
 
+    private sealed class ServerAlertState
+    {
+        public bool? Online { get; set; }
+        public bool ResourceAlertActive { get; set; }
+    }
+
     private readonly ConcurrentDictionary<string, SharedSshSlot> _sshSlots = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentStack<PooledItem<SftpClient>>> _sftpPool = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ServerSnapshot> _snapshots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ServerAlertState> _alertStates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _alertStateLock = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
@@ -75,7 +83,14 @@ public sealed class SshOperations : IDisposable
         this.approvals = approvals;
         this.logger = logger;
         foreach (var snap in store.LoadSnapshots())
+        {
             _snapshots[snap.ServerId] = snap;
+            _alertStates[snap.ServerId] = new ServerAlertState
+            {
+                Online = snap.Online,
+                ResourceAlertActive = snap.Online && ((snap.DiskPercent ?? 0) >= 90 || (snap.MemPercent ?? 0) >= 90)
+            };
+        }
         store.ServerChanged += InvalidateServerPool;
         _evictionTimer = new Timer(_ => EvictIdle(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
     }
@@ -619,7 +634,7 @@ public sealed class SshOperations : IDisposable
         {
             store.Audit(actor, serverLabel, "command.guard", "blocked", auditDetail, alwaysRecordDetail: true);
             notifications.Fire("guard", $"高危命令已被硬性拦截（{serverLabel}）",
-                $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}");
+                $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}", highPriority: true);
             throw new CommandGuardException(
                 $"[L1 安全拦截 - {match.Rule}] {match.Reason}（此操作属于毁灭性命令，禁止通过控制台确认或自动化绕过。）",
                 "L1", match.Rule);
@@ -645,7 +660,7 @@ public sealed class SshOperations : IDisposable
             }
 
             notifications.Fire("guard", $"AI 高危命令等待审批（{serverLabel}）",
-                $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。");
+                $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。", highPriority: true);
 
             var (outcome, approvalId) = await approvals.WaitForApprovalAsync(
                 actor, clientName, clientIp, serverLabel, match.Level, match.Rule, match.Reason, command, ct);
@@ -902,10 +917,34 @@ public sealed class SshOperations : IDisposable
             _snapshots[server.View.Id] = snap;
             store.SaveSnapshot(snap);
 
-            var alertTriggered = (diskPct.HasValue && diskPct.Value >= 90) || (memPct.HasValue && memPct.Value >= 90);
-            var prevAlert = prev is { Online: true } && ((prev.DiskPercent ?? 0) >= 90 || (prev.MemPercent ?? 0) >= 90);
-            if (alertTriggered && (!lite || !prevAlert))
-                notifications.Fire("alert", $"服务器资源告警：{server.View.Name}", $"内存：{memPct?.ToString("0.0") ?? "-"}%，磁盘：{diskPct?.ToString("0.0") ?? "-"}%");
+            bool fireRecoveredOnline = false;
+            bool fireResourceAlert = false;
+            bool fireResourceRecovered = false;
+            lock (_alertStateLock)
+            {
+                var alertState = _alertStates.GetOrAdd(server.View.Id, _ => new ServerAlertState());
+                if (alertState.Online == false) fireRecoveredOnline = true;
+                alertState.Online = true;
+
+                var overHigh = (diskPct.HasValue && diskPct.Value >= 90) || (memPct.HasValue && memPct.Value >= 90);
+                var belowRecover = (!diskPct.HasValue || diskPct.Value < 85) && (!memPct.HasValue || memPct.Value < 85);
+                if (!alertState.ResourceAlertActive && overHigh)
+                {
+                    alertState.ResourceAlertActive = true;
+                    fireResourceAlert = true;
+                }
+                else if (alertState.ResourceAlertActive && belowRecover)
+                {
+                    alertState.ResourceAlertActive = false;
+                    fireResourceRecovered = true;
+                }
+            }
+            if (fireRecoveredOnline)
+                notifications.Fire("alert", $"服务器已恢复在线：{server.View.Name}", $"主机 {server.View.Host}:{server.View.Port} 已恢复连接（延迟 {latencyMs}ms）。");
+            if (fireResourceAlert)
+                notifications.Fire("resource", $"服务器资源告警：{server.View.Name}", $"内存：{memPct?.ToString("0.0") ?? "-"}%，磁盘：{diskPct?.ToString("0.0") ?? "-"}%");
+            else if (fireResourceRecovered)
+                notifications.Fire("resource", $"服务器资源告警已恢复：{server.View.Name}", $"内存：{memPct?.ToString("0.0") ?? "-"}%，磁盘：{diskPct?.ToString("0.0") ?? "-"}%");
             return snap;
         }
         catch (Exception e)
@@ -916,7 +955,18 @@ public sealed class SshOperations : IDisposable
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, Errors.Public(e));
             _snapshots[server.View.Id] = snap;
             store.SaveSnapshot(snap);
-            if (!lite || prev is null || prev.Online)
+
+            bool fireOffline = false;
+            lock (_alertStateLock)
+            {
+                var alertState = _alertStates.GetOrAdd(server.View.Id, _ => new ServerAlertState());
+                if (alertState.Online != false)
+                {
+                    alertState.Online = false;
+                    fireOffline = true;
+                }
+            }
+            if (fireOffline)
                 notifications.Fire("alert", $"服务器离线告警：{server.View.Name}", $"主机 {server.View.Host}:{server.View.Port} 连接失败：{Errors.Public(e)}");
             return snap;
         }

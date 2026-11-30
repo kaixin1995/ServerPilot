@@ -662,12 +662,14 @@
               <small>推送时通过 <code>X-Gotify-Key</code> 请求头调用 <code>/message</code>；0–3 低 / 4–7 普通 / 8–10 高优先级强提醒。</small>
             </label>
           </div>
-          <div class="field-title" style="margin-top:6px">触发事件范围</div>
-          <div class="toolbar" style="margin-bottom:18px">
-            <label class="target-chip"><input id="set-notify-login" type="checkbox"> 管理员登录</label>
-            <label class="target-chip"><input id="set-notify-pwd" type="checkbox"> 修改密码</label>
-            <label class="target-chip"><input id="set-notify-alert" type="checkbox"> 告警与高危命令拦截</label>
-            <label class="target-chip"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
+          <div class="field-title" style="margin-top:6px">触发事件范围（仅在关键变化或安全事件时推送，零重复轰炸）</div>
+          <div class="toolbar" style="margin-bottom:18px;flex-wrap:wrap">
+            <label class="target-chip" title="管理员成功登录管理面板时推送"><input id="set-notify-login" type="checkbox"> 管理员登录</label>
+            <label class="target-chip" title="主机首次离线时推一次、恢复在线时推一次，持续离线不重复刷屏"><input id="set-notify-alert" type="checkbox"> 首次掉线与恢复</label>
+            <label class="target-chip" title="修改密码、下载/导出 SSH 私钥、签发 MCP 令牌、导出备份、AI 高危命令审批与拦截"><input id="set-notify-pwd" type="checkbox"> 敏感权限与高危操作</label>
+            <label class="target-chip" title="连续输错密码、暴力破解封禁 IP、MCP 401 爆破、新 IP/异常登录、强制下线（高优先级强提醒）"><input id="set-notify-security" type="checkbox"> 安全告警（高优）</label>
+            <label class="target-chip" title="内存或磁盘使用率首次 ≥90% 时推一次，回落至 <85% 恢复时推一次（默认关）"><input id="set-notify-resource" type="checkbox"> 资源超限（≥90%）</label>
+            <label class="target-chip" title="后台任务启动或终止通知（默认关）"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
           </div>
           <div class="toolbar" style="margin-top:auto;padding-top:12px;border-top:1px solid var(--line)">
             <button type="submit" class="button primary">保存全部系统设置</button>
@@ -675,6 +677,30 @@
           </div>
         </div>
       </form>
+
+      <div class="panel padded" style="margin-bottom:18px">
+        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+          <div>
+            <h2>面板入侵防护与会话安全</h2>
+            <p>按来源 IP 独立防暴力破解（10 分钟内连续 3 次错误即推送安全告警，5 次自动封禁 IP 15 分钟，重复触发升级 60 分钟），并检测新 IP / 异常登录。</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" id="refresh-security-status" class="button secondary sm">↻ 刷新状态</button>
+            <button type="button" id="revoke-all-sessions-btn" class="button danger-btn sm">🚨 强制所有会话下线</button>
+          </div>
+        </div>
+        <div id="sec-summary-badges" class="toolbar" style="margin-bottom:12px;flex-wrap:wrap"></div>
+        <div class="two-col" style="gap:14px">
+          <div>
+            <div class="field-title" style="margin-top:0">当前已封禁 IP</div>
+            <div id="sec-blocked-list"><p class="footnote">暂无被封禁的来源 IP。</p></div>
+          </div>
+          <div>
+            <div class="field-title" style="margin-top:0">历史已信任登录 IP（新 IP 登录将触发高优先级安全提醒）</div>
+            <div id="sec-known-ips"><p class="footnote">暂无记录。</p></div>
+          </div>
+        </div>
+      </div>
 
       <div class="settings-bottom-grid">
         <div class="panel padded">

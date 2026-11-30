@@ -27,6 +27,8 @@ public sealed class ServerStore(AppOptions options)
     private readonly ConcurrentDictionary<string, (string Name, string Version, DateTimeOffset At)> _mcpIdentityCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _authFailAuditCooldown = new(StringComparer.Ordinal);
     private readonly object _keyBackupLock = new();
+    private readonly object _sessionEpochLock = new();
+    private volatile string? _sessionEpochCache;
 
     private string KeyBackupDirectory => Path.Combine(options.DataDirectory, "key-backups");
 
@@ -2302,6 +2304,61 @@ public sealed class ServerStore(AppOptions options)
     public bool GetCommandGuardBlockMcpHighRisk() => GetSetting("command_guard_block_mcp") != "0";
     public string GetCommandGuardCustomRules() => GetSetting("command_guard_custom_rules") ?? "";
 
+    public string GetSessionEpoch()
+    {
+        var cached = _sessionEpochCache;
+        if (!string.IsNullOrEmpty(cached)) return cached;
+        lock (_sessionEpochLock)
+        {
+            if (!string.IsNullOrEmpty(_sessionEpochCache)) return _sessionEpochCache;
+            var existing = GetSetting("session_epoch");
+            if (string.IsNullOrWhiteSpace(existing))
+            {
+                existing = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                SetSetting("session_epoch", existing);
+            }
+            _sessionEpochCache = existing;
+            return existing;
+        }
+    }
+
+    public string RotateSessionEpoch()
+    {
+        lock (_sessionEpochLock)
+        {
+            var next = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            SetSetting("session_epoch", next);
+            _sessionEpochCache = next;
+            return next;
+        }
+    }
+
+    public List<string> GetKnownLoginIps()
+    {
+        var raw = GetSetting("known_login_ips") ?? "";
+        return raw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
+    }
+
+    /// <summary>
+    /// Records a successful web login IP and returns true when it is a brand-new IP (and at least one previous login IP existed).
+    /// </summary>
+    public bool RecordKnownLoginIp(string ip)
+    {
+        var clean = (ip ?? "").Trim();
+        if (string.IsNullOrEmpty(clean) || clean == "unknown") return false;
+        lock (_sessionEpochLock)
+        {
+            var list = GetKnownLoginIps();
+            var hadHistory = list.Count > 0;
+            var existed = list.Any(x => string.Equals(x, clean, StringComparison.OrdinalIgnoreCase));
+            list.RemoveAll(x => string.Equals(x, clean, StringComparison.OrdinalIgnoreCase));
+            list.Insert(0, clean);
+            if (list.Count > 20) list = list.Take(20).ToList();
+            SetSetting("known_login_ips", string.Join(',', list));
+            return hadHistory && !existed;
+        }
+    }
+
     public NotificationConfig GetNotificationConfig()
     {
         var raw = GetSetting("notification_config_enc");
@@ -2366,11 +2423,13 @@ public sealed class ServerStore(AppOptions options)
             var gotifyPriority = input.Notifications.GotifyPriority ?? prev.GotifyPriority;
             if (gotifyPriority is < 0 or > 10)
                 throw new ArgumentException("Gotify 优先级应在 0–10 之间。");
+            var notifyOnSecurity = input.Notifications.NotifyOnSecurity ?? prev.NotifyOnSecurity;
+            var notifyOnResourceAlert = input.Notifications.NotifyOnResourceAlert ?? prev.NotifyOnResourceAlert;
             var next = new NotificationConfig(
                 input.Notifications.Enabled, channel, webhookUrl, tgToken, tgChatId,
                 input.Notifications.NotifyOnLogin, input.Notifications.NotifyOnPasswordChange,
                 input.Notifications.NotifyOnServerAlert, input.Notifications.NotifyOnJobEvent,
-                gotifyUrl, gotifyToken, gotifyPriority);
+                gotifyUrl, gotifyToken, gotifyPriority, notifyOnSecurity, notifyOnResourceAlert);
             var plain = JsonSerializer.SerializeToUtf8Bytes(next, StorageJsonContext.Default.NotificationConfig);
             try { SetSetting("notification_config_enc", EncryptRaw(plain)); }
             finally { CryptographicOperations.ZeroMemory(plain); }
@@ -2383,7 +2442,8 @@ public sealed class ServerStore(AppOptions options)
         c.Enabled, c.Channel, MaskUrl(c.WebhookUrl), !string.IsNullOrEmpty(c.WebhookUrl),
         !string.IsNullOrEmpty(c.TelegramBotToken), c.TelegramChatId,
         c.NotifyOnLogin, c.NotifyOnPasswordChange, c.NotifyOnServerAlert, c.NotifyOnJobEvent,
-        c.GotifyUrl ?? "", !string.IsNullOrEmpty(c.GotifyToken), Math.Clamp(c.GotifyPriority, 0, 10));
+        c.GotifyUrl ?? "", !string.IsNullOrEmpty(c.GotifyToken), Math.Clamp(c.GotifyPriority, 0, 10),
+        c.NotifyOnSecurity, c.NotifyOnResourceAlert);
 
     private static string MaskUrl(string url)
     {
