@@ -182,14 +182,17 @@ public sealed record McpClientView(
 
 public sealed record NotificationConfig(
     bool Enabled,
-    string Channel, // generic | feishu | dingtalk | wecom | telegram
+    string Channel, // generic | feishu | dingtalk | wecom | telegram | gotify
     string WebhookUrl,
     string TelegramBotToken,
     string TelegramChatId,
     bool NotifyOnLogin,
     bool NotifyOnPasswordChange,
     bool NotifyOnServerAlert,
-    bool NotifyOnJobEvent);
+    bool NotifyOnJobEvent,
+    string GotifyUrl = "",
+    string GotifyToken = "",
+    int GotifyPriority = 5);
 
 public sealed record NotificationConfigView(
     bool Enabled,
@@ -201,7 +204,10 @@ public sealed record NotificationConfigView(
     bool NotifyOnLogin,
     bool NotifyOnPasswordChange,
     bool NotifyOnServerAlert,
-    bool NotifyOnJobEvent);
+    bool NotifyOnJobEvent,
+    string GotifyUrl = "",
+    bool HasGotifyToken = false,
+    int GotifyPriority = 5);
 
 public sealed record SystemSettingsView(
     bool AuditRecordDetails,
@@ -226,7 +232,10 @@ public sealed record NotificationConfigInput(
     bool NotifyOnLogin,
     bool NotifyOnPasswordChange,
     bool NotifyOnServerAlert,
-    bool NotifyOnJobEvent);
+    bool NotifyOnJobEvent,
+    string? GotifyUrl = null,
+    string? GotifyToken = null,
+    int? GotifyPriority = null);
 public sealed record NotificationTestResult(bool Sent, string Message);
 
 public sealed record BackupExportInput(string? Passphrase);
@@ -296,6 +305,7 @@ public sealed record DingTalkTextContent(string Content);
 public sealed record WeComWebhookPayload(string Msgtype, WeComTextContent Text);
 public sealed record WeComTextContent(string Content);
 public sealed record TelegramSendPayload(string ChatId, string Text);
+public sealed record GotifyPayload(string Title, string Message, int Priority);
 
 // --- Internal Storage Records ---
 internal sealed record PasswordFile(string Salt, string Hash);
@@ -442,6 +452,7 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(DingTalkWebhookPayload))]
 [JsonSerializable(typeof(WeComWebhookPayload))]
 [JsonSerializable(typeof(TelegramSendPayload))]
+[JsonSerializable(typeof(GotifyPayload))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]

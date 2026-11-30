@@ -3230,9 +3230,12 @@ $('#password-form').onsubmit = async e => {
 };
 
 function syncNotifyChannelFields() {
-  const isTg = $('#set-notify-channel').value === 'telegram';
-  $('#notify-url-wrap').classList.toggle('hidden', isTg);
+  const ch = $('#set-notify-channel').value;
+  const isTg = ch === 'telegram';
+  const isGotify = ch === 'gotify';
+  $('#notify-url-wrap').classList.toggle('hidden', isTg || isGotify);
   $('#notify-tg-wrap').classList.toggle('hidden', !isTg);
+  $('#notify-gotify-wrap')?.classList.toggle('hidden', !isGotify);
 }
 $('#set-notify-channel').onchange = syncNotifyChannelFields;
 
@@ -3251,6 +3254,12 @@ async function loadSettings() {
     $('#set-tg-token').value = '';
     $('#set-tg-token').placeholder = n.hasTelegramToken ? '已保存（留空保留原 Token）' : '输入 Telegram Bot Token';
     $('#set-tg-chatid').value = n.telegramChatId || '';
+    if ($('#set-gotify-url')) $('#set-gotify-url').value = n.gotifyUrl || '';
+    if ($('#set-gotify-token')) {
+      $('#set-gotify-token').value = '';
+      $('#set-gotify-token').placeholder = n.hasGotifyToken ? '已保存（留空保留原 Token）' : '输入 Gotify Application Token';
+    }
+    if ($('#set-gotify-priority')) $('#set-gotify-priority').value = n.gotifyPriority ?? 5;
     $('#set-notify-login').checked = n.notifyOnLogin;
     $('#set-notify-pwd').checked = n.notifyOnPasswordChange;
     $('#set-notify-alert').checked = n.notifyOnServerAlert;
@@ -3264,6 +3273,7 @@ $('#settings-form').onsubmit = async e => {
   const b = e.submitter;
   b.disabled = true;
   try {
+    const gPrioRaw = Number($('#set-gotify-priority')?.value ?? 5);
     await api('/api/settings', {
       method: 'PUT',
       body: {
@@ -3278,6 +3288,9 @@ $('#settings-form').onsubmit = async e => {
           webhookUrl: $('#set-notify-url').value,
           telegramBotToken: $('#set-tg-token').value || null,
           telegramChatId: $('#set-tg-chatid').value,
+          gotifyUrl: $('#set-gotify-url')?.value ?? null,
+          gotifyToken: $('#set-gotify-token')?.value || null,
+          gotifyPriority: Number.isFinite(gPrioRaw) ? gPrioRaw : 5,
           notifyOnLogin: $('#set-notify-login').checked,
           notifyOnPasswordChange: $('#set-notify-pwd').checked,
           notifyOnServerAlert: $('#set-notify-alert').checked,

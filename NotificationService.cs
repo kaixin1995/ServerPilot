@@ -24,6 +24,11 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
             if (string.IsNullOrWhiteSpace(cfg.TelegramBotToken) || string.IsNullOrWhiteSpace(cfg.TelegramChatId))
                 throw new ArgumentException("请先填写 Telegram Bot Token 和 Chat ID 并保存。");
         }
+        else if (cfg.Channel == "gotify")
+        {
+            if (string.IsNullOrWhiteSpace(cfg.GotifyUrl) || string.IsNullOrWhiteSpace(cfg.GotifyToken))
+                throw new ArgumentException("请先填写 Gotify 服务地址和 App Token 并保存。");
+        }
         else if (string.IsNullOrWhiteSpace(cfg.WebhookUrl))
         {
             throw new ArgumentException("请先填写 Webhook 地址并保存。");
@@ -54,6 +59,8 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
         string json;
         var combined = $"[{title}]\n{message}";
 
+        string? gotifyKey = null;
+
         switch (cfg.Channel)
         {
             case "feishu":
@@ -72,6 +79,13 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
                 url = $"https://api.telegram.org/bot{cfg.TelegramBotToken}/sendMessage";
                 json = JsonSerializer.Serialize(new TelegramSendPayload(cfg.TelegramChatId, combined), SnakeCaseJsonContext.Default.TelegramSendPayload);
                 break;
+            case "gotify":
+                var baseUrl = (cfg.GotifyUrl ?? "").Trim().TrimEnd('/');
+                if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(cfg.GotifyToken)) return;
+                url = baseUrl.EndsWith("/message", StringComparison.OrdinalIgnoreCase) ? baseUrl : baseUrl + "/message";
+                gotifyKey = cfg.GotifyToken.Trim();
+                json = JsonSerializer.Serialize(new GotifyPayload(title, message, Math.Clamp(cfg.GotifyPriority, 0, 10)), ApiJsonContext.Default.GotifyPayload);
+                break;
             default:
                 url = cfg.WebhookUrl;
                 json = JsonSerializer.Serialize(new GenericWebhookPayload("ServerPilot", eventType, title, message, DateTimeOffset.UtcNow.ToString("O")), ApiJsonContext.Default.GenericWebhookPayload);
@@ -79,8 +93,13 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
         }
 
         if (string.IsNullOrWhiteSpace(url)) return;
-        using var content = new StringContent(json, Encoding.UTF8, "application/json");
-        using var resp = await _http.PostAsync(url, content, ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+        if (!string.IsNullOrEmpty(gotifyKey))
+            req.Headers.TryAddWithoutValidation("X-Gotify-Key", gotifyKey);
+        using var resp = await _http.SendAsync(req, ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"通知服务返回 HTTP {(int)resp.StatusCode}。");
     }

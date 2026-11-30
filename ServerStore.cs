@@ -2342,7 +2342,7 @@ public sealed class ServerStore(AppOptions options)
         {
             var prev = GetNotificationConfig();
             var channel = (input.Notifications.Channel ?? "generic").Trim().ToLowerInvariant();
-            if (channel is not ("generic" or "feishu" or "dingtalk" or "wecom" or "telegram"))
+            if (channel is not ("generic" or "feishu" or "dingtalk" or "wecom" or "telegram" or "gotify"))
                 throw new ArgumentException("通知渠道无效。");
             var webhookUrl = string.IsNullOrWhiteSpace(input.Notifications.WebhookUrl)
                 ? (input.Notifications.WebhookUrl is null ? prev.WebhookUrl : "")
@@ -2356,10 +2356,21 @@ public sealed class ServerStore(AppOptions options)
             }
             var tgToken = string.IsNullOrWhiteSpace(input.Notifications.TelegramBotToken) ? prev.TelegramBotToken : input.Notifications.TelegramBotToken.Trim();
             var tgChatId = (input.Notifications.TelegramChatId ?? "").Trim();
+            var gotifyUrl = input.Notifications.GotifyUrl is null ? (prev.GotifyUrl ?? "") : input.Notifications.GotifyUrl.Trim().TrimEnd('/');
+            if (!string.IsNullOrEmpty(gotifyUrl))
+            {
+                if (!Uri.TryCreate(gotifyUrl, UriKind.Absolute, out var guri) || guri.Scheme is not ("http" or "https"))
+                    throw new ArgumentException("Gotify 服务地址必须以 http:// 或 https:// 开头。");
+            }
+            var gotifyToken = string.IsNullOrWhiteSpace(input.Notifications.GotifyToken) ? (prev.GotifyToken ?? "") : input.Notifications.GotifyToken.Trim();
+            var gotifyPriority = input.Notifications.GotifyPriority ?? prev.GotifyPriority;
+            if (gotifyPriority is < 0 or > 10)
+                throw new ArgumentException("Gotify 优先级应在 0–10 之间。");
             var next = new NotificationConfig(
                 input.Notifications.Enabled, channel, webhookUrl, tgToken, tgChatId,
                 input.Notifications.NotifyOnLogin, input.Notifications.NotifyOnPasswordChange,
-                input.Notifications.NotifyOnServerAlert, input.Notifications.NotifyOnJobEvent);
+                input.Notifications.NotifyOnServerAlert, input.Notifications.NotifyOnJobEvent,
+                gotifyUrl, gotifyToken, gotifyPriority);
             var plain = JsonSerializer.SerializeToUtf8Bytes(next, StorageJsonContext.Default.NotificationConfig);
             try { SetSetting("notification_config_enc", EncryptRaw(plain)); }
             finally { CryptographicOperations.ZeroMemory(plain); }
@@ -2371,7 +2382,8 @@ public sealed class ServerStore(AppOptions options)
     private static NotificationConfigView MaskNotificationConfig(NotificationConfig c) => new(
         c.Enabled, c.Channel, MaskUrl(c.WebhookUrl), !string.IsNullOrEmpty(c.WebhookUrl),
         !string.IsNullOrEmpty(c.TelegramBotToken), c.TelegramChatId,
-        c.NotifyOnLogin, c.NotifyOnPasswordChange, c.NotifyOnServerAlert, c.NotifyOnJobEvent);
+        c.NotifyOnLogin, c.NotifyOnPasswordChange, c.NotifyOnServerAlert, c.NotifyOnJobEvent,
+        c.GotifyUrl ?? "", !string.IsNullOrEmpty(c.GotifyToken), Math.Clamp(c.GotifyPriority, 0, 10));
 
     private static string MaskUrl(string url)
     {

@@ -629,6 +629,7 @@
             <label>通知渠道
               <select id="set-notify-channel">
                 <option value="generic">通用 Webhook (JSON)</option>
+                <option value="gotify">Gotify 推送</option>
                 <option value="feishu">飞书机器人</option>
                 <option value="dingtalk">钉钉机器人</option>
                 <option value="wecom">企业微信机器人</option>
@@ -645,6 +646,20 @@
             </label>
             <label>Telegram Chat ID
               <input id="set-tg-chatid" placeholder="例如 -1001234567890">
+            </label>
+          </div>
+          <div id="notify-gotify-wrap" class="hidden">
+            <div class="form-grid">
+              <label>Gotify 服务地址
+                <input id="set-gotify-url" placeholder="例如 https://gotify.example.com 或 http://192.168.3.8:8080">
+              </label>
+              <label>Gotify App Token
+                <input id="set-gotify-token" type="password" autocomplete="new-password" placeholder="输入 Gotify Application Token">
+              </label>
+            </div>
+            <label>消息优先级 (0–10)
+              <input id="set-gotify-priority" type="number" min="0" max="10" value="5" style="max-width:160px">
+              <small>推送时通过 <code>X-Gotify-Key</code> 请求头调用 <code>/message</code>；0–3 低 / 4–7 普通 / 8–10 高优先级强提醒。</small>
             </label>
           </div>
           <div class="field-title" style="margin-top:6px">触发事件范围</div>
