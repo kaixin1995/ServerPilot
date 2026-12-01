@@ -916,14 +916,14 @@ function renderServers() {
     const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
     const cardCls = isDisabled ? ' disabled' : (snap && !snap.online ? ' offline' : '');
     const rightAction = isDisabled
-      ? `<button type="button" class="link-button" style="padding:2px 8px;font-size:11px" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>`
+      ? ''
       : `<button type="button" class="link-button secondary-action" style="padding:2px 6px;font-size:11px" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>`;
     const footActions = isDisabled
-      ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}">启用服务器</button>
+      ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>
          <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
-         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（测试 / 删除）">···</button>`
-      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
-         <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
+         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（测试 / 启用 / 删除）">···</button>`
+      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
+         <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
          <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`;
 
@@ -966,11 +966,11 @@ function renderServers() {
       ? `<div class="server-sub mono">↓${fmtRate(snap.netRxBytesPerSec)} · ↑${fmtRate(snap.netTxBytesPerSec)}</div>`
       : '';
     const rowActions = isDisabled
-      ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}">启用</button>
+      ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>
          <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
-      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
-         <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
+      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
+         <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
          <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`;
     return `<tr class="${isDisabled ? 'row-disabled' : ''}">
@@ -1936,9 +1936,12 @@ function renderQuickJumpList(query = '') {
         <div class="server-sub mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}${s.region ? ' · ' + escapeHtml(s.region) : ''}</div>
       </div>
       <div class="quick-jump-actions">
-        <button type="button" class="button primary sm" data-qj-act="terminal" data-qj-id="${s.id}">终端</button>
-        <button type="button" class="button secondary sm" data-qj-act="sftp" data-qj-id="${s.id}">文件</button>
-        <button type="button" class="button secondary sm" data-qj-act="direct" data-qj-id="${s.id}">直连</button>
+        ${s.disabled
+          ? `<button type="button" class="button primary sm" data-qj-act="enable" data-qj-id="${s.id}">启用</button>
+             <button type="button" class="button secondary sm" data-qj-act="edit" data-qj-id="${s.id}">编辑</button>`
+          : `<button type="button" class="button primary sm" data-qj-act="terminal" data-qj-id="${s.id}">工作台</button>
+             <button type="button" class="button secondary sm" data-qj-act="toggle-disable" data-qj-id="${s.id}">禁用</button>
+             <button type="button" class="button secondary sm" data-qj-act="direct" data-qj-id="${s.id}">直连</button>`}
       </div>
     </div>`;
   }).join('');
@@ -1975,7 +1978,7 @@ $('#quick-jump-input').addEventListener('keydown', e => {
     if (target) {
       const s = servers.find(x => x.id === target.dataset.qjId);
       $('#quick-jump-dialog').close();
-      runServerAction(s, 'terminal');
+      runServerAction(s, s?.disabled ? 'enable' : 'terminal');
     }
   }
 });
