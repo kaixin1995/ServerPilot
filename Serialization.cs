@@ -13,7 +13,7 @@ public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPas
 public sealed record OkResponse(bool Ok);
 public sealed record SessionResponse(bool Authenticated, bool NeedsSetup);
 public sealed record PasswordChangedResponse(bool Changed);
-public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null);
+public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null);
 
 // --- Server & SSH Inputs/Outputs ---
 public sealed record CommandInput(string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
@@ -288,7 +288,7 @@ public sealed record SftpExtractInput(string ArchivePath, string TargetDirectory
 public sealed record DockerActionInput(string Action);
 public sealed record DockerActionResult(bool Ok, string Container, string Action, string Message);
 public sealed record CommandGuardCheckInput(string Command);
-public sealed record CommandGuardCheckResult(bool Blocked, bool RequiresConfirmation, string? Level, string? Rule, string? Reason);
+public sealed record CommandGuardCheckResult(bool Blocked, bool RequiresConfirmation, string? Level, string? Rule, string? Reason, string? Summary = null, string? Impact = null);
 public sealed record CommandApprovalView(
     string Id,
     string Actor,
@@ -302,7 +302,9 @@ public sealed record CommandApprovalView(
     string Status,
     string CreatedAt,
     string ExpiresAt,
-    string? DecidedAt);
+    string? DecidedAt,
+    string Summary = "",
+    string Impact = "");
 public sealed record CommandApprovalDecideInput(bool Approve);
 
 // --- Webhook Payloads (AOT-safe) ---

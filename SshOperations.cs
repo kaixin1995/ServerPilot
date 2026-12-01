@@ -616,8 +616,15 @@ public sealed class SshOperations : IDisposable
         return await ExecuteLoggedUnchecked(id, command, seconds, actor, ct);
     }
 
-    internal Task<CommandResult> ExecuteLoggedUnchecked(string id, string command, int seconds, string actor, CancellationToken ct) =>
-        Logged(id, actor, "ssh.execute", s => ExecuteCoreAsync(s, command, seconds, ct), command, r => r.ExitCode);
+    internal Task<CommandResult> ExecuteLoggedUnchecked(string id, string command, int seconds, string actor, CancellationToken ct)
+    {
+        var guardMatch = CommandGuard.Evaluate(command, store.GetCommandGuardEnabled(), store.GetCommandGuardCustomRules());
+        var analysis = CommandExplainer.Explain(command, guardMatch);
+        var detail = store.GetAuditRecordDetails()
+            ? $"含义：{analysis.Summary} · 影响：{analysis.Impact} · 风险：{analysis.RiskLevel} | 命令：{command}"
+            : $"含义：{analysis.Summary} · 影响：{analysis.Impact} · 风险：{analysis.RiskLevel}";
+        return Logged(id, actor, "ssh.execute", s => ExecuteCoreAsync(s, command, seconds, ct), detail, r => r.ExitCode, alwaysRecordDetail: true);
+    }
 
     internal async Task EnsureCommandAllowedAsync(string serverLabel, string command, string actor, bool confirmDangerous, CancellationToken ct = default)
     {
@@ -625,19 +632,20 @@ public sealed class SshOperations : IDisposable
         var match = CommandGuard.Evaluate(command, true, store.GetCommandGuardCustomRules());
         if (match is null) return;
 
+        var analysis = CommandExplainer.Explain(command, match);
         var isMcp = actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase);
         var auditDetail = store.GetAuditRecordDetails()
-            ? $"[{match.Level}] {match.Rule} | {command}"
-            : $"[{match.Level}] {match.Rule}";
+            ? $"[{match.Level}] {match.Rule} · 含义：{analysis.Summary} · 影响：{analysis.Impact} | 命令：{command}"
+            : $"[{match.Level}] {match.Rule} · 含义：{analysis.Summary} · 影响：{analysis.Impact}";
 
         if (match.Level == "L1")
         {
             store.Audit(actor, serverLabel, "command.guard", "blocked", auditDetail, alwaysRecordDetail: true);
             notifications.Fire("guard", $"高危命令已被硬性拦截（{serverLabel}）",
-                $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}", highPriority: true);
+                $"来源：{actor}\n含义：{analysis.Summary}\n影响：{analysis.Impact}\n规则：{match.Rule}\n原命令：{ServerStore.RedactDetail(command)}", highPriority: true);
             throw new CommandGuardException(
-                $"[L1 安全拦截 - {match.Rule}] {match.Reason}（此操作属于毁灭性命令，禁止通过控制台确认或自动化绕过。）",
-                "L1", match.Rule);
+                $"[L1 安全拦截 - {match.Rule}] {analysis.Summary}：{analysis.Impact}（毁灭性操作，禁止绕过。）",
+                "L1", match.Rule, analysis.Summary, analysis.Impact);
         }
 
         if (isMcp)
@@ -645,7 +653,7 @@ public sealed class SshOperations : IDisposable
             if (!store.GetCommandGuardBlockMcpHighRisk())
             {
                 notifications.Fire("guard", $"AI 正在执行高危命令（告警放行：{serverLabel}）",
-                    $"来源：{actor}\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}");
+                    $"来源：{actor}\n含义：{analysis.Summary}\n影响：{analysis.Impact}\n规则：{match.Rule}\n原命令：{ServerStore.RedactDetail(command)}");
                 return;
             }
 
@@ -655,38 +663,38 @@ public sealed class SshOperations : IDisposable
 
             if (approvals.TryConsumePreApproved(actor, serverLabel, command, out var preId))
             {
-                store.Audit(actor, serverLabel, "command.guard_approve", "success", $"[L2] 已使用预先批准单 #{preId} 放行：{match.Rule} | {command}", alwaysRecordDetail: true);
+                store.Audit(actor, serverLabel, "command.guard_approve", "success", $"[L2] 已使用预先批准单 #{preId} 放行 · 含义：{analysis.Summary} · 影响：{analysis.Impact} | 命令：{command}", alwaysRecordDetail: true);
                 return;
             }
 
             notifications.Fire("guard", $"AI 高危命令等待审批（{serverLabel}）",
-                $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n规则：{match.Rule}\n说明：{match.Reason}\n命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。", highPriority: true);
+                $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n含义：{analysis.Summary}\n影响：{analysis.Impact}\n命中规则：{match.Rule}\n原命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。", highPriority: true);
 
             var (outcome, approvalId) = await approvals.WaitForApprovalAsync(
-                actor, clientName, clientIp, serverLabel, match.Level, match.Rule, match.Reason, command, ct);
+                actor, clientName, clientIp, serverLabel, match.Level, match.Rule, match.Reason, analysis.Summary, analysis.Impact, command, ct);
 
             if (outcome == CommandApprovalService.Decision.Approved)
             {
-                store.Audit(actor, serverLabel, "command.guard_approve", "success", $"[L2] 管理员在 Web 控制台批准放行（审批单 #{approvalId}）：{match.Rule} | {command}", alwaysRecordDetail: true);
+                store.Audit(actor, serverLabel, "command.guard_approve", "success", $"[L2] Web 控制台批准放行（#{approvalId}）· 含义：{analysis.Summary} · 影响：{analysis.Impact} | 命令：{command}", alwaysRecordDetail: true);
                 return;
             }
 
             if (outcome == CommandApprovalService.Decision.Rejected)
             {
-                store.Audit(actor, serverLabel, "command.guard_reject", "blocked", $"[L2] 管理员在 Web 控制台拒绝放行（审批单 #{approvalId}）：{match.Rule} | {command}", alwaysRecordDetail: true);
+                store.Audit(actor, serverLabel, "command.guard_reject", "blocked", $"[L2] Web 控制台拒绝放行（#{approvalId}）· 含义：{analysis.Summary} · 影响：{analysis.Impact} | 命令：{command}", alwaysRecordDetail: true);
                 throw new CommandGuardException(
-                    $"[L2 审批已拒绝 - {match.Rule}] 管理员在 ServerPilot Web 控制台拒绝了该高危命令（审批单 #{approvalId}）。",
-                    "L2", match.Rule);
+                    $"[L2 审批已拒绝 - {match.Rule}] 管理员拒绝了「{analysis.Summary}」（审批单 #{approvalId}）。",
+                    "L2", match.Rule, analysis.Summary, analysis.Impact);
             }
 
-            store.Audit(actor, serverLabel, "command.guard", "blocked", $"[L2] 等待 Web 审批超时（审批单 #{approvalId}）：{match.Rule} | {command}", alwaysRecordDetail: true);
+            store.Audit(actor, serverLabel, "command.guard", "blocked", $"[L2] 等待 Web 审批超时（#{approvalId}）· 含义：{analysis.Summary} · 影响：{analysis.Impact} | 命令：{command}", alwaysRecordDetail: true);
             throw new CommandGuardException(
-                $"[L2 高危审批超时 - {match.Rule}] {match.Reason} 已在 ServerPilot Web 控制台弹出审批单（#{approvalId}），90 秒内未收到管理员批准已暂停拦截。若管理员在控制台点击批准后，重新发起相同命令即可自动放行。",
-                "L2", match.Rule);
+                $"[L2 高危审批超时 - {match.Rule}] {analysis.Summary}（{analysis.Impact}）已在控制台弹出审批单（#{approvalId}），90 秒内未批准已暂停拦截。",
+                "L2", match.Rule, analysis.Summary, analysis.Impact);
         }
 
         if (!confirmDangerous)
-            throw new CommandGuardException($"[L2 高危提醒 - {match.Rule}] {match.Reason}", "L2", match.Rule);
+            throw new CommandGuardException($"[L2 高危提醒 - {match.Rule}] {analysis.Impact}", "L2", match.Rule, analysis.Summary, analysis.Impact);
     }
 
     internal Task<CommandResult> ExecuteInternalAsync(StoredServer server, string command, int seconds, CancellationToken ct) =>
@@ -2061,10 +2069,18 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
         var stored = store.Get(server);
         await ssh.EnsureCommandAllowedAsync(stored.View.Name, command, actor, confirmDangerous, ct);
         var id = Guid.NewGuid().ToString("N");
-        var result = await ssh.ExecuteLoggedUnchecked(stored.View.Id, BuildStartScript(id, command, timeoutSeconds), 30, actor, ct);
+        var analysis = CommandExplainer.Explain(command);
+        var result = await ssh.ExecuteInternalAsync(stored, BuildStartScript(id, command, timeoutSeconds), 30, ct);
         if (result.ExitCode != 0 || !result.Stdout.Contains("__SP_STARTED__", StringComparison.Ordinal))
+        {
+            store.Audit(actor, stored.View.Name, "job.start", "failed", $"含义：后台任务（{analysis.Summary}）启动失败 | 命令：{command}", alwaysRecordDetail: true);
             throw new InvalidOperationException("启动后台任务失败：" + (result.Stderr.Length > 0 ? result.Stderr : result.Stdout));
-        notifications.Fire("job", $"后台任务已启动：{stored.View.Name}", $"jobId={id}\n命令：{ServerStore.RedactDetail(command)}");
+        }
+        var jobDetail = store.GetAuditRecordDetails()
+            ? $"含义：启动后台任务（{analysis.Summary}）· 影响：{analysis.Impact} · jobId={id} | 命令：{command}"
+            : $"含义：启动后台任务（{analysis.Summary}）· 影响：{analysis.Impact} · jobId={id}";
+        store.Audit(actor, stored.View.Name, "job.start", "success", jobDetail, alwaysRecordDetail: true);
+        notifications.Fire("job", $"后台任务已启动：{stored.View.Name}", $"含义：{analysis.Summary}\n影响：{analysis.Impact}\njobId={id}\n命令：{ServerStore.RedactDetail(command)}");
         return new(id, stored.View.Name, "~/.serverpilot-jobs/" + id, "running",
             "任务状态与输出保存在远端 ~/.serverpilot-jobs，服务重启或断线后仍可查询。");
     }

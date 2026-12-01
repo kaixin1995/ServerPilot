@@ -24,6 +24,8 @@ public sealed class CommandApprovalService
         public required string Level { get; init; }
         public required string Rule { get; init; }
         public required string Reason { get; init; }
+        public required string Summary { get; init; }
+        public required string Impact { get; init; }
         public required string Command { get; init; }
         public required string FingerKey { get; init; }
         public required DateTimeOffset CreatedAt { get; init; }
@@ -75,6 +77,8 @@ public sealed class CommandApprovalService
         string level,
         string rule,
         string reason,
+        string summary,
+        string impact,
         string command)
     {
         Prune();
@@ -101,6 +105,8 @@ public sealed class CommandApprovalService
                 Level = level,
                 Rule = rule,
                 Reason = reason,
+                Summary = summary,
+                Impact = impact,
                 Command = command,
                 FingerKey = fingerKey,
                 CreatedAt = now,
@@ -119,13 +125,15 @@ public sealed class CommandApprovalService
         string level,
         string rule,
         string reason,
+        string summary,
+        string impact,
         string command,
         CancellationToken ct)
     {
         if (TryConsumePreApproved(actor, serverLabel, command, out var existingId))
             return (Decision.Approved, existingId!);
 
-        var (id, task, _) = CreateOrAttachPending(actor, clientName, clientIp, serverLabel, level, rule, reason, command);
+        var (id, task, _) = CreateOrAttachPending(actor, clientName, clientIp, serverLabel, level, rule, reason, summary, impact, command);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(WaitTimeout);
@@ -252,5 +260,7 @@ public sealed class CommandApprovalService
         e.Status.ToString().ToLowerInvariant(),
         e.CreatedAt.ToString("O"),
         e.ExpiresAt.ToString("O"),
-        e.DecidedAt?.ToString("O"));
+        e.DecidedAt?.ToString("O"),
+        e.Summary,
+        e.Impact);
 }

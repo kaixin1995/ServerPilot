@@ -4,11 +4,13 @@ namespace ServerPilot;
 
 public sealed record CommandGuardMatch(string Level, string Rule, string Reason);
 
-public sealed class CommandGuardException(string message, string level, string rule)
+public sealed class CommandGuardException(string message, string level, string rule, string? summary = null, string? impact = null)
     : InvalidOperationException(message)
 {
     public string Level { get; } = level;
     public string Rule { get; } = rule;
+    public string? Summary { get; } = summary;
+    public string? Impact { get; } = impact;
 }
 
 public static class CommandGuard
@@ -56,8 +58,11 @@ public static class CommandGuard
         ("系统关机与重启", "检测到可能导致实例离线或中断服务的关机/重启指令。",
             new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+)?(?:reboot|shutdown|poweroff|halt|telinit)\b|(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?init\s+[016]\b|(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?systemctl\s+(?:reboot|poweroff|halt|isolate\s+rescue)\b", RxOpts, RxTimeout)),
 
-        ("高危网络与 SSH 断连操作", "检测到清空防火墙规则或停止 SSH/网络服务，可能导致失联。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:(?:iptables|ip6tables)\s+(?:-[FXZ]\b|--flush\b|--delete-chain\b)|ufw\s+(?:disable|reset)\b|nft\s+flush\s+ruleset\b|systemctl\s+(?:stop|disable|mask)\s+(?:sshd?|network(?:ing|Manager)?)(?:\.service)?\b)", RxOpts, RxTimeout)),
+        ("高危网络与 SSH 断连操作", "检测到清空防火墙规则、设默认策略为 DROP 或停止 SSH/网络服务，可能导致失联。",
+            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:(?:iptables|ip6tables)\s+(?:-[FXZ]\b|--flush\b|--delete-chain\b|-P\s+\S+\s+DROP\b)|ufw\s+(?:disable|reset)\b|nft\s+flush\s+ruleset\b|systemctl\s+(?:stop|disable|mask)\s+(?:sshd?|network(?:ing|Manager)?|firewalld|ufw)(?:\.service)?\b)", RxOpts, RxTimeout)),
+
+        ("关键进程强杀操作", "检测到强杀 PID 1 或 sshd/systemd 等关键系统进程，可能导致服务中断或失联。",
+            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:kill\s+-9\s+1(?:\s|$|[;&|])|(?:pkill|killall)\b[^;&|\n]*\bsshd?\b)", RxOpts, RxTimeout)),
 
         ("批量删除或清理容器与卷", "检测到高危批量删除容器/镜像/数据卷命令，可能丢失持久化数据。",
             new(@"\b(?:docker|podman)\s+(?:system\s+prune\b[^;&|\n]*(?:-a\b|--all\b|--volumes\b)|volume\s+prune\b|(?:rm|rmi)\b[^;&|\n]*-f[^;&|\n]*\$\()", RxOpts, RxTimeout)),

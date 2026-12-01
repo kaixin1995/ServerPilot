@@ -605,7 +605,7 @@ public sealed class ServerStore(AppOptions options)
         s = Regex.Replace(s, @"(?i)(Bearer\s+)([A-Za-z0-9\-._~+/]+=*)", "$1***");
         s = Regex.Replace(s, @"(?i)(sshpass\s+-p\s+)(\S+)", "$1***");
         s = Regex.Replace(s, @"(?i)(mysql[^\n]*?\s-p)([^\s;]+)", "$1***");
-        return s.Length > 500 ? s[..500] + "…" : s;
+        return s.Length > 1000 ? s[..1000] + "…" : s;
     }
 
     public void CleanupAudit()

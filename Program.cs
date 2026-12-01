@@ -520,10 +520,12 @@ api.MapGet("/servers/{id}/services", async (string id, SshOperations ssh, Cancel
     await SafeAsync(async () => TypedResults.Ok(await ssh.GetServiceStatus(id, failedOnly, unit, "web", ct))));
 api.MapPost("/command-guard/check", (CommandGuardCheckInput input, ServerStore store) => Safe(() =>
 {
-    var match = CommandGuard.Evaluate(input.Command ?? "", store.GetCommandGuardEnabled(), store.GetCommandGuardCustomRules());
-    return match is null
-        ? TypedResults.Ok(new CommandGuardCheckResult(false, false, null, null, null))
-        : TypedResults.Ok(new CommandGuardCheckResult(match.Level == "L1", match.Level == "L2", match.Level, match.Rule, match.Reason));
+    var cmd = input.Command ?? "";
+    var match = CommandGuard.Evaluate(cmd, store.GetCommandGuardEnabled(), store.GetCommandGuardCustomRules());
+    if (match is null)
+        return TypedResults.Ok(new CommandGuardCheckResult(false, false, null, null, null));
+    var analysis = CommandExplainer.Explain(cmd, match);
+    return TypedResults.Ok(new CommandGuardCheckResult(match.Level == "L1", match.Level == "L2", match.Level, match.Rule, match.Reason, analysis.Summary, analysis.Impact));
 }));
 api.MapGet("/approvals/pending", (CommandApprovalService approvals) => TypedResults.Ok(approvals.ListPending()));
 api.MapGet("/approvals", (CommandApprovalService approvals, int limit = 30) => TypedResults.Ok(approvals.ListRecent(limit)));
@@ -780,13 +782,13 @@ static IResult ServerError(string message) =>
 static IResult Safe(Func<IResult> action)
 {
     try { return action(); }
-    catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule)); }
+    catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule, ex.Summary, ex.Impact)); }
     catch (Exception e) { return TypedResults.BadRequest(new ErrorResponse(Errors.Public(e))); }
 }
 static async Task<IResult> SafeAsync(Func<Task<IResult>> action)
 {
     try { return await action(); }
-    catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule)); }
+    catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule, ex.Summary, ex.Impact)); }
     catch (Exception e) { return TypedResults.BadRequest(new ErrorResponse(Errors.Public(e))); }
 }
 

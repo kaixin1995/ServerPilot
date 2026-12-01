@@ -213,6 +213,8 @@ async function api(path, { method = 'GET', body } = {}) {
       err.requiresConfirmation = !!data.requiresConfirmation;
       err.guardLevel = data.guardLevel || null;
       err.guardRule = data.guardRule || null;
+      err.guardSummary = data.guardSummary || null;
+      err.guardImpact = data.guardImpact || null;
     }
     throw err;
   }
@@ -220,10 +222,11 @@ async function api(path, { method = 'GET', body } = {}) {
   return res.json();
 }
 
-function confirmDangerousCommand({ rule, message, command, targetLabel }) {
+function confirmDangerousCommand({ rule, summary, impact, message, command, targetLabel }) {
   const dlg = $('#guard-confirm-dialog');
   $('#guard-confirm-rule').textContent = rule ? `L2 高危拦截 · ${rule}` : 'L2 高危命令确认';
-  $('#guard-confirm-reason').textContent = message || '';
+  if ($('#guard-confirm-summary')) $('#guard-confirm-summary').textContent = summary || rule || '高危或敏感操作命令';
+  $('#guard-confirm-reason').textContent = impact || message || '';
   $('#guard-confirm-target').textContent = targetLabel || '—';
   $('#guard-confirm-cmd').textContent = command || '';
   return new Promise(resolve => {
@@ -253,6 +256,8 @@ async function runWithGuard(sendRequest, command, targetLabel) {
     if (!err.requiresConfirmation) throw err;
     const approved = await confirmDangerousCommand({
       rule: err.guardRule,
+      summary: err.guardSummary,
+      impact: err.guardImpact,
       message: err.message,
       command,
       targetLabel
@@ -309,7 +314,8 @@ function openMcpApprovalDialog(item) {
   $('#mcp-appr-client').textContent = clientDesc || 'MCP 客户端';
   $('#mcp-appr-ip').textContent = `${item.clientIp || '—'} · #${item.id}`;
   $('#mcp-appr-server').textContent = item.server || '—';
-  $('#mcp-appr-reason').textContent = item.reason || '';
+  if ($('#mcp-appr-summary')) $('#mcp-appr-summary').textContent = item.summary || item.rule || '敏感系统命令';
+  $('#mcp-appr-reason').textContent = item.impact || item.reason || '';
   $('#mcp-appr-cmd').textContent = item.command || '';
   $('#mcp-appr-error').textContent = '';
   $('#mcp-appr-approve').disabled = false;
@@ -3201,7 +3207,11 @@ $('#audit-rows').onclick = e => {
     <div class="audit-meta-item"><small>来源 IP</small><strong class="mono">${escapeHtml(r.clientIp || '—')}</strong></div>
     <div class="audit-meta-item"><small>服务器与操作</small><strong class="mono">${escapeHtml(r.server)} · ${escapeHtml(r.action)}</strong></div>
     <div class="audit-meta-item"><small>执行结果 / 耗时</small><strong>${resText}${r.durationMs != null ? ' · ' + r.durationMs + 'ms' : ''}${r.exitCode != null ? ' · rc=' + r.exitCode : ''}</strong></div>`;
-  $('#audit-detail-text').textContent = r.detail || '（无详细命令或路径记录；可在“安全与设置”中开启详情记录）';
+  const rawDetail = r.detail || '';
+  const formattedDetail = rawDetail
+    ? rawDetail.replace(/\s*·\s*(影响：|风险：)/g, '\n$1').replace(/\s*\|\s*(命令：)/g, '\n$1')
+    : '（无详细命令或路径记录；可在“安全与设置”中开启详情记录）';
+  $('#audit-detail-text').textContent = formattedDetail;
   $('#audit-detail-dialog').showModal();
 };
 $('#copy-audit-detail').onclick = () => copyText($('#audit-detail-text').textContent, '已复制详情');

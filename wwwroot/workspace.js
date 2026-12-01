@@ -1452,7 +1452,7 @@
       if (check?.blocked) return C().toast(`安全策略已拦截 [${check.rule}]: ${check.reason}`);
       if (check?.requiresConfirmation) {
         const ok = await C().confirmDangerousCommand({
-          rule: check.rule, message: check.reason, command: text, targetLabel: targets.map(t => t.title).join(', ')
+          rule: check.rule, summary: check.summary, impact: check.impact, message: check.reason, command: text, targetLabel: targets.map(t => t.title).join(', ')
         });
         if (!ok) return C().toast('已取消发送');
       }
