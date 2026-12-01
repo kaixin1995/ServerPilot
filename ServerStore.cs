@@ -12,12 +12,12 @@ namespace ServerPilot;
 public sealed record ServerInput(string? Name, string? Host, int Port, string? Username, string? AuthType, string? Password, string? PrivateKey, string? Passphrase, string? HostFingerprint, string? Tags, string? Notes,
     bool UseServiceKey = false, bool TryKeyboard = false, string? Proxy = null, string? AllowedRemotePaths = null, string? SharedKeyId = null, string? JumpServerId = null,
     string? Provider = null, string? Region = null, string? ExpiresAt = null, string? BillingCycle = null, string? RenewalPrice = null,
-    double? TrafficLimitGb = null, int? TrafficResetDay = null);
+    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false);
 public sealed record SharedKeyInput(string? Name, string? PrivateKey, string? Passphrase, string? Notes = null);
 public sealed record ServerView(string Id, string Name, string Host, int Port, string Username, string AuthType, string HostFingerprint, string Tags, string Notes, string UpdatedAt,
     bool UseServiceKey, bool TryKeyboard, string Proxy, string AllowedRemotePaths, string JumpServerId = "", string SharedKeyId = "",
     string Provider = "", string Region = "", string ExpiresAt = "", string BillingCycle = "", string RenewalPrice = "",
-    double? TrafficLimitGb = null, int? TrafficResetDay = null);
+    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false);
 public sealed record Credential(string? Password, string? PrivateKey, string? Passphrase, string? ProxyUrl = null);
 public sealed record StoredServer(ServerView View, Credential Credential);
 
@@ -54,7 +54,7 @@ public sealed class ServerStore(AppOptions options)
                 allowed_remote_paths TEXT NOT NULL DEFAULT '', jump_server_id TEXT NOT NULL DEFAULT '', shared_key_id TEXT NOT NULL DEFAULT '',
                 provider TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '', expires_at TEXT NOT NULL DEFAULT '',
                 billing_cycle TEXT NOT NULL DEFAULT '', renewal_price TEXT NOT NULL DEFAULT '',
-                traffic_limit_gb REAL, traffic_reset_day INTEGER);
+                traffic_limit_gb REAL, traffic_reset_day INTEGER, disabled INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL,
                 server_name TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL,
@@ -132,7 +132,8 @@ public sealed class ServerStore(AppOptions options)
             ("billing_cycle", "ALTER TABLE servers ADD COLUMN billing_cycle TEXT NOT NULL DEFAULT ''"),
             ("renewal_price", "ALTER TABLE servers ADD COLUMN renewal_price TEXT NOT NULL DEFAULT ''"),
             ("traffic_limit_gb", "ALTER TABLE servers ADD COLUMN traffic_limit_gb REAL"),
-            ("traffic_reset_day", "ALTER TABLE servers ADD COLUMN traffic_reset_day INTEGER")
+            ("traffic_reset_day", "ALTER TABLE servers ADD COLUMN traffic_reset_day INTEGER"),
+            ("disabled", "ALTER TABLE servers ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
         ]);
         EnsureTableColumns(c, "shared_keys", [
             ("algorithm", "ALTER TABLE shared_keys ADD COLUMN algorithm TEXT NOT NULL DEFAULT ''"),
@@ -204,24 +205,24 @@ public sealed class ServerStore(AppOptions options)
         r.GetString(5), r.GetString(6), r.GetString(7), r.GetString(8), r.GetString(9),
         r.GetInt32(10) != 0, r.GetInt32(11) != 0, MaskProxy(r.GetString(12)), r.GetString(13), r.GetString(14), r.GetString(15),
         r.GetString(16), r.GetString(17), r.GetString(18), r.GetString(19), r.GetString(20),
-        r.IsDBNull(21) ? null : r.GetDouble(21), r.IsDBNull(22) ? null : r.GetInt32(22));
+        r.IsDBNull(21) ? null : r.GetDouble(21), r.IsDBNull(22) ? null : r.GetInt32(22), r.GetInt32(23) != 0);
 
     public List<ServerView> List()
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day FROM servers ORDER BY name";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled FROM servers ORDER BY name";
         using var r = cmd.ExecuteReader(); var rows = new List<ServerView>(); while (r.Read()) rows.Add(View(r)); return rows;
     }
 
     public StoredServer Get(string idOrName)
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,credential FROM servers WHERE id=$id OR name=$id COLLATE NOCASE";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,credential FROM servers WHERE id=$id OR name=$id COLLATE NOCASE";
         cmd.Parameters.AddWithValue("$id", idOrName);
         using var r = cmd.ExecuteReader();
         if (!r.Read()) throw new ArgumentException("找不到指定服务器。请使用服务器 ID 或名称。");
         var view = View(r);
-        var cred = Decrypt(r.GetString(23));
+        var cred = Decrypt(r.GetString(24));
         if (string.IsNullOrWhiteSpace(cred.ProxyUrl) && !string.IsNullOrWhiteSpace(r.GetString(12)))
             cred = cred with { ProxyUrl = r.GetString(12) };
         if (view.AuthType == "privateKey" && !string.IsNullOrEmpty(view.SharedKeyId))
@@ -324,12 +325,12 @@ public sealed class ServerStore(AppOptions options)
         }
         using var cmd = c.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day)
-            VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$credential,$updated,$serviceKey,$keyboard,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset)
+            INSERT INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled)
+            VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$credential,$updated,$serviceKey,$keyboard,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled)
             ON CONFLICT(id) DO UPDATE SET name=$name,host=$host,port=$port,username=$username,auth_type=$auth,
               host_fingerprint=$fp,tags=$tags,notes=$notes,credential=$credential,updated_at=$updated,
               use_service_key=$serviceKey,try_keyboard=$keyboard,proxy=$proxy,allowed_remote_paths=$allowed,jump_server_id=$jump,shared_key_id=$sharedKey,
-              provider=$provider,region=$region,expires_at=$expiresAt,billing_cycle=$billingCycle,renewal_price=$renewalPrice,traffic_limit_gb=$trafficLimit,traffic_reset_day=$trafficReset
+              provider=$provider,region=$region,expires_at=$expiresAt,billing_cycle=$billingCycle,renewal_price=$renewalPrice,traffic_limit_gb=$trafficLimit,traffic_reset_day=$trafficReset,disabled=$disabled
             """;
         foreach (var (k, v) in new Dictionary<string, object>
         {
@@ -338,14 +339,32 @@ public sealed class ServerStore(AppOptions options)
             ["$credential"] = Encrypt(credential), ["$updated"] = updated, ["$serviceKey"] = input.UseServiceKey ? 1 : 0,
             ["$keyboard"] = input.TryKeyboard ? 1 : 0, ["$proxy"] = maskedProxy, ["$allowed"] = allowedRemote, ["$jump"] = jumpServerId, ["$sharedKey"] = sharedKeyId,
             ["$provider"] = provider, ["$region"] = region, ["$expiresAt"] = expiresAt, ["$billingCycle"] = billingCycle, ["$renewalPrice"] = renewalPrice,
-            ["$trafficLimit"] = (object?)trafficLimitGb ?? DBNull.Value, ["$trafficReset"] = (object?)trafficResetDay ?? DBNull.Value
+            ["$trafficLimit"] = (object?)trafficLimitGb ?? DBNull.Value, ["$trafficReset"] = (object?)trafficResetDay ?? DBNull.Value,
+            ["$disabled"] = input.Disabled ? 1 : 0
         }) cmd.Parameters.AddWithValue(k, v);
         try { cmd.ExecuteNonQuery(); } catch (SqliteException e) when (e.SqliteErrorCode == 19) { throw new ArgumentException("服务器名称已存在。"); }
         Audit("web", name, previous is null ? "server.create" : "server.update", "success");
         ServerChanged?.Invoke(id);
         return new(id, name, host, input.Port, username, auth, fingerprint, Optional(input.Tags, 300), Optional(input.Notes, 1000), updated,
             input.UseServiceKey, input.TryKeyboard, maskedProxy, allowedRemote, jumpServerId, sharedKeyId,
-            provider, region, expiresAt, billingCycle, renewalPrice, trafficLimitGb, trafficResetDay);
+            provider, region, expiresAt, billingCycle, renewalPrice, trafficLimitGb, trafficResetDay, input.Disabled);
+    }
+
+    public ServerView SetServerDisabled(string id, bool disabled)
+    {
+        var server = Get(id).View;
+        var updated = DateTimeOffset.UtcNow.ToString("O");
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "UPDATE servers SET disabled=$d, updated_at=$at WHERE id=$id";
+        cmd.Parameters.AddWithValue("$d", disabled ? 1 : 0);
+        cmd.Parameters.AddWithValue("$at", updated);
+        cmd.Parameters.AddWithValue("$id", server.Id);
+        cmd.ExecuteNonQuery();
+        Audit("web", server.Name, disabled ? "server.disable" : "server.enable", "success",
+            disabled ? "已禁用：从 MCP 中隐藏且停止探针扫描" : "已启用：恢复 MCP 可见性与探针扫描", alwaysRecordDetail: true);
+        ServerChanged?.Invoke(server.Id);
+        return server with { Disabled = disabled, UpdatedAt = updated };
     }
 
     public void BindServerToSharedKey(string serverId, string sharedKeyId)
@@ -2643,8 +2662,8 @@ public sealed class ServerStore(AppOptions options)
             if (exists && !overwriteExisting) { serversSkipped++; continue; }
             using var cmd = c.CreateCommand(); cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT OR REPLACE INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day)
-                VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$cred,$at,$sk,$kb,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset)
+                INSERT OR REPLACE INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled)
+                VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$cred,$at,$sk,$kb,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled)
                 """;
             cmd.Parameters.AddWithValue("$id", s.View.Id);
             cmd.Parameters.AddWithValue("$name", s.View.Name);
@@ -2670,6 +2689,7 @@ public sealed class ServerStore(AppOptions options)
             cmd.Parameters.AddWithValue("$renewalPrice", s.View.RenewalPrice ?? "");
             cmd.Parameters.AddWithValue("$trafficLimit", (object?)s.View.TrafficLimitGb ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$trafficReset", (object?)s.View.TrafficResetDay ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$disabled", s.View.Disabled ? 1 : 0);
             cmd.ExecuteNonQuery();
             serversImported++;
         }

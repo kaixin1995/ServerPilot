@@ -28,6 +28,7 @@ public sealed record RenameRemoteInput(string OldPath, string NewPath);
 public sealed record JobCleanupInput(int OlderThanHours = 24);
 public sealed record BatchExecuteInput(List<string>? ServerIds, string? Tag, string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
 public sealed record SshConfigImportInput(string ConfigText);
+public sealed record ServerToggleDisabledInput(bool Disabled);
 
 public sealed record ConnectionTestResult(bool Connected, string Server, long LatencyMs = 0);
 public sealed record ProbeResult(string Fingerprint, string Algorithm, string Warning);
@@ -358,6 +359,7 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(JobCleanupInput))]
 [JsonSerializable(typeof(BatchExecuteInput))]
 [JsonSerializable(typeof(SshConfigImportInput))]
+[JsonSerializable(typeof(ServerToggleDisabledInput))]
 [JsonSerializable(typeof(ServerInput))]
 [JsonSerializable(typeof(SharedKeyInput))]
 [JsonSerializable(typeof(SharedKeyUpdateInput))]

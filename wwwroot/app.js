@@ -577,34 +577,45 @@ function updateHeaderClusterStatus(snaps, onlineCount, alertsCount) {
   const btn = $('#header-cluster-status');
   if (!btn) return;
   const txt = btn.querySelector('span');
+  const enabledServers = servers.filter(s => !s.disabled);
   if (!servers.length) {
     btn.className = 'status';
     txt.textContent = '服务运行中';
     return;
   }
+  if (!enabledServers.length) {
+    btn.className = 'status';
+    txt.textContent = `${servers.length} 台均已禁用`;
+    return;
+  }
   if (!snaps.length) {
     btn.className = 'status';
-    txt.textContent = `${servers.length} 台待采探针`;
+    txt.textContent = `${enabledServers.length} 台待采探针`;
     return;
   }
   if (alertsCount > 0) {
     btn.className = onlineCount === 0 ? 'status danger' : 'status warn';
-    txt.textContent = `${onlineCount}/${servers.length} 在线 · ${alertsCount} 预警`;
+    txt.textContent = `${onlineCount}/${enabledServers.length} 在线 · ${alertsCount} 预警`;
   } else {
     btn.className = 'status';
-    txt.textContent = `${onlineCount}/${servers.length} 在线`;
+    txt.textContent = `${onlineCount}/${enabledServers.length} 在线`;
   }
 }
 
 function updateMetrics() {
   $('#nav-count').textContent = servers.length;
 
-  const snaps = servers.map(s => snapshots.get(s.id)).filter(Boolean);
-  const expiringAlerts = servers.filter(s => { const e = getExpiryInfo(s.expiresAt); return e && e.days <= 7; }).length;
+  const enabledServers = servers.filter(s => !s.disabled);
+  const disabledCount = servers.length - enabledServers.length;
+  const snaps = enabledServers.map(s => snapshots.get(s.id)).filter(Boolean);
+  const expiringAlerts = enabledServers.filter(s => { const e = getExpiryInfo(s.expiresAt); return e && e.days <= 7; }).length;
+  const disabledSub = disabledCount > 0 ? ` · 已禁用 ${disabledCount} 台` : '';
   if (snaps.length === 0) {
-    $('#metric-online').textContent = '—';
+    $('#metric-online').textContent = enabledServers.length === 0 && servers.length > 0 ? '0 / 0' : '—';
     $('#metric-online').className = '';
-    $('#metric-online-sub').innerHTML = `共 <span id="metric-total">${servers.length}</span> 台 · 点击刷新采集`;
+    $('#metric-online-sub').innerHTML = enabledServers.length === 0 && servers.length > 0
+      ? `共 <span id="metric-total">${servers.length}</span> 台 · 全部已禁用`
+      : `共 <span id="metric-total">${servers.length}</span> 台${disabledSub} · 点击刷新采集`;
     $('#metric-capacity').textContent = '—';
     $('#metric-capacity-sub').textContent = '采集后统计总核数与总内存';
     $('#metric-net').textContent = '—';
@@ -614,9 +625,9 @@ function updateMetrics() {
   } else {
     const onlineSnaps = snaps.filter(x => x.online);
     const online = onlineSnaps.length;
-    $('#metric-online').textContent = `${online} / ${servers.length}`;
-    $('#metric-online').className = online === servers.length ? 'ok' : (online === 0 ? 'danger' : 'warn');
-    $('#metric-online-sub').innerHTML = `共 <span id="metric-total">${servers.length}</span> 台 · 已采集 ${snaps.length} 台`;
+    $('#metric-online').textContent = `${online} / ${enabledServers.length}`;
+    $('#metric-online').className = online === enabledServers.length ? 'ok' : (online === 0 ? 'danger' : 'warn');
+    $('#metric-online-sub').innerHTML = `共 <span id="metric-total">${servers.length}</span> 台${disabledSub} · 已采集 ${snaps.length} 台`;
 
     const totalCores = onlineSnaps.reduce((a, x) => a + (x.cpuCores || 0), 0);
     const totalMemMb = onlineSnaps.reduce((a, x) => a + (x.memTotalMb || 0), 0);
@@ -672,7 +683,8 @@ function fmtDiskSize(mb, gbFallback) {
   return gbFallback != null ? `${gbFallback}G` : '—';
 }
 
-function renderResBars(snap, serverId) {
+function renderResBars(snap, serverId, isDisabled = false) {
+  if (isDisabled) return '<span class="badge" style="color:var(--muted)">已禁用 · 不扫描 · MCP 已隐藏</span>';
   const isCollecting = collectingSnapshots.has(serverId);
   if (!snap) {
     return isCollecting
@@ -746,7 +758,8 @@ function applyProbeInterval() {
   if (sec > 0) {
     probeTimer = setInterval(() => {
       if (document.visibilityState === 'visible' && currentView === 'servers' && servers.length && collectingSnapshots.size === 0) {
-        collectSnapshots(servers.map(s => s.id), { silent: true, lite: true });
+        const enabledIds = servers.filter(s => !s.disabled).map(s => s.id);
+        if (enabledIds.length) collectSnapshots(enabledIds, { silent: true, lite: true });
       }
     }, sec * 1000);
   }
@@ -762,7 +775,8 @@ function applyViewMode(mode) {
 }
 
 async function collectSnapshots(ids, { silent = false, lite = false } = {}) {
-  const queue = [...new Set(ids)].filter(id => id && !collectingSnapshots.has(id));
+  const enabledSet = new Set(servers.filter(s => !s.disabled).map(s => s.id));
+  const queue = [...new Set(ids)].filter(id => id && enabledSet.has(id) && !collectingSnapshots.has(id));
   if (!queue.length) return;
   queue.forEach(id => collectingSnapshots.add(id));
   renderServers();
@@ -783,16 +797,17 @@ async function collectSnapshots(ids, { silent = false, lite = false } = {}) {
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(4, Math.max(1, ids.length)) }, worker));
+  await Promise.all(Array.from({ length: Math.min(4, Math.max(1, queue.length)) }, worker));
   if (!silent) toast(`已刷新 ${done} 台主机状态`);
 }
 
 function collectMissingSnapshots() {
-  const missing = servers.filter(s => !snapshots.has(s.id)).map(s => s.id);
+  const missing = servers.filter(s => !s.disabled && !snapshots.has(s.id)).map(s => s.id);
   if (missing.length) collectSnapshots(missing, { silent: true });
 }
 
 function isServerAlert(s, snap) {
+  if (s.disabled) return false;
   const exp = getExpiryInfo(s.expiresAt);
   if (exp && exp.days <= 7) return true;
   if (!snap) return false;
@@ -800,13 +815,17 @@ function isServerAlert(s, snap) {
 }
 
 function renderServerFilters() {
-  let onlineCnt = 0, offlineCnt = 0, alertCnt = 0;
+  let onlineCnt = 0, offlineCnt = 0, alertCnt = 0, disabledCnt = 0;
   const tagMap = new Map();
   for (const s of servers) {
-    const snap = snapshots.get(s.id);
-    if (snap?.online) onlineCnt++;
-    else if (snap && !snap.online) offlineCnt++;
-    if (isServerAlert(s, snap)) alertCnt++;
+    if (s.disabled) {
+      disabledCnt++;
+    } else {
+      const snap = snapshots.get(s.id);
+      if (snap?.online) onlineCnt++;
+      else if (snap && !snap.online) offlineCnt++;
+      if (isServerAlert(s, snap)) alertCnt++;
+    }
     for (const raw of (s.tags || '').split(',')) {
       const t = raw.trim();
       if (t) tagMap.set(t, (tagMap.get(t) || 0) + 1);
@@ -816,6 +835,8 @@ function renderServerFilters() {
   $('#cnt-status-online').textContent = onlineCnt;
   $('#cnt-status-offline').textContent = offlineCnt;
   $('#cnt-status-alert').textContent = alertCnt;
+  const disCntEl = $('#cnt-status-disabled');
+  if (disCntEl) disCntEl.textContent = disabledCnt;
   $$('[data-srv-status]').forEach(b => b.classList.toggle('active', b.dataset.srvStatus === serverStatusFilter));
 
   const tags = [...tagMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
@@ -836,9 +857,10 @@ function renderServers() {
 
   const filtered = servers.filter(s => {
     const snap = snapshots.get(s.id);
-    if (serverStatusFilter === 'online' && !snap?.online) return false;
-    if (serverStatusFilter === 'offline' && !(snap && !snap.online)) return false;
+    if (serverStatusFilter === 'online' && (s.disabled || !snap?.online)) return false;
+    if (serverStatusFilter === 'offline' && (s.disabled || !(snap && !snap.online))) return false;
     if (serverStatusFilter === 'alert' && !isServerAlert(s, snap)) return false;
+    if (serverStatusFilter === 'disabled' && !s.disabled) return false;
     if (serverTagFilter) {
       const tagList = (s.tags || '').split(',').map(x => x.trim().toLowerCase());
       if (!tagList.includes(serverTagFilter.toLowerCase())) return false;
@@ -858,19 +880,22 @@ function renderServers() {
   }
 
   $('#server-cards').innerHTML = filtered.map(s => {
-    const snap = snapshots.get(s.id);
-    const isCollecting = collectingSnapshots.has(s.id);
-    const dotCls = snap ? (snap.online ? 'online' : 'offline') : '';
+    const isDisabled = !!s.disabled;
+    const snap = isDisabled ? null : snapshots.get(s.id);
+    const isCollecting = !isDisabled && collectingSnapshots.has(s.id);
+    const dotCls = isDisabled ? 'disabled' : (snap ? (snap.online ? 'online' : 'offline') : '');
     const jumpName = s.jumpServerId ? byId.get(s.jumpServerId) : null;
     const sharedKeyName = s.sharedKeyId ? keyById.get(s.sharedKeyId) : null;
     const latCls = snap?.latencyMs >= 180 ? 'warn' : (snap?.latencyMs <= 50 ? 'ok' : 'blue');
-    const latencyBadge = snap?.online
-      ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
-      : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : '');
+    const latencyBadge = isDisabled
+      ? '<span class="badge">已禁用</span>'
+      : (snap?.online
+        ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
+        : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : ''));
 
     const osLine = snap?.online
       ? [snap.osName, snap.uptime ? `运行 ${snap.uptime}` : ''].filter(Boolean).join(' · ')
-      : (s.notes || 'SSH 主机');
+      : (s.notes || (isDisabled ? '已禁用停用（暂不扫描）' : 'SSH 主机'));
 
     // Clean low-noise asset metadata line (separated from alert/tag badges)
     const metaParts = [];
@@ -889,8 +914,20 @@ function renderServers() {
     const tagsHtml = (s.tags || '').split(',').filter(Boolean).map(t => `<span class="badge">${escapeHtml(t.trim())}</span>`).join('');
     const failMeta = snap?.online && snap.failedServices > 0 ? `<span class="badge danger">异常服务 ${snap.failedServices}</span>` : '';
     const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
+    const cardCls = isDisabled ? ' disabled' : (snap && !snap.online ? ' offline' : '');
+    const rightAction = isDisabled
+      ? `<button type="button" class="link-button" style="padding:2px 8px;font-size:11px" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>`
+      : `<button type="button" class="link-button secondary-action" style="padding:2px 6px;font-size:11px" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>`;
+    const footActions = isDisabled
+      ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}">启用服务器</button>
+         <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
+         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（测试 / 删除）">···</button>`
+      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
+         <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
+         <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
+         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`;
 
-    return `<article class="probe-card${snap && !snap.online ? ' offline' : ''}">
+    return `<article class="probe-card${cardCls}">
       <div class="probe-head">
         <div class="probe-head-left">
           <div class="server-icon">${lineIcon('server')}<span class="status-dot ${dotCls}"></span></div>
@@ -902,41 +939,47 @@ function renderServers() {
         </div>
         <div class="probe-head-right">
           ${latencyBadge}
-          <button type="button" class="link-button secondary-action" style="padding:2px 6px;font-size:11px" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>
+          ${rightAction}
         </div>
       </div>
       <div class="probe-asset-line">${assetLineHtml}</div>
       ${(expBadge || failMeta || tagsHtml) ? `<div class="probe-badges">${expBadge}${failMeta}${tagsHtml}</div>` : ''}
-      <div class="probe-metrics">${renderResBars(snap, s.id)}</div>
+      <div class="probe-metrics">${renderResBars(snap, s.id, isDisabled)}</div>
       ${renderNetStrip(s, snap)}
       <div class="probe-foot">
         <div class="probe-meta-line">${dockerMeta}${!dockerMeta && s.notes ? `<span>${escapeHtml(s.notes)}</span>` : ''}</div>
-        <div class="row-actions">
-          <button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
-          <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
-          <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
-          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 删除）">···</button>
-        </div>
+        <div class="row-actions">${footActions}</div>
       </div>
     </article>`;
   }).join('');
 
   $('#server-rows').innerHTML = filtered.map(s => {
-    const snap = snapshots.get(s.id);
-    const dotCls = snap ? (snap.online ? 'online' : 'offline') : '';
+    const isDisabled = !!s.disabled;
+    const snap = isDisabled ? null : snapshots.get(s.id);
+    const dotCls = isDisabled ? 'disabled' : (snap ? (snap.online ? 'online' : 'offline') : '');
     const jumpName = s.jumpServerId ? byId.get(s.jumpServerId) : null;
     const sharedKeyName = s.sharedKeyId ? keyById.get(s.sharedKeyId) : null;
-    const latency = snap?.online ? `<span class="badge blue" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>` : '';
+    const latency = isDisabled
+      ? '<span class="badge">已禁用</span>'
+      : (snap?.online ? `<span class="badge blue" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>` : '');
     const netText = snap?.online && snap.netRxBytesPerSec != null
       ? `<div class="server-sub mono">↓${fmtRate(snap.netRxBytesPerSec)} · ↑${fmtRate(snap.netTxBytesPerSec)}</div>`
       : '';
-    return `<tr>
+    const rowActions = isDisabled
+      ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}">启用</button>
+         <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
+         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
+      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
+         <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
+         <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
+         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`;
+    return `<tr class="${isDisabled ? 'row-disabled' : ''}">
       <td>
         <div class="server-cell">
           <div class="server-icon">${lineIcon('server')}<span class="status-dot ${dotCls}"></span></div>
           <div>
             <div class="server-name">${escapeHtml(s.name)}${jumpName ? `<span class="badge blue">跳板: ${escapeHtml(jumpName)}</span>` : ''}</div>
-            <div class="server-sub">${escapeHtml(s.notes || (snap?.osName || 'SSH 主机'))}</div>
+            <div class="server-sub">${escapeHtml(s.notes || (snap?.osName || (isDisabled ? '已禁用' : 'SSH 主机')))}</div>
           </div>
         </div>
       </td>
@@ -950,15 +993,10 @@ function renderServers() {
           ${renderAssetBadges(s)}
         </div>
       </td>
-      <td>${renderResBars(snap, s.id)}</td>
+      <td>${renderResBars(snap, s.id, isDisabled)}</td>
       <td>${(s.tags || '').split(',').filter(Boolean).map(t => `<span class="badge">${escapeHtml(t.trim())}</span>`).join('') || '<span class="server-sub">—</span>'}${netText}</td>
       <td>
-        <div class="row-actions">
-          <button class="link-button pill-primary" data-action="terminal" data-id="${s.id}">终端</button>
-          <button class="link-button" data-action="sftp" data-id="${s.id}">文件</button>
-          <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
-          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>
-        </div>
+        <div class="row-actions">${rowActions}</div>
       </td>
     </tr>`;
   }).join('');
@@ -987,12 +1025,13 @@ $('#refresh-servers').onclick = async () => {
   collectMissingSnapshots();
 };
 $('#refresh-all-snapshots').onclick = async e => {
-  if (!servers.length) return toast('暂无可采集的服务器');
+  const targetIds = servers.filter(s => !s.disabled).map(s => s.id);
+  if (!targetIds.length) return toast('暂无已启用的可采集服务器');
   const b = e.target;
   b.disabled = true;
-  toast('正在并发采集全部主机状态…');
+  toast('正在并发采集已启用主机状态…');
   try {
-    await collectSnapshots(servers.map(s => s.id));
+    await collectSnapshots(targetIds);
   } finally { b.disabled = false; }
 };
 
@@ -1446,13 +1485,13 @@ function openDeployKeyDialog(k) {
   $('#deploy-bind-after').checked = false;
   $('#deploy-results').innerHTML = '';
   $('#deploy-targets').innerHTML = servers.length
-    ? servers.map(s => `<label class="target-chip"><input type="checkbox" name="deployServer" value="${s.id}" ${s.sharedKeyId === k.id ? '' : ''}>${escapeHtml(s.name)} <small style="display:inline;margin:0;color:var(--muted)">(${escapeHtml(s.username)}@${escapeHtml(s.host)})</small></label>`).join('')
+    ? servers.map(s => `<label class="target-chip${s.disabled ? ' is-disabled' : ''}"><input type="checkbox" name="deployServer" value="${s.id}" ${s.disabled ? 'disabled' : ''}>${escapeHtml(s.name)} <small style="display:inline;margin:0;color:var(--muted)">(${s.disabled ? '已禁用' : `${escapeHtml(s.username)}@${escapeHtml(s.host)}`})</small></label>`).join('')
     : '<span class="footnote">暂无可用服务器，请先添加服务器。</span>';
   $('#key-deploy-dialog').showModal();
 }
 
 $('#copy-deploy-pub').onclick = () => copyText($('#deploy-key-pub').textContent, '公钥已复制');
-$('#deploy-select-all').onclick = () => $$('input[name="deployServer"]').forEach(c => c.checked = true);
+$('#deploy-select-all').onclick = () => $$('input[name="deployServer"]:not(:disabled)').forEach(c => c.checked = true);
 $('#deploy-select-none').onclick = () => $$('input[name="deployServer"]').forEach(c => c.checked = false);
 
 $('#key-deploy-form').onsubmit = async e => {
@@ -1641,6 +1680,7 @@ function editServer(s, prefill = null) {
   $('#asset-details').open = !!(src.provider || src.region || src.expiresAt || src.billingCycle || src.renewalPrice || src.trafficLimitGb || src.trafficResetDay);
   x.namedItem('tryKeyboard').checked = !!s?.tryKeyboard;
   x.namedItem('useServiceKey').checked = !!s?.useServiceKey;
+  x.namedItem('disabled').checked = !!s?.disabled;
   $('#server-dialog-title').textContent = s ? '编辑服务器' : '添加服务器';
   $('#server-error').textContent = '';
   x.namedItem('privateKey').placeholder = s ? '留空以保留原私钥' : '粘贴私钥内容，仅在服务器端加密保存';
@@ -1666,15 +1706,17 @@ $('#server-form').onsubmit = async e => {
     data.port = Number(data.port);
     data.tryKeyboard = data.tryKeyboard === 'on';
     data.useServiceKey = data.useServiceKey === 'on';
+    data.disabled = data.disabled === 'on';
     data.trafficLimitGb = data.trafficLimitGb === '' ? null : Number(data.trafficLimitGb);
     data.trafficResetDay = data.trafficResetDay === '' ? null : Number(data.trafficResetDay);
     delete data.id;
     const saved = await api('/api/servers' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body: data });
     f.reset();
     $('#server-dialog').close();
+    if (saved?.id && saved.disabled) snapshots.delete(saved.id);
     await Promise.all([loadServers(), loadSharedKeys()]);
-    toast('服务器已保存');
-    if (saved?.id) collectSnapshots([saved.id], { silent: true });
+    toast(saved?.disabled ? '服务器已保存（已禁用）' : '服务器已保存');
+    if (saved?.id && !saved.disabled) collectSnapshots([saved.id], { silent: true });
   } catch (err) {
     $('#server-error').textContent = err.message;
   } finally { b.disabled = false; }
@@ -1789,6 +1831,9 @@ function showRowActionMenu(btn, serverId) {
     return;
   }
   activeRowMenuServerId = serverId;
+  const s = servers.find(x => x.id === serverId);
+  const toggleBtn = menu.querySelector('[data-row-menu="toggle-disable"]');
+  if (toggleBtn) toggleBtn.textContent = s?.disabled ? '启用此服务器' : '禁用此服务器';
   menu.classList.remove('hidden');
   const bRect = btn.getBoundingClientRect();
   const mRect = menu.getBoundingClientRect();
@@ -1819,6 +1864,15 @@ async function runServerAction(s, action, btn = null) {
       if (btn) btn.disabled = true;
       const r = await api(`/api/servers/${s.id}/test`, { method: 'POST' });
       toast(`连接成功，延迟 ${r.latencyMs}ms，主机指纹匹配`);
+    }
+    if (action === 'enable' || action === 'toggle-disable') {
+      const nextDisabled = action === 'enable' ? false : !s.disabled;
+      if (btn) btn.disabled = true;
+      const updated = await api(`/api/servers/${s.id}/disabled`, { method: 'POST', body: { disabled: nextDisabled } });
+      if (nextDisabled) snapshots.delete(s.id);
+      await loadServers();
+      if (!nextDisabled && updated?.id) collectSnapshots([updated.id], { silent: true });
+      toast(nextDisabled ? `已禁用「${s.name}」，MCP 已隐藏且不再扫描` : `已启用「${s.name}」，恢复 MCP 访问与探针扫描`);
     }
     if (action === 'delete' && confirm(`确认删除服务器「${s.name}」？此操作不会影响远端主机。`)) {
       await api(`/api/servers/${s.id}`, { method: 'DELETE' });
@@ -1872,8 +1926,10 @@ function renderQuickJumpList(query = '') {
     return;
   }
   $('#quick-jump-list').innerHTML = list.map((s, idx) => {
-    const snap = snapshots.get(s.id);
-    const statusDot = snap ? (snap.online ? '<span class="badge ok">在线</span>' : '<span class="badge danger">离线</span>') : '';
+    const snap = s.disabled ? null : snapshots.get(s.id);
+    const statusDot = s.disabled
+      ? '<span class="badge">已禁用</span>'
+      : (snap ? (snap.online ? '<span class="badge ok">在线</span>' : '<span class="badge danger">离线</span>') : '');
     return `<div class="quick-jump-item${idx === 0 ? ' active' : ''}" data-qj-id="${s.id}">
       <div style="min-width:0">
         <div class="server-name">${escapeHtml(s.name)} ${statusDot}</div>
@@ -2798,17 +2854,17 @@ function renderBatchTargets() {
   const tags = [...new Set(servers.flatMap(s => (s.tags || '').split(',').map(t => t.trim()).filter(Boolean)))];
   $('#batch-tag-buttons').innerHTML = tags.map(t => `<button type="button" class="button secondary sm" data-pick-tag="${escapeHtml(t)}">标签: ${escapeHtml(t)}</button>`).join('');
   $('#batch-targets').innerHTML = servers.length
-    ? servers.map(s => `<label class="target-chip"><input type="checkbox" name="batchServer" value="${s.id}" data-tags="${escapeHtml(s.tags || '')}">${escapeHtml(s.name)}</label>`).join('')
+    ? servers.map(s => `<label class="target-chip${s.disabled ? ' is-disabled' : ''}"><input type="checkbox" name="batchServer" value="${s.id}" data-tags="${escapeHtml(s.tags || '')}" ${s.disabled ? 'disabled' : ''}>${escapeHtml(s.name)}${s.disabled ? ' <small style="display:inline;margin:0;color:var(--muted)">(已禁用)</small>' : ''}</label>`).join('')
     : '<span class="footnote">暂无可选服务器</span>';
 }
 
-$('#batch-select-all').onclick = () => $$('input[name="batchServer"]').forEach(c => c.checked = true);
+$('#batch-select-all').onclick = () => $$('input[name="batchServer"]:not(:disabled)').forEach(c => c.checked = true);
 $('#batch-select-none').onclick = () => $$('input[name="batchServer"]').forEach(c => c.checked = false);
 $('#batch-tag-buttons').onclick = e => {
   const b = e.target.closest('[data-pick-tag]');
   if (!b) return;
   const tag = b.dataset.pickTag.toLowerCase();
-  $$('input[name="batchServer"]').forEach(c => {
+  $$('input[name="batchServer"]:not(:disabled)').forEach(c => {
     const st = (c.dataset.tags || '').split(',').map(x => x.trim().toLowerCase());
     c.checked = st.includes(tag);
   });

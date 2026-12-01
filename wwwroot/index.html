@@ -167,6 +167,7 @@
             <button type="button" class="filter-pill" data-srv-status="online">在线 <b id="cnt-status-online">0</b></button>
             <button type="button" class="filter-pill" data-srv-status="offline">离线 <b id="cnt-status-offline">0</b></button>
             <button type="button" class="filter-pill" data-srv-status="alert">预警 <b id="cnt-status-alert">0</b></button>
+            <button type="button" class="filter-pill" data-srv-status="disabled">已禁用 <b id="cnt-status-disabled">0</b></button>
           </div>
           <div class="filter-sep" id="server-tag-sep"></div>
           <div id="server-tag-pills" class="filter-group"></div>
@@ -1066,6 +1067,7 @@
           </select>
         </label>
       </div>
+      <label class="check-line" style="margin-top:8px"><input name="disabled" type="checkbox"> 禁用此服务器（暂时离线停用）<small>禁用后，MCP 客户端无法看到或操作该主机，面板也不会对其自动或批量扫描。</small></label>
     </div>
 
     <div class="form-section">
@@ -1822,6 +1824,7 @@
   <button type="button" data-row-menu="operate">打开完整工作台</button>
   <button type="button" data-row-menu="test">测试 SSH 连接</button>
   <button type="button" data-row-menu="edit">编辑服务器配置</button>
+  <button type="button" data-row-menu="toggle-disable">禁用此服务器</button>
   <div class="menu-sep"></div>
   <button type="button" data-row-menu="delete" class="danger">删除服务器</button>
 </div>

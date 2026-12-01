@@ -51,6 +51,8 @@ public sealed class SshTools
     private static ServerView RequireServer(ServerStore store, string serverIdOrName)
     {
         var srv = store.Get(serverIdOrName).View;
+        if (srv.Disabled)
+            throw new McpException("该服务器已被禁用，MCP 不可见且禁止操作。");
         if (!Auth.CanAccessServer(srv))
             throw new McpException("当前 MCP 令牌无权访问该服务器。");
         return srv;
@@ -58,7 +60,7 @@ public sealed class SshTools
 
     [McpServerTool(Name = "list_servers", ReadOnly = true), Description("List configured servers visible to the current MCP token. SSH credentials are never returned.")]
     public static List<ServerView> ListServers(ServerStore store) =>
-        store.List().Where(s => Auth.CanAccessServer(s)).ToList();
+        store.List().Where(s => !s.Disabled && Auth.CanAccessServer(s)).ToList();
 
     [McpServerTool(Name = "test_connection", ReadOnly = true), Description("Check SSH connectivity, latency and the pinned SSH host key for a configured server.")]
     public static Task<ConnectionTestResult> TestConnection(ServerStore store, SshOperations ssh, [Description("Server ID or name from list_servers")] string server)
@@ -101,7 +103,7 @@ public sealed class SshTools
         => Guard(() =>
         {
             RequireWrite();
-            var visible = store.List().Where(s => Auth.CanAccessServer(s)).ToList();
+            var visible = store.List().Where(s => !s.Disabled && Auth.CanAccessServer(s)).ToList();
             var targets = visible;
             if (!string.IsNullOrWhiteSpace(servers))
             {

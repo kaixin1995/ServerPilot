@@ -82,8 +82,10 @@ public sealed class SshOperations : IDisposable
         this.notifications = notifications;
         this.approvals = approvals;
         this.logger = logger;
+        var enabledIds = store.List().Where(s => !s.Disabled).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var snap in store.LoadSnapshots())
         {
+            if (!enabledIds.Contains(snap.ServerId)) continue;
             _snapshots[snap.ServerId] = snap;
             _alertStates[snap.ServerId] = new ServerAlertState
             {
@@ -281,6 +283,7 @@ public sealed class SshOperations : IDisposable
         foreach (var k in _sftpPool.Keys.ToList())
             if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) item.Dispose();
         _snapshots.TryRemove(serverId, out _);
+        lock (_alertStateLock) { _alertStates.TryRemove(serverId, out _); }
         store.DeleteSnapshot(serverId);
     }
 
@@ -754,11 +757,24 @@ public sealed class SshOperations : IDisposable
     }
 
     // --- Server Snapshot / Health Monitoring ---
-    public List<ServerSnapshot> GetCachedSnapshots() => _snapshots.Values.OrderBy(s => s.ServerName, StringComparer.OrdinalIgnoreCase).ToList();
+    public List<ServerSnapshot> GetCachedSnapshots()
+    {
+        var enabledIds = store.List().Where(s => !s.Disabled).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return _snapshots.Values.Where(s => enabledIds.Contains(s.ServerId)).OrderBy(s => s.ServerName, StringComparer.OrdinalIgnoreCase).ToList();
+    }
 
     public async Task<ServerSnapshot> GetSnapshot(string id, string actor, CancellationToken ct = default, bool lite = false)
     {
         var server = store.Get(id);
+        if (server.View.Disabled)
+        {
+            _snapshots.TryRemove(server.View.Id, out _);
+            lock (_alertStateLock) { _alertStates.TryRemove(server.View.Id, out _); }
+            store.DeleteSnapshot(server.View.Id);
+            return new ServerSnapshot(
+                server.View.Id, server.View.Name, false, 0, DateTimeOffset.UtcNow.ToString("O"),
+                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "服务器已禁用，跳过扫描");
+        }
         _snapshots.TryGetValue(server.View.Id, out var prev);
         var hasRecentNetBaseline = lite && prev is { Online: true, NetRxTotalBytes: not null, NetTxTotalBytes: not null }
             && DateTimeOffset.TryParse(prev.CheckedAt, out var prevCheckedAt)
@@ -1072,7 +1088,7 @@ public sealed class SshOperations : IDisposable
 
     public async Task<List<ServerSnapshot>> RefreshAllSnapshots(string actor, CancellationToken ct = default)
     {
-        var servers = store.List();
+        var servers = store.List().Where(s => !s.Disabled).ToList();
         using var sem = new SemaphoreSlim(6);
         var tasks = servers.Select(async s =>
         {
@@ -1122,7 +1138,8 @@ public sealed class SshOperations : IDisposable
     {
         if (string.IsNullOrWhiteSpace(command) || command.Length > 32768) throw new ArgumentException("命令为空或过长。");
         if (timeoutSeconds is < 1 or > 1800) throw new ArgumentException("超时应在 1–1800 秒之间。");
-        if (targets.Count == 0) throw new ArgumentException("未匹配到任何目标服务器。");
+        targets = targets.Where(s => !s.Disabled).ToList();
+        if (targets.Count == 0) throw new ArgumentException("未匹配到启用的目标服务器（已禁用的服务器不会执行）。");
 
         var targetLabel = targets.Count == 1 ? targets[0].Name : $"批量({targets.Count}台)";
         await EnsureCommandAllowedAsync(targetLabel, command, actor, confirmDangerous, ct);
@@ -1196,8 +1213,8 @@ public sealed class SshOperations : IDisposable
             throw new InvalidOperationException("该密钥缺少可用公钥。");
         var idSet = (serverIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (idSet.Count == 0) throw new ArgumentException("请至少选择一台目标服务器。");
-        var targets = store.List().Where(s => idSet.Contains(s.Id) || idSet.Contains(s.Name)).ToList();
-        if (targets.Count == 0) throw new ArgumentException("未找到指定的目标服务器。");
+        var targets = store.List().Where(s => !s.Disabled && (idSet.Contains(s.Id) || idSet.Contains(s.Name))).ToList();
+        if (targets.Count == 0) throw new ArgumentException("未找到启用的目标服务器（已禁用的服务器不会下发公钥）。");
 
         var parts = key.PublicKey.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var matchToken = parts.Length >= 2 ? parts[0] + " " + parts[1] : key.PublicKey;

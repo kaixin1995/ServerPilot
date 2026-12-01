@@ -752,6 +752,16 @@ pre.terminal::-webkit-scrollbar-thumb { background: #334155; }
 }
 .probe-card:hover { border-color: #bfd4fa; box-shadow: 0 8px 24px rgba(52, 120, 246, 0.08); }
 .probe-card.offline { border-color: #f6cfd3; background: #fffcfc; }
+.probe-card.disabled {
+  background: var(--surface-subtle);
+  border-color: var(--line);
+  border-style: dashed;
+  opacity: 0.78;
+}
+.probe-card.disabled:hover { opacity: 0.96; }
+tr.row-disabled { opacity: 0.7; background: var(--surface-subtle); }
+.status-dot.disabled { background: var(--muted); box-shadow: none; }
+.target-chip.is-disabled { opacity: 0.6; cursor: not-allowed; }
 .probe-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .probe-head-left { display: flex; align-items: flex-start; gap: 11px; min-width: 0; }
 .probe-head-title { min-width: 0; }

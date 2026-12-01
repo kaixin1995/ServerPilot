@@ -442,8 +442,7 @@ api.MapPost("/servers/snapshots", async (SshOperations ssh, CancellationToken ct
 api.MapPost("/servers/{id}/snapshot", async (string id, SshOperations ssh, CancellationToken ct, bool lite = false) => await SafeAsync(async () => TypedResults.Ok(await ssh.GetSnapshot(id, "web", ct, lite))));
 api.MapPost("/servers/batch-execute", async (BatchExecuteInput input, ServerStore store, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () =>
 {
-    var all = store.List();
-    var targets = all;
+    var targets = store.List().Where(s => !s.Disabled).ToList();
     if (input.ServerIds is { Count: > 0 })
     {
         var set = input.ServerIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -458,6 +457,7 @@ api.MapPost("/servers/batch-execute", async (BatchExecuteInput input, ServerStor
 }));
 api.MapPost("/servers", (ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(null, input))));
 api.MapPut("/servers/{id}", (string id, ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(id, input))));
+api.MapPost("/servers/{id}/disabled", (string id, ServerToggleDisabledInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.SetServerDisabled(id, input.Disabled))));
 api.MapDelete("/servers/{id}", (string id, ServerStore store) => Safe(() => { store.Delete(id); return TypedResults.Ok(); }));
 api.MapGet("/servers/{id}/credential-history", (string id, ServerStore store) => Safe(() => TypedResults.Ok(store.ListServerCredentialHistory(id))));
 api.MapPost("/servers/{id}/credential-history/{historyId}/restore", (string id, string historyId, ServerStore store) => Safe(() => TypedResults.Ok(store.RestoreServerCredentialHistory(id, historyId))));
