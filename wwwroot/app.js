@@ -71,6 +71,8 @@ let probeTimer = null;
 let snippets = [];
 let tokens = [];
 let mcpClients = [];
+let allowDirectConnect = true;
+let directRiskConfirmedServerId = '';
 let selected = null;
 let lastCreatedKey = null;
 let currentSftpPath = '/';
@@ -446,7 +448,16 @@ async function showApp() {
   $('#app').classList.remove('hidden');
   renderMcpSnippets();
   const initialView = viewFromPath(location.pathname);
-  await Promise.all([loadSharedKeys(), loadServers(), loadCachedSnapshots(), loadTokens(), loadSnippets()]);
+  await api('/api/settings').then(s => { allowDirectConnect = s.allowDirectConnect ?? true; }).catch(() => {});
+  await Promise.all([
+    loadSharedKeys(),
+    loadServers(),
+    loadCachedSnapshots(),
+    loadTokens(),
+    loadSnippets()
+  ]);
+  $('#ws-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
+  $('#workspace-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
   updateMetrics();
   collectMissingSnapshots();
   await window.SPWorkspace?.bootstrap?.();
@@ -538,7 +549,10 @@ async function activateView(view, { push = true, replace = false } = {}) {
   if (push && location.pathname !== targetPath) history.pushState({ view: targetView }, '', targetPath);
   else if (replace && location.pathname !== targetPath) history.replaceState({ view: targetView }, '', targetPath);
 
-  if (inWs) window.SPWorkspace?.onEnter?.();
+  if (inWs) {
+    $('#ws-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
+    window.SPWorkspace?.onEnter?.();
+  }
   if (targetView === 'keys') await loadSharedKeys();
   if (targetView === 'files') await loadFiles();
   if (targetView === 'audit') await loadAudit(1);
@@ -924,7 +938,7 @@ function renderServers() {
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（测试 / 启用 / 删除）">···</button>`
       : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
          <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
-         <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
+         ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`;
 
     return `<article class="probe-card${cardCls}">
@@ -971,7 +985,7 @@ function renderServers() {
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
       : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
          <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
-         <button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="生成一次性短时直连凭证">直连</button>
+         ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`;
     return `<tr class="${isDisabled ? 'row-disabled' : ''}">
       <td>
@@ -1941,7 +1955,7 @@ function renderQuickJumpList(query = '') {
              <button type="button" class="button secondary sm" data-qj-act="edit" data-qj-id="${s.id}">编辑</button>`
           : `<button type="button" class="button primary sm" data-qj-act="terminal" data-qj-id="${s.id}">工作台</button>
              <button type="button" class="button secondary sm" data-qj-act="toggle-disable" data-qj-id="${s.id}">禁用</button>
-             <button type="button" class="button secondary sm" data-qj-act="direct" data-qj-id="${s.id}">直连</button>`}
+             ${allowDirectConnect ? `<button type="button" class="button secondary sm" data-qj-act="direct" data-qj-id="${s.id}">直连</button>` : ''}`}
       </div>
     </div>`;
   }).join('');
@@ -3313,6 +3327,9 @@ async function loadSettings() {
     const s = await api('/api/settings');
     $('#set-audit-details').checked = s.auditRecordDetails;
     $('#set-admin-mcp').checked = s.allowAdminPasswordForMcp;
+    allowDirectConnect = s.allowDirectConnect ?? true;
+    if ($('#set-allow-direct')) $('#set-allow-direct').checked = allowDirectConnect;
+    syncDirectUiState();
     $('#set-guard-enabled').checked = s.commandGuardEnabled ?? true;
     $('#set-guard-mcp-block').checked = s.commandGuardBlockMcpHighRisk ?? true;
     $('#set-guard-custom').value = s.commandGuardCustomRules || '';
@@ -3404,6 +3421,7 @@ $('#settings-form').onsubmit = async e => {
       body: {
         auditRecordDetails: $('#set-audit-details').checked,
         allowAdminPasswordForMcp: $('#set-admin-mcp').checked,
+        allowDirectConnect: $('#set-allow-direct')?.checked ?? true,
         commandGuardEnabled: $('#set-guard-enabled').checked,
         commandGuardBlockMcpHighRisk: $('#set-guard-mcp-block').checked,
         commandGuardCustomRules: $('#set-guard-custom').value,
@@ -3491,14 +3509,63 @@ function stopDirectCountdown() {
   if (directCountdownTimer) { clearInterval(directCountdownTimer); directCountdownTimer = null; }
 }
 
+function syncDirectUiState() {
+  $('#ws-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
+  $('#workspace-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
+  if (!allowDirectConnect) {
+    directRiskConfirmedServerId = '';
+    if ($('#direct-confirm-dialog')?.open) $('#direct-confirm-dialog').close();
+    if ($('#direct-dialog')?.open) $('#direct-dialog').close();
+  }
+  renderServers();
+  if ($('#quick-jump-dialog')?.open) renderQuickJumpList($('#quick-jump-input')?.value || '');
+}
+
 $('#direct-dialog').addEventListener('close', () => {
   stopDirectCountdown();
   currentDirectLease = null;
+  directRiskConfirmedServerId = '';
   $('#direct-manual-key').textContent = '';
   $('#direct-ps-scp').textContent = '';
   $('#direct-ps-ssh').textContent = '';
   $('#direct-bash-scp').textContent = '';
   $('#direct-bash-ssh').textContent = '';
+});
+
+$('#direct-confirm-dialog')?.addEventListener('close', () => {
+  const ack = $('#direct-risk-ack');
+  if (ack) ack.checked = false;
+  if ($('#direct-confirm-proceed')) $('#direct-confirm-proceed').disabled = true;
+});
+
+$('#direct-risk-ack')?.addEventListener('change', e => {
+  if ($('#direct-confirm-proceed')) $('#direct-confirm-proceed').disabled = !e.target.checked;
+});
+
+$('#direct-goto-settings-btn')?.addEventListener('click', () => {
+  directRiskConfirmedServerId = '';
+  $('#direct-confirm-dialog')?.close();
+  navigateTo('security');
+  setTimeout(() => $('#set-allow-direct')?.focus(), 80);
+});
+
+$('#direct-confirm-proceed')?.addEventListener('click', async () => {
+  if (!directServer || !$('#direct-risk-ack')?.checked) return;
+  if (!allowDirectConnect) {
+    $('#direct-confirm-dialog')?.close();
+    return toast('系统设置已关闭「本机直连」功能');
+  }
+  directRiskConfirmedServerId = directServer.id;
+  $('#direct-confirm-dialog')?.close();
+  const s = directServer;
+  $('#direct-server-title').textContent = `本机一次性短时直连 · ${s.name}`;
+  $('#direct-server-subtitle').textContent = `${s.username}@${s.host}:${s.port}`;
+  $('#direct-jump-warn').classList.toggle('hidden', !(s.jumpServerId || s.proxy));
+  $('#direct-error').textContent = '';
+  $('#direct-note').value = '';
+  $('#direct-active-panel').classList.add('hidden');
+  $('#direct-dialog').showModal();
+  await loadDirectLeases();
 });
 
 $('#workspace-direct-btn').onclick = () => { if (selected) openDirectDialog(selected); };
@@ -3512,17 +3579,23 @@ $$('[data-direct-tab]').forEach(b => b.onclick = () => {
 });
 
 async function openDirectDialog(s) {
+  if (!s) return;
+  if (!allowDirectConnect) {
+    toast('系统设置已关闭「本机直连」功能，请先前往「安全与设置」开启');
+    return;
+  }
+  if (s.disabled) {
+    toast('该服务器已被禁用，请先启用后再操作');
+    return;
+  }
   directServer = s;
   currentDirectLease = null;
+  directRiskConfirmedServerId = '';
   stopDirectCountdown();
-  $('#direct-server-title').textContent = `本机一次性短时直连 · ${s.name}`;
-  $('#direct-server-subtitle').textContent = `${s.username}@${s.host}:${s.port}`;
-  $('#direct-jump-warn').classList.toggle('hidden', !(s.jumpServerId || s.proxy));
-  $('#direct-error').textContent = '';
-  $('#direct-note').value = '';
-  $('#direct-active-panel').classList.add('hidden');
-  $('#direct-dialog').showModal();
-  await loadDirectLeases();
+  $('#direct-confirm-server').textContent = `${s.name} (${s.username}@${s.host}:${s.port})`;
+  if ($('#direct-risk-ack')) $('#direct-risk-ack').checked = false;
+  if ($('#direct-confirm-proceed')) $('#direct-confirm-proceed').disabled = true;
+  $('#direct-confirm-dialog').showModal();
 }
 
 function leaseStatusBadge(st) {
@@ -3669,13 +3742,18 @@ $('#direct-remote-path').oninput = renderDirectSnippets;
 $('#direct-create-form').onsubmit = async e => {
   e.preventDefault();
   if (!directServer) return;
+  if (directRiskConfirmedServerId !== directServer.id) {
+    $('#direct-dialog').close();
+    toast('请先通过安全风险强提醒弹窗确认后，再使用本机直连');
+    return;
+  }
   const b = e.submitter;
   b.disabled = true;
   $('#direct-error').textContent = '';
   try {
     const ttlSeconds = Number($('#direct-ttl').value || 60);
     const note = $('#direct-note').value;
-    const created = await api(`/api/servers/${directServer.id}/direct-lease`, { method: 'POST', body: { ttlSeconds, note } });
+    const created = await api(`/api/servers/${directServer.id}/direct-lease`, { method: 'POST', body: { ttlSeconds, note, confirmRisk: true } });
     currentDirectLease = created;
     $('#direct-active-panel').classList.remove('hidden');
     $('#direct-expiry-note').textContent = created.expiryOptionSupported

@@ -2322,6 +2322,7 @@ public sealed class ServerStore(AppOptions options)
     public bool GetCommandGuardEnabled() => GetSetting("command_guard_enabled") != "0";
     public bool GetCommandGuardBlockMcpHighRisk() => GetSetting("command_guard_block_mcp") != "0";
     public string GetCommandGuardCustomRules() => GetSetting("command_guard_custom_rules") ?? "";
+    public bool GetAllowDirectConnect() => GetSetting("allow_direct_connect") != "0";
 
     public string GetSessionEpoch()
     {
@@ -2401,17 +2402,20 @@ public sealed class ServerStore(AppOptions options)
             MaskNotificationConfig(n),
             GetCommandGuardEnabled(),
             GetCommandGuardBlockMcpHighRisk(),
-            GetCommandGuardCustomRules());
+            GetCommandGuardCustomRules(),
+            GetAllowDirectConnect());
     }
 
     public SystemSettingsView SaveSystemSettings(SystemSettingsInput input)
     {
         if (input.CommandGuardCustomRules is not null)
             CommandGuard.ValidateCustomRules(input.CommandGuardCustomRules);
+        var prevAllowDirect = GetAllowDirectConnect();
         SetSetting("audit_record_details", input.AuditRecordDetails ? "1" : "0");
         SetSetting("allow_admin_password_mcp", input.AllowAdminPasswordForMcp ? "1" : "0");
         SetSetting("command_guard_enabled", input.CommandGuardEnabled ? "1" : "0");
         SetSetting("command_guard_block_mcp", input.CommandGuardBlockMcpHighRisk ? "1" : "0");
+        SetSetting("allow_direct_connect", input.AllowDirectConnect ? "1" : "0");
         if (input.CommandGuardCustomRules is not null)
             SetSetting("command_guard_custom_rules", input.CommandGuardCustomRules.Trim());
         if (input.Notifications is not null)
@@ -2453,7 +2457,10 @@ public sealed class ServerStore(AppOptions options)
             try { SetSetting("notification_config_enc", EncryptRaw(plain)); }
             finally { CryptographicOperations.ZeroMemory(plain); }
         }
-        Audit("web", "-", "settings.update", "success");
+        var settingsDetail = prevAllowDirect != input.AllowDirectConnect
+            ? (input.AllowDirectConnect ? "已开启「本机直连」功能" : "已全局关闭「本机直连」功能")
+            : "";
+        Audit("web", "-", "settings.update", "success", settingsDetail, alwaysRecordDetail: settingsDetail.Length > 0);
         return GetSystemSettings();
     }
 
@@ -2552,7 +2559,8 @@ public sealed class ServerStore(AppOptions options)
             GetAllowAdminPasswordForMcp(),
             GetCommandGuardEnabled(),
             GetCommandGuardBlockMcpHighRisk(),
-            GetCommandGuardCustomRules());
+            GetCommandGuardCustomRules(),
+            GetAllowDirectConnect());
         var plain = JsonSerializer.SerializeToUtf8Bytes(bundle, StorageJsonContext.Default.BackupBundle);
         var salt = RandomNumberGenerator.GetBytes(16);
         var nonce = RandomNumberGenerator.GetBytes(12);
@@ -2700,6 +2708,7 @@ public sealed class ServerStore(AppOptions options)
         SetSetting("command_guard_enabled", (bundle.CommandGuardEnabled ?? true) ? "1" : "0");
         SetSetting("command_guard_block_mcp", (bundle.CommandGuardBlockMcpHighRisk ?? true) ? "1" : "0");
         SetSetting("command_guard_custom_rules", bundle.CommandGuardCustomRules ?? "");
+        SetSetting("allow_direct_connect", (bundle.AllowDirectConnect ?? true) ? "1" : "0");
         foreach (var s in bundle.Servers) ServerChanged?.Invoke(s.View.Id);
         if (keysImported > 0) SafeWriteAutoKeyBackup();
         Audit("web", "-", "backup.import", "success", $"servers={serversImported},keys={keysImported},snippets={snippetsImported}");

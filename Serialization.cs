@@ -58,7 +58,7 @@ public sealed record ServiceStatusResult(string Server, bool Available, int Fail
 public sealed record ServiceLogsResult(string Server, string Unit, int Lines, string Output, bool Truncated);
 
 // --- Ephemeral Direct Connection Leases (Burn-after-connect) ---
-public sealed record DirectLeaseInput(int TtlSeconds = 60, string? Note = null);
+public sealed record DirectLeaseInput(int TtlSeconds = 60, string? Note = null, bool ConfirmRisk = false);
 public sealed record DirectLeaseCreatedResult(
     string Id,
     string ServerId,
@@ -220,14 +220,16 @@ public sealed record SystemSettingsView(
     NotificationConfigView Notifications,
     bool CommandGuardEnabled = true,
     bool CommandGuardBlockMcpHighRisk = true,
-    string CommandGuardCustomRules = "");
+    string CommandGuardCustomRules = "",
+    bool AllowDirectConnect = true);
 public sealed record SystemSettingsInput(
     bool AuditRecordDetails,
     bool AllowAdminPasswordForMcp,
     NotificationConfigInput? Notifications,
     bool CommandGuardEnabled = true,
     bool CommandGuardBlockMcpHighRisk = true,
-    string? CommandGuardCustomRules = null);
+    string? CommandGuardCustomRules = null,
+    bool AllowDirectConnect = true);
 public sealed record NotificationConfigInput(
     bool Enabled,
     string? Channel,
@@ -263,7 +265,8 @@ public sealed record BackupBundle(
     bool AllowAdminPasswordForMcp,
     bool? CommandGuardEnabled = null,
     bool? CommandGuardBlockMcpHighRisk = null,
-    string? CommandGuardCustomRules = null);
+    string? CommandGuardCustomRules = null,
+    bool? AllowDirectConnect = null);
 public sealed record BackupImportResult(int ServersImported, int ServersSkipped, int SharedKeysImported, int SnippetsImported);
 
 // --- WebSSH Control & Workspace Session Models ---

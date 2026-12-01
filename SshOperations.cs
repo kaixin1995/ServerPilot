@@ -1309,11 +1309,17 @@ public sealed class SshOperations : IDisposable
     }
 
     // --- Ephemeral One-Time Direct Connection Leases (Burn-after-connect) ---
-    public async Task<DirectLeaseCreatedResult> CreateDirectLeaseAsync(string serverId, int ttlSeconds, string? note, string actor, CancellationToken ct)
+    public async Task<DirectLeaseCreatedResult> CreateDirectLeaseAsync(string serverId, int ttlSeconds, string? note, string actor, CancellationToken ct, bool confirmRisk = false)
     {
+        if (!store.GetAllowDirectConnect())
+            throw new InvalidOperationException("系统设置已全局关闭「本机直连」功能，禁止下发直连凭证。如需使用请先前往系统设置开启。");
+        if (!confirmRisk)
+            throw new ArgumentException("高危直连操作必须先经过安全风险强提醒弹窗并勾选确认，禁止默认直接下发直连凭证。");
         if (ttlSeconds is < 15 or > 600)
             throw new ArgumentException("短时直连有效期应在 15–600 秒之间。");
         var stored = store.Get(serverId);
+        if (stored.View.Disabled)
+            throw new ArgumentException("该服务器已被禁用，禁止下发直连凭证。");
         var leaseId = Guid.NewGuid().ToString("N")[..12];
         var commentTag = $"sp-temp-{leaseId}";
         var (privateKey, publicKey, matchToken) = store.GenerateEphemeralEd25519KeyPair(commentTag);
@@ -1355,13 +1361,13 @@ public sealed class SshOperations : IDisposable
             echo '__SP_LEASE_OK__'
             """;
 
+        var cleanNote = (note ?? "").Trim();
         var gate = _authKeyLocks.GetOrAdd(stored.View.Id, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct);
         CommandResult r;
         string createdAt;
         try
         {
-            var cleanNote = (note ?? "").Trim();
             var createDetail = $"生成直连临时公钥：{commentTag} · 有效期：{ttlSeconds}s{(string.IsNullOrEmpty(cleanNote) ? "" : " · 备注：" + cleanNote)}";
             r = await Logged(stored.View.Id, actor, "direct.create", s => ExecuteCoreAsync(s, script, 25, ct), createDetail, x => x.ExitCode, alwaysRecordDetail: true);
             if (r.ExitCode != 0 || !r.Stdout.Contains("__SP_LEASE_OK__", StringComparison.Ordinal))
@@ -1369,6 +1375,11 @@ public sealed class SshOperations : IDisposable
             createdAt = store.CreateDirectLease(stored.View, leaseId, commentTag, matchToken, consumeToken, ttlSeconds, note, expiresAt);
         }
         finally { gate.Release(); }
+
+        notifications.Fire("sensitive",
+            $"安全提醒：已签发本机直连临时私钥（{stored.View.Name}）",
+            $"目标主机：{stored.View.Name} ({stored.View.Username}@{stored.View.Host}:{stored.View.Port})\n临时标签：{commentTag}\n有效期：{ttlSeconds} 秒{(string.IsNullOrEmpty(cleanNote) ? "" : $"\n用途备注：{cleanNote}")}\n提示：若非本人操作，请立即在面板吊销租约并清理授权公钥！",
+            highPriority: true);
 
         var expirySupported = !r.Stdout.Contains("__SP_EXPIRY__=NONE", StringComparison.Ordinal) && r.Stdout.Contains("__SP_EXPIRY__=", StringComparison.Ordinal);
         return new DirectLeaseCreatedResult(

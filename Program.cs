@@ -664,8 +664,12 @@ api.MapGet("/audit/export", (ServerStore store, string format = "json", string? 
 }));
 
 api.MapGet("/direct-leases", (ServerStore store, string? serverId = null) => TypedResults.Ok(store.ListDirectLeases(serverId)));
-api.MapPost("/servers/{id}/direct-lease", async (string id, DirectLeaseInput input, SshOperations ssh, CancellationToken ct) =>
-    await SafeAsync(async () => TypedResults.Ok(await ssh.CreateDirectLeaseAsync(id, input.TtlSeconds, input.Note, "web", ct))));
+api.MapPost("/servers/{id}/direct-lease", async (string id, DirectLeaseInput input, ServerStore store, SshOperations ssh, CancellationToken ct) =>
+{
+    if (!store.GetAllowDirectConnect())
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse("系统设置已全局关闭「本机直连」功能，禁止下发直连凭证。如需使用请先前往系统设置开启。"), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 403);
+    return await SafeAsync(async () => TypedResults.Ok(await ssh.CreateDirectLeaseAsync(id, input.TtlSeconds, input.Note, "web", ct, input.ConfirmRisk)));
+});
 api.MapPost("/direct-leases/{leaseId}/consume", async (string leaseId, SshOperations ssh, CancellationToken ct) =>
     await SafeAsync(async () => TypedResults.Ok(await ssh.RevokeDirectLeaseAsync(leaseId, consumed: true, "web", ct))));
 api.MapPost("/direct-leases/{leaseId}/revoke", async (string leaseId, SshOperations ssh, CancellationToken ct) =>

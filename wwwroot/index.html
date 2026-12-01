@@ -593,10 +593,15 @@
               记录命令与文件路径详情（自动脱敏）
               <small>开启后操作记录将保留截断并脱敏后的命令摘要与路径，便于排查 AI 与运维操作。</small>
             </label>
-            <label class="check-line" style="margin-bottom:0">
+            <label class="check-line">
               <input id="set-admin-mcp" type="checkbox">
               允许管理员密码直接作为 MCP Bearer 令牌
               <small>建议签发独立 MCP 令牌后关闭此项，以实现最小权限隔离。</small>
+            </label>
+            <label class="check-line" style="margin-bottom:0">
+              <input id="set-allow-direct" type="checkbox">
+              允许使用「本机一次性直连」功能（高风险 · 不用时建议关闭）
+              <small>本机直连会向目标服务器临时写入公钥，并将一次性明文私钥下发到浏览器、绕过面板命令防护与审计；关闭后将隐藏所有「直连」入口并在服务端彻底禁用。</small>
             </label>
           </div>
 
@@ -1632,6 +1637,42 @@
   </form>
 </dialog>
 
+<!-- DIALOG: Direct Connect Strong Risk Confirmation -->
+<dialog id="direct-confirm-dialog" style="width:min(580px, calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div>
+      <span class="badge danger">高危操作 · 安全风险强提醒</span>
+      <h2 style="margin-top:8px">确认要开启「本机直连」吗？</h2>
+    </div>
+    <button type="button" class="close" data-close="direct-confirm-dialog"></button>
+  </div>
+  <div class="hint" style="margin-bottom:14px;background:var(--danger-bg,#fef2f2);border-color:#fecaca;color:#991b1b">
+    <div>
+      <strong style="color:#991b1b">直连功能存在严重安全风险，禁止默认直接开启：</strong>
+      <p style="color:#991b1b;margin-top:6px;line-height:1.65">
+        1. <b>修改远端授权公钥</b>：将在目标主机 <code>~/.ssh/authorized_keys</code> 中临时写入公钥；<br>
+        2. <b>明文私钥下发到本机</b>：生成的一次性私钥会暴露在浏览器与本机，存在被窃取或遗忘清理的风险；<br>
+        3. <b>完全绕过面板防线</b>：本机直连会话不再受面板敏感命令拦截 (Command Guard) 保护，也不记录命令审计日志。
+      </p>
+    </div>
+  </div>
+  <div class="snap-meta" style="margin-bottom:12px">
+    <div><span>目标主机</span><strong id="direct-confirm-server">—</strong></div>
+    <div><span>安全替代方案</span><strong style="color:var(--ok,#15803d)">面板工作台（WebSSH / SFTP）</strong></div>
+  </div>
+  <label class="check-line" style="margin:0 0 14px;padding:10px 12px;border:1px solid #fecaca;border-radius:10px;background:#fff7f7">
+    <input type="checkbox" id="direct-risk-ack">
+    <span>我已知晓「本机直连」的安全风险，确认当前为安全的个人可信环境，且连接后立即焚毁公钥</span>
+  </label>
+  <div class="dialog-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+    <button type="button" id="direct-goto-settings-btn" class="button secondary sm">前往设置页永久关闭直连</button>
+    <div class="toolbar">
+      <button type="button" class="button secondary" data-close="direct-confirm-dialog">取消（安全推荐）</button>
+      <button type="button" id="direct-confirm-proceed" class="button danger-btn" disabled>确认风险并继续</button>
+    </div>
+  </div>
+</dialog>
+
 <!-- DIALOG: Ephemeral One-Time Direct Connection -->
 <dialog id="direct-dialog" style="width:min(820px, calc(100vw - 28px))">
   <form id="direct-create-form">
@@ -1651,10 +1692,10 @@
       </div>
     </div>
 
-    <div class="hint" style="margin-bottom:14px">
+    <div class="hint" style="margin-bottom:14px;background:#fff7f7;border-color:#fecaca;color:#991b1b">
       <div>
-        <strong>一次一密 · 连上即焚</strong>
-        <p>服务端每次生成全新临时 Ed25519 密钥写入目标主机 <code>~/.ssh/authorized_keys</code>（支持 OpenSSH <code>expiry-time</code>），建连后立即焚毁公钥，已建立的会话和正在传输的大文件不会中断，长期主凭据零暴露。</p>
+        <strong style="color:#991b1b">高风险提示 · 一次一密 · 连上即焚</strong>
+        <p style="color:#991b1b">点击下方按钮才会生成临时 Ed25519 密钥写入目标主机 <code>~/.ssh/authorized_keys</code>（支持 OpenSSH <code>expiry-time</code>）。直连过程绕过面板命令防护与审计，请勿在非信任设备操作，使用完毕务必立即焚毁或吊销。</p>
       </div>
     </div>
 
