@@ -518,6 +518,8 @@ api.MapGet("/servers/{id}/docker/{container}/logs", async (string id, string con
     await SafeAsync(async () => TypedResults.Ok(await ssh.GetDockerLogs(id, container, lines, since, "web", ct))));
 api.MapGet("/servers/{id}/services", async (string id, SshOperations ssh, CancellationToken ct, bool failedOnly = false, string? unit = null) =>
     await SafeAsync(async () => TypedResults.Ok(await ssh.GetServiceStatus(id, failedOnly, unit, "web", ct))));
+api.MapGet("/servers/{id}/services/logs", async (string id, string unit, SshOperations ssh, CancellationToken ct, int lines = 120, string? since = null) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.GetServiceLogs(id, unit, lines, since, "web", ct))));
 api.MapPost("/command-guard/check", (CommandGuardCheckInput input, ServerStore store) => Safe(() =>
 {
     var cmd = input.Command ?? "";

@@ -2007,8 +2007,11 @@ public sealed class SshOperations : IDisposable
             if (!Regex.IsMatch(cleanUnit, @"^[a-zA-Z0-9@._:-]{1,128}$"))
                 throw new ArgumentException("服务单元名称格式无效。");
         }
-        var sb = new StringBuilder("if ! command -v systemctl >/dev/null 2>&1; then echo '__NO_SYSTEMD__'; exit 0; fi; systemctl list-units --type=service --all --no-pager --no-legend");
-        if (failedOnly && cleanUnit is null) sb.Append(" --state=failed");
+        var sb = new StringBuilder("export LC_ALL=C; if ! command -v systemctl >/dev/null 2>&1; then echo '__NO_SYSTEMD__'; exit 0; fi; ");
+        if (failedOnly && cleanUnit is null)
+            sb.Append("systemctl list-units --all --no-pager --no-legend --state=failed");
+        else
+            sb.Append("systemctl list-units --type=service --all --no-pager --no-legend");
         if (cleanUnit is not null) sb.Append(" -- ").Append(ShellQuote(cleanUnit.EndsWith(".service", StringComparison.OrdinalIgnoreCase) ? cleanUnit : cleanUnit + ".service"));
         var res = await Logged(id, actor, "service.status", s => ExecuteCoreAsync(s, sb.ToString(), 20, ct), cleanUnit ?? (failedOnly ? "failed" : "all"));
         if (res.Stdout.Contains("__NO_SYSTEMD__", StringComparison.Ordinal))

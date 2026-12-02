@@ -1902,6 +1902,45 @@
   </div>
 </dialog>
 
+<dialog id="failed-services-dialog" style="width:min(780px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div>
+      <span class="badge danger">SYSTEMD 服务检查</span>
+      <h2 id="svc-dlg-title" style="margin-top:8px">异常服务列表</h2>
+      <p id="svc-dlg-subtitle" class="mono"></p>
+    </div>
+    <button type="button" class="close" data-close="failed-services-dialog"></button>
+  </div>
+  <div class="toolbar" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+    <div class="tabs" style="margin:0">
+      <button type="button" id="svc-tab-failed" class="active">仅看异常服务</button>
+      <button type="button" id="svc-tab-all">全部 systemd 服务</button>
+    </div>
+    <div class="toolbar">
+      <button type="button" id="svc-refresh-btn" class="button secondary sm">↻ 重新检查</button>
+      <button type="button" id="svc-open-ws-btn" class="button secondary sm">打开工作台处理</button>
+    </div>
+  </div>
+  <p id="svc-dlg-summary" class="footnote" style="margin-bottom:8px"></p>
+  <div class="table-wrap" style="max-height:260px;overflow-y:auto;border:1px solid var(--line);border-radius:10px">
+    <table>
+      <thead><tr><th>单元名称</th><th>状态</th><th>说明</th><th style="width:92px"></th></tr></thead>
+      <tbody id="svc-dlg-rows"></tbody>
+    </table>
+  </div>
+  <div id="svc-logs-box" class="hidden" style="margin-top:12px">
+    <div class="field-title" style="margin-top:0;display:flex;justify-content:space-between;align-items:center">
+      <span id="svc-logs-title">journalctl 最近日志</span>
+      <button type="button" id="svc-copy-logs" class="button secondary sm">复制日志</button>
+    </div>
+    <pre id="svc-logs-text" class="code-block" style="max-height:220px;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  </div>
+  <p id="svc-dlg-error" class="error"></p>
+  <div class="dialog-footer">
+    <button type="button" class="button secondary" data-close="failed-services-dialog">关闭</button>
+  </div>
+</dialog>
+
 <div id="ws-tab-ctx" class="row-action-menu hidden" role="menu">
   <button type="button" data-ws-tab-act="rename">重命名标签</button>
   <button type="button" data-ws-tab-act="duplicate">复制新建同机标签</button>

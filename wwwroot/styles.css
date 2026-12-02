@@ -281,6 +281,8 @@ tr:last-child td { border-bottom: 0; }
 .badge.ok, .badge.key { background: var(--success-bg); color: var(--success); }
 .badge.warn { background: var(--warn-bg); color: var(--warn); }
 .badge.danger { background: var(--danger-bg); color: var(--danger); }
+button.badge { border: 0; font-family: inherit; cursor: pointer; transition: filter 0.12s, transform 0.12s; }
+button.badge:hover { filter: brightness(0.94); transform: translateY(-1px); }
 .chips { display: flex; gap: 8px; flex-wrap: wrap; }
 .chips span { background: var(--primary-soft); color: var(--primary); border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 500; }
 

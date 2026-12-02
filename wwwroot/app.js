@@ -928,7 +928,9 @@ function renderServers() {
     const exp = getExpiryInfo(s.expiresAt);
     const expBadge = exp ? `<span class="badge ${exp.cls}" title="到期日: ${escapeHtml(s.expiresAt)}">${escapeHtml(exp.text)}</span>` : '';
     const tagsHtml = (s.tags || '').split(',').filter(Boolean).map(t => `<span class="badge">${escapeHtml(t.trim())}</span>`).join('');
-    const failMeta = snap?.online && snap.failedServices > 0 ? `<span class="badge danger">异常服务 ${snap.failedServices}</span>` : '';
+    const failMeta = snap?.online && snap.failedServices > 0
+      ? `<button type="button" class="badge danger" data-action="failed-services" data-id="${s.id}" title="点击查看异常服务列表与日志">异常服务 ${snap.failedServices} ▾</button>`
+      : '';
     const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
     const cardCls = isDisabled ? ' disabled' : (snap && !snap.online ? ' offline' : '');
     const rightAction = isDisabled
@@ -978,6 +980,9 @@ function renderServers() {
     const latency = isDisabled
       ? '<span class="badge">已禁用</span>'
       : (snap?.online ? `<span class="badge blue" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>` : '');
+    const tableFail = !isDisabled && snap?.online && snap.failedServices > 0
+      ? `<button type="button" class="badge danger" data-action="failed-services" data-id="${s.id}" title="点击查看异常服务列表与日志">异常服务 ${snap.failedServices} ▾</button>`
+      : '';
     const netText = snap?.online && snap.netRxBytesPerSec != null
       ? `<div class="server-sub mono">↓${fmtRate(snap.netRxBytesPerSec)} · ↑${fmtRate(snap.netTxBytesPerSec)}</div>`
       : '';
@@ -1006,6 +1011,7 @@ function renderServers() {
           ${s.useServiceKey ? '<span class="badge">服务端密钥</span>' : ''}
           ${s.proxy ? '<span class="badge">代理</span>' : ''}
           ${latency}
+          ${tableFail}
           ${renderAssetBadges(s)}
         </div>
       </td>
@@ -1864,6 +1870,7 @@ async function runServerAction(s, action, btn = null) {
   if (!s || !action) return;
   try {
     if (action === 'snapshot') await collectSnapshots([s.id]);
+    if (action === 'failed-services') openFailedServicesDialog(s);
     if (action === 'direct') openDirectDialog(s);
     if (action === 'edit') editServer(s);
     if (action === 'terminal') {
@@ -2736,10 +2743,11 @@ function renderSnapshotTab() {
       <div><span>系统</span><strong>${escapeHtml(s.osName || '—')} (${escapeHtml(s.kernel || '—')})</strong></div>
       <div><span>运行时间</span><strong>${escapeHtml(s.uptime || '—')}</strong></div>
       <div><span>Docker 容器</span><strong>${s.dockerTotal != null ? `运行中 ${s.dockerRunning} / 共 ${s.dockerTotal}` : '未安装或无权限'}</strong></div>
-      <div><span>失败 Systemd 服务</span><strong>${s.failedServices != null ? s.failedServices : '—'}</strong></div>
+      <div><span>失败 Systemd 服务</span><strong>${s.failedServices > 0 ? `<button type="button" class="badge danger" id="snap-failed-services-btn">${s.failedServices} · 点击查看</button>` : (s.failedServices != null ? s.failedServices : '—')}</strong></div>
       <div><span>TCP 监听端口 (${s.listeningPortsCount ?? 0})</span><strong class="mono">${escapeHtml(s.listeningPorts || '—')}</strong></div>
       ${assetText ? `<div style="grid-column:1 / -1"><span>VPS 资产</span><strong>${escapeHtml(assetText)}</strong></div>` : ''}
     </div>`;
+  $('#snap-failed-services-btn')?.addEventListener('click', () => { if (selected) openFailedServicesDialog(selected); });
 }
 
 $('#refresh-one-snapshot').onclick = async e => {
@@ -3501,6 +3509,102 @@ $('#backup-import-form').onsubmit = async e => {
     toast(err.message);
   } finally { b.disabled = false; }
 };
+
+// --- Failed / Systemd Services Diagnostic Dialog ---
+let servicesDlgServer = null;
+let servicesDlgFailedOnly = true;
+
+async function loadFailedServicesList() {
+  const s = servicesDlgServer;
+  if (!s) return;
+  const rowsEl = $('#svc-dlg-rows');
+  const sumEl = $('#svc-dlg-summary');
+  const errEl = $('#svc-dlg-error');
+  errEl.textContent = '';
+  rowsEl.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px">正在查询 systemd 服务状态…</td></tr>';
+  $('#svc-tab-failed').classList.toggle('active', servicesDlgFailedOnly);
+  $('#svc-tab-all').classList.toggle('active', !servicesDlgFailedOnly);
+  try {
+    const r = await api(`/api/servers/${encodeURIComponent(s.id)}/services?failedOnly=${servicesDlgFailedOnly ? 'true' : 'false'}`);
+    if (!r.available) {
+      sumEl.textContent = r.message || '远端主机未安装或未启用 systemd';
+      rowsEl.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px">${escapeHtml(sumEl.textContent)}</td></tr>`;
+      return;
+    }
+    const units = r.units || [];
+    if (servicesDlgFailedOnly) {
+      const snap = snapshots.get(s.id);
+      if (snap && snap.failedServices !== r.failedCount) {
+        snap.failedServices = r.failedCount;
+        renderServers();
+        updateMetrics();
+      }
+      sumEl.textContent = r.failedCount > 0
+        ? `共检测到 ${r.failedCount} 个处于 failed 状态的异常单元，点击右侧「查看日志」可查看 journalctl 报错原因。`
+        : '当前没有处于 failed 状态的异常服务。';
+    } else {
+      sumEl.textContent = `共列出 ${units.length} 个 systemd 服务（其中异常 ${r.failedCount} 个）。`;
+    }
+    if (!units.length) {
+      rowsEl.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--ok,#15803d);padding:20px">${servicesDlgFailedOnly ? '✅ 当前没有异常服务' : '暂无服务单元'}</td></tr>`;
+      return;
+    }
+    rowsEl.innerHTML = units.map(u => {
+      const isBad = (u.active || '').toLowerCase() === 'failed' || (u.sub || '').toLowerCase() === 'failed';
+      const cls = isBad ? 'danger' : ((u.active || '').toLowerCase() === 'active' ? 'ok' : '');
+      return `<tr>
+        <td class="mono" style="font-size:12px;font-weight:600">${escapeHtml(u.unit)}</td>
+        <td><span class="badge ${cls}">${escapeHtml(u.active)} / ${escapeHtml(u.sub)}</span> <span class="footnote" style="margin:0">${escapeHtml(u.load)}</span></td>
+        <td style="font-size:12.5px;color:var(--ink-secondary)">${escapeHtml(u.description || '—')}</td>
+        <td style="text-align:right"><button type="button" class="link-button" data-svc-log="${escapeHtml(u.unit)}">查看日志</button></td>
+      </tr>`;
+    }).join('');
+  } catch (err) {
+    errEl.textContent = err.message;
+    rowsEl.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--danger);padding:18px">加载失败</td></tr>';
+  }
+}
+
+async function openFailedServicesDialog(s) {
+  if (!s) return;
+  servicesDlgServer = s;
+  servicesDlgFailedOnly = true;
+  $('#svc-dlg-title').textContent = `异常服务列表 · ${s.name}`;
+  $('#svc-dlg-subtitle').textContent = `${s.username}@${s.host}:${s.port}`;
+  $('#svc-dlg-summary').textContent = '';
+  $('#svc-dlg-error').textContent = '';
+  $('#svc-logs-box').classList.add('hidden');
+  $('#svc-logs-text').textContent = '';
+  $('#failed-services-dialog').showModal();
+  await loadFailedServicesList();
+}
+
+$('#svc-tab-failed')?.addEventListener('click', () => { servicesDlgFailedOnly = true; loadFailedServicesList(); });
+$('#svc-tab-all')?.addEventListener('click', () => { servicesDlgFailedOnly = false; loadFailedServicesList(); });
+$('#svc-refresh-btn')?.addEventListener('click', () => loadFailedServicesList());
+$('#svc-open-ws-btn')?.addEventListener('click', () => {
+  const s = servicesDlgServer;
+  $('#failed-services-dialog').close();
+  if (s) runServerAction(s, 'terminal');
+});
+$('#svc-copy-logs')?.addEventListener('click', () => copyText($('#svc-logs-text').textContent, '服务日志已复制'));
+$('#svc-dlg-rows')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-svc-log]');
+  if (!btn || !servicesDlgServer) return;
+  const unit = btn.dataset.svcLog;
+  btn.disabled = true;
+  $('#svc-dlg-error').textContent = '';
+  $('#svc-logs-box').classList.remove('hidden');
+  $('#svc-logs-title').textContent = `journalctl 最近日志 · ${unit}`;
+  $('#svc-logs-text').textContent = '正在读取日志…';
+  try {
+    const r = await api(`/api/servers/${encodeURIComponent(servicesDlgServer.id)}/services/logs?unit=${encodeURIComponent(unit)}&lines=120`);
+    $('#svc-logs-text').textContent = r.output || '（无输出日志）';
+  } catch (err) {
+    $('#svc-logs-text').textContent = '';
+    $('#svc-dlg-error').textContent = err.message;
+  } finally { btn.disabled = false; }
+});
 
 // --- Ephemeral One-Time Direct Connection ---
 let directServer = null;
