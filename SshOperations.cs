@@ -515,6 +515,15 @@ public sealed class SshOperations : IDisposable
         return new Lease<SftpClient>(this, _sftpPool, key, CreateSftp(server));
     }
 
+    private static bool IsTransientPoolFailure(Exception e, PooledItem<SshClient> item, CancellationToken callerCt) =>
+        e is Renci.SshNet.Common.SshException
+        || e is ObjectDisposedException
+        || e is IOException
+        || e is System.Net.Sockets.SocketException
+        || e is TimeoutException
+        || (e is OperationCanceledException && !callerCt.IsCancellationRequested)
+        || !item.IsAlive;
+
     private async Task<T> WithSshAsync<T>(StoredServer server, Func<SshClient, Task<T>> action, CancellationToken ct)
     {
         var key = PoolKey(server);
@@ -527,13 +536,13 @@ public sealed class SshOperations : IDisposable
             {
                 return await action(item.Client);
             }
-            catch (Exception e) when (attempt == 0 && reused && (e is SshConnectionException or ObjectDisposedException or IOException or System.Net.Sockets.SocketException || !item.IsAlive))
+            catch (Exception e) when (attempt == 0 && reused && IsTransientPoolFailure(e, item, ct))
             {
                 broken = true;
             }
             catch (Exception e)
             {
-                if (e is SshConnectionException or ObjectDisposedException or IOException or System.Net.Sockets.SocketException || !item.IsAlive)
+                if (IsTransientPoolFailure(e, item, ct))
                     broken = true;
                 throw;
             }
@@ -706,15 +715,33 @@ public sealed class SshOperations : IDisposable
     private Task<CommandResult> ExecuteCoreAsync(StoredServer server, string command, int seconds, CancellationToken ct) =>
         WithSshAsync(server, async client =>
         {
-            using var cmd = client.CreateCommand(command);
-            cmd.CommandTimeout = TimeSpan.FromSeconds(seconds);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linked.CancelAfter(TimeSpan.FromSeconds(seconds));
-            var running = cmd.ExecuteAsync(linked.Token);
-            var stdout = ReadBounded(cmd.OutputStream, linked.Token);
-            var stderr = ReadBounded(cmd.ExtendedOutputStream, linked.Token);
-            await Task.WhenAll(running, stdout, stderr);
-            return new CommandResult(cmd.ExitStatus, cmd.ExitSignal, stdout.Result.Text, stderr.Result.Text, stdout.Result.Truncated || stderr.Result.Truncated);
+            var cmd = client.CreateCommand(command);
+            try
+            {
+                cmd.CommandTimeout = TimeSpan.FromSeconds(seconds);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                linked.CancelAfter(TimeSpan.FromSeconds(seconds));
+                using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+                var stdout = ReadBounded(cmd.OutputStream, ioCts.Token);
+                var stderr = ReadBounded(cmd.ExtendedOutputStream, ioCts.Token);
+                try
+                {
+                    await cmd.ExecuteAsync(linked.Token);
+                    await Task.WhenAll(stdout, stderr);
+                    return new CommandResult(cmd.ExitStatus, cmd.ExitSignal, stdout.Result.Text, stderr.Result.Text, stdout.Result.Truncated || stderr.Result.Truncated);
+                }
+                catch
+                {
+                    ioCts.Cancel();
+                    try { cmd.Dispose(); } catch { }
+                    try { await Task.WhenAll(stdout, stderr); } catch { }
+                    throw;
+                }
+            }
+            finally
+            {
+                try { cmd.Dispose(); } catch { }
+            }
         }, ct);
 
     private static async Task<(string Text, bool Truncated)> ReadBounded(Stream stream, CancellationToken ct)
@@ -790,7 +817,16 @@ public sealed class SshOperations : IDisposable
             long? rttMs = reusePrevRtt
                 ? prev!.LatencyMs
                 : (canDirectTcp ? await MeasureTcpRttAsync(server.View.Host, server.View.Port, ct) : null);
-            var res = await ExecuteCoreAsync(server, script, 20, ct);
+            CommandResult res;
+            try
+            {
+                res = await ExecuteCoreAsync(server, script, 25, ct);
+            }
+            catch (Exception ex) when (!lite && !ct.IsCancellationRequested && (ex is TimeoutException or OperationCanceledException || (ex is Renci.SshNet.Common.SshException && ex is not Renci.SshNet.Common.SshConnectionException && ex is not Renci.SshNet.Common.SshAuthenticationException)))
+            {
+                // Fallback once with lightweight probe in case docker/systemd/slow subsystem stalled full probe
+                res = await ExecuteCoreAsync(server, BuildProbeScript(lite: true, singleNetSample: true), 20, ct);
+            }
             sw.Stop();
             if (rttMs is null && !canDirectTcp && !lite)
             {
@@ -1001,6 +1037,11 @@ public sealed class SshOperations : IDisposable
         var sb = new StringBuilder();
         sb.Append("""
             export LC_ALL=C
+            if command -v timeout >/dev/null 2>&1 && timeout 1 true 2>/dev/null; then
+              run_to() { timeout 4 "$@"; }
+            else
+              run_to() { "$@"; }
+            fi
             echo "UPTIME=$(uptime -p 2>/dev/null || uptime 2>/dev/null | sed 's/.*up *//; s/, *[0-9]* user.*//')"
             echo "CORES=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"
             echo "LOAD=$(cat /proc/loadavg 2>/dev/null | awk '{print $1" "$2" "$3}' || uptime 2>/dev/null | awk -F'load average:' '{print $2}' | xargs)"
@@ -1011,16 +1052,16 @@ public sealed class SshOperations : IDisposable
               SWAP_VAL=$(awk '/^SwapTotal:/{t=int($2/1024); has=1} /^SwapFree:/{f=int($2/1024)} END{if(has) print t" "(t>f ? t-f : 0)}' /proc/meminfo 2>/dev/null)
             fi
             echo "SWAP=$SWAP_VAL"
-            DISK_LINE=$(df -Pk / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $2" "$3" "$5}')
+            DISK_LINE=$(run_to df -Pk / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $2" "$3" "$5}')
             if [ -z "$DISK_LINE" ]; then
-              DISK_LINE=$(df -k / 2>/dev/null | awk 'NR>1 && NF>=5 {gsub(/%/,"",$(NF-1)); print $(NF-4)" "$(NF-3)" "$(NF-1); exit}')
+              DISK_LINE=$(run_to df -k / 2>/dev/null | awk 'NR>1 && NF>=5 {gsub(/%/,"",$(NF-1)); print $(NF-4)" "$(NF-3)" "$(NF-1); exit}')
             fi
             echo "DISK_KB=$DISK_LINE"
-            (df -PkT 2>/dev/null || df -Pk 2>/dev/null) | awk '
+            (run_to df -PkT -l 2>/dev/null || run_to df -Pk -l 2>/dev/null || run_to df -Pk 2>/dev/null) | awk '
               NR>1 && NF>=6 {
                 if (NF>=7) { fs=$1; type=$2; tot=$3; used=$4; avail=$5; mp=$7; for(i=8;i<=NF;i++) mp=mp" "$i }
                 else { fs=$1; type=""; tot=$2; used=$3; avail=$4; mp=$6; for(i=7;i<=NF;i++) mp=mp" "$i }
-                if (type ~ /^(tmpfs|devtmpfs|squashfs|overlay|proc|sysfs|cgroup|cgroup2|devpts|mqueue|hugetlbfs|autofs|fusectl|securityfs|pstore|efivarfs|debugfs|tracefs|ramfs|rpc_pipefs|nsfs)$/) next
+                if (type ~ /^(tmpfs|devtmpfs|squashfs|overlay|proc|sysfs|cgroup|cgroup2|devpts|mqueue|hugetlbfs|autofs|fusectl|securityfs|pstore|efivarfs|debugfs|tracefs|ramfs|rpc_pipefs|nsfs|nfs|nfs4|cifs|smb3|smbfs|ceph|glusterfs|fuse\.sshfs)$/) next
                 if (fs ~ /^(tmpfs|devtmpfs|udev|none|overlay)$/) next
                 if (mp ~ /^\/(dev|proc|sys|run|snap)(\/|$)/ || mp ~ /\/(docker|containerd)\/(overlay2|aufs|containers|image|volumes)\// || mp == "/boot/efi") next
                 if (tot+0 <= 0) next
@@ -1070,15 +1111,15 @@ public sealed class SshOperations : IDisposable
                 echo "HOST=$(hostname 2>/dev/null || echo unknown)"
                 echo "OS=$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-$NAME}" || uname -s)"
                 echo "KERNEL=$(uname -r 2>/dev/null)"
-                PORTS=$(ss -tlnH 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -nu | tr '\n' ',' | sed 's/,$//' || true)
+                PORTS=$(run_to ss -tlnH 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -nu | tr '\n' ',' | sed 's/,$//' || true)
                 echo "PORTS=$PORTS"
                 if command -v docker >/dev/null 2>&1; then
-                  DR=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')
-                  DT=$(docker ps -aq 2>/dev/null | wc -l | tr -d ' ')
+                  DR=$(run_to docker ps -q 2>/dev/null | wc -l | tr -d ' ')
+                  DT=$(run_to docker ps -aq 2>/dev/null | wc -l | tr -d ' ')
                   echo "DOCKER=$DR/$DT"
                 fi
                 if command -v systemctl >/dev/null 2>&1; then
-                  FS=$(systemctl --failed --no-legend 2>/dev/null | wc -l | tr -d ' ')
+                  FS=$(run_to systemctl --failed --no-legend 2>/dev/null | wc -l | tr -d ' ')
                   echo "FAILED_SVC=$FS"
                 fi
                 """);

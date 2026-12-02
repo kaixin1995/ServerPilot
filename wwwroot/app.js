@@ -708,7 +708,7 @@ function renderResBars(snap, serverId, isDisabled = false) {
   if (!snap.online) {
     return isCollecting
       ? '<span class="badge blue">采集中…</span>'
-      : `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>`;
+      : `<div style="display:flex;flex-direction:column;gap:4px"><span class="badge danger" style="align-self:flex-start">离线</span>${snap.error ? `<span class="server-sub" style="color:var(--danger);word-break:break-word">${escapeHtml(snap.error)}</span>` : ''}</div>`;
   }
   const row = (label, pct, spec) => {
     const v = pct == null ? '—' : `${Math.round(pct)}%`;
@@ -903,9 +903,11 @@ function renderServers() {
     const latCls = snap?.latencyMs >= 180 ? 'warn' : (snap?.latencyMs <= 50 ? 'ok' : 'blue');
     const latencyBadge = isDisabled
       ? '<span class="badge">已禁用</span>'
-      : (snap?.online
-        ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
-        : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : ''));
+      : (isCollecting && !snap?.online
+        ? '<span class="badge blue">采集中…</span>'
+        : (snap?.online
+          ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
+          : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : '')));
 
     const osLine = snap?.online
       ? [snap.osName, snap.uptime ? `运行 ${snap.uptime}` : ''].filter(Boolean).join(' · ')
