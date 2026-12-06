@@ -369,7 +369,7 @@ public static class CommandExplainer
                     return new($"按条件查找并执行操作 ({nonFlags.FirstOrDefault() ?? "."})", "⚠️ 将对匹配到的文件批量执行删除或修改操作。", args.Contains("-delete") ? 2 : 1, nonFlags.FirstOrDefault());
                 return new($"搜索目录文件 ({nonFlags.FirstOrDefault() ?? "."})", "只读搜索文件列表，不修改文件。", 0, nonFlags.FirstOrDefault());
 
-            case "cat" or "head" or "tail" or "less" or "more" or "grep" or "egrep" or "rg" or "ls" or "ll" or "dir" or "stat" or "du" or "df" or "wc" or "file" or "pwd" or "which" or "whereis":
+            case "cat" or "head" or "tail" or "less" or "more" or "grep" or "egrep" or "fgrep" or "rg" or "ls" or "ll" or "dir" or "stat" or "du" or "df" or "wc" or "file" or "pwd" or "which" or "whereis" or "sha256sum" or "sha512sum" or "sha1sum" or "md5sum" or "cksum" or "b2sum" or "readlink" or "realpath" or "lsattr" or "getfacl":
             {
                 var t = nonFlags.FirstOrDefault(x => x.Contains('/'))
                     ?? (exe is "head" or "tail" ? nonFlags.FirstOrDefault(x => !int.TryParse(x, out _)) : null)
@@ -378,8 +378,11 @@ public static class CommandExplainer
                 return new($"只读查看 {(string.IsNullOrEmpty(t) ? exe : t)}", "纯只读查看命令，不会修改系统配置或任何文件。", 0, t);
             }
 
-            case "ps" or "top" or "htop" or "free" or "uptime" or "uname" or "hostname" or "whoami" or "id" or "ss" or "netstat" or "ip" or "ifconfig" or "journalctl" or "dmesg" or "lsblk" or "lscpu" or "ping" or "dig" or "nslookup" or "w" or "last":
+            case "ps" or "top" or "htop" or "free" or "uptime" or "uname" or "hostname" or "date" or "whoami" or "id" or "ss" or "netstat" or "ip" or "ifconfig" or "journalctl" or "dmesg" or "lsblk" or "lscpu" or "ping" or "dig" or "nslookup" or "w" or "last":
                 return new($"查询系统/网络状态 ({exe})", "纯只读状态巡检命令，不会对服务器产生写入或中断影响。", 0, nonFlags.FirstOrDefault());
+
+            case "for" when !seg.Contains('>', StringComparison.Ordinal):
+                return new("遍历巡检文件", "循环执行只读检查（如含写入动作将在后续指令检测）。", 0, nonFlags.FirstOrDefault(x => x.Contains('/')));
         }
 
         // SSH authorized_keys / .ssh / sshd_config fallback

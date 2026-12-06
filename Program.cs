@@ -147,7 +147,7 @@ builder.Services.AddMcpServer(o =>
         4. For long-running tasks (>60s, builds, backups), use start_job + job_status + job_kill instead of blocking execute_command.
         5. list_staged_files, upload_file, and download_file use the ServerPilot host's staging directory, NOT the AI client's local disk. To pull a staged file directly to the AI client's local computer (or share a temporary URL), call create_staged_download_link and fetch the returned short-lived downloadUrl (e.g. via curl).
         6. Command Guard protects destructive operations: catastrophic L1 commands are always blocked; high-risk L2 commands via MCP are blocked by default and require human confirmation in the Web UI (do not retry blocked commands repeatedly).
-        7. Anti-Bypass Policy: Creating or distributing SSH keys (ssh-keygen/ssh-copy-id), accessing or modifying .ssh/ or authorized_keys, editing sshd_config, creating system users/passwords, exfiltrating private keys, or creating SSH reverse tunnels/port forwards to bypass ServerPilot is unconditionally hard-blocked.
+        7. Anti-Bypass Policy: Creating or distributing SSH keys (ssh-keygen/ssh-copy-id), modifying authorized_keys, accessing .ssh/ private keys or non-authorized_keys files, editing sshd_config, creating system users/passwords, exfiltrating private keys, or creating SSH reverse tunnels/port forwards to bypass ServerPilot is unconditionally hard-blocked (pure read-only inspection of authorized_keys is permitted).
         """;
 }).WithHttpTransport(o => o.SessionMode = HttpServerSessionMode.Stateless).WithTools<SshTools>(mcpJsonOptions);
 

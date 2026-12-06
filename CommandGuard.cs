@@ -73,19 +73,16 @@ public static class CommandGuard
             new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?shred\b", RxOpts, RxTimeout)),
     ];
 
-    private static readonly (string Rule, string Reason, Regex Pattern)[] SshBypassPatterns =
+    private static readonly (string Rule, string Reason, Regex Pattern)[] AlwaysBlockedSshBypassPatterns =
     [
         ("禁止创建或分发 SSH 密钥", "禁止通过命令生成或分发 SSH 密钥，防止绕过 ServerPilot 建立未受控直连。",
             new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?(?:ssh-keygen|ssh-copy-id|dropbearkey|puttygen)\b", RxOpts, RxTimeout)),
 
-        ("禁止篡改或访问 SSH 授权公钥 (authorized_keys)", "禁止读取、写入或修改 authorized_keys / authorized_principals，防止植入公钥绕过面板直连。",
-            new(@"\bauthorized_keys2?\b|\bauthorized_principals\b", RxOpts, RxTimeout)),
-
         ("禁止注入 SSH 公钥或操作私钥材料", "检测到 SSH 公钥或私钥内容，禁止在命令中注入公钥或导出/写入私钥。",
             new(@"\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/]{24,}|-----\s*BEGIN\s+(?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY\s*-----", RxOpts, RxTimeout)),
 
-        ("禁止访问或修改 .ssh 目录及 SSH 私钥文件", "禁止访问、读取、复制或修改 .ssh 目录与 SSH 私钥文件，防止凭据泄露或绕过直连。",
-            new(@"(?:^|[\s'""=:,/(])(?:~[a-z0-9._-]*|\$HOME|\$\{HOME\}|\.|/(?:root|home/[^/\s'""]+|var/[^/\s'""]+))?/\.ssh(?:/|\b|$)|(?:^|[\s'""=:/])\.ssh(?:/|\s|$|[;&|'""])|/etc/ssh/ssh_host_[a-z0-9_]+_key(?!\.pub\b)\b|(?:^|[\s'""=/])id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub\b)(?:\s|$|[;&|'""/)])", RxOpts, RxTimeout)),
+        ("禁止访问或修改 SSH 私钥文件", "禁止读取、复制或修改 SSH 私钥文件，防止主机或用户私钥泄露。",
+            new(@"/etc/ssh/ssh_host_[a-z0-9_]+_key(?!\.pub\b)\b|(?:^|[\s'""=/])id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub\b)(?:\s|$|[;&|'""/)])", RxOpts, RxTimeout)),
 
         ("禁止篡改 SSH 公钥路径配置", "禁止配置 AuthorizedKeysFile / AuthorizedKeysCommand，防止劫持 SSH 认证绕过面板。",
             new(@"\b(?:AuthorizedKeysFile|AuthorizedKeysCommand|AuthorizedKeysCommandUser)\b", RxOpts, RxTimeout)),
@@ -96,6 +93,30 @@ public static class CommandGuard
         ("禁止建立 SSH 反向隧道、端口转发或反弹 Shell", "禁止建立 SSH 端口转发/反向隧道或反弹 Shell，防止绕过 ServerPilot 通道进行未受控直连。",
             new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?(?:auto)?ssh\b[^;&|\n]*(?:\s-[a-zA-Z]*[RLDW]\b|\s-o\s*[""']?(?:RemoteForward|LocalForward|DynamicForward|ProxyCommand)\b)|/dev/(?:tcp|udp)/|\b(?:nc|ncat|netcat)\b[^;&|\n]*(?:\s-[a-zA-Z]*[ec]\b|\s--(?:sh-exec|exec)\b)|\bsocat\b[^;&|\n]*(?:exec:|system:)", RxOpts, RxTimeout)),
     ];
+
+    private static readonly (string Rule, string Reason, Regex Pattern) AuthorizedKeysRule = (
+        "禁止篡改 SSH 授权公钥 (authorized_keys)",
+        "禁止写入或修改 authorized_keys / authorized_principals，防止植入公钥绕过面板直连（纯只读巡检除外）。",
+        new(@"\bauthorized_keys2?\b|\bauthorized_principals\b", RxOpts, RxTimeout));
+
+    private static readonly (string Rule, string Reason, Regex Pattern) DotSshDirRule = (
+        "禁止访问或修改 .ssh 目录及 SSH 私钥文件",
+        "禁止读取、浏览或修改 .ssh 目录与非 authorized_keys 敏感文件，防止凭据泄露或绕过直连。",
+        new(@"(?:^|[\s'""=:,/(])(?:~[a-z0-9._-]*|\$HOME|\$\{HOME\}|\.|/(?:root|home/[^/\s'""]+|var/[^/\s'""]+))?/\.ssh(?:/|\b|$)|(?:^|[\s'""=:/])\.ssh(?:/|\s|$|[;&|'""])", RxOpts, RxTimeout));
+
+    private static readonly Regex DotSshTokenPattern = new(@"\.ssh(?:/[^\s'""`;|&<>()]*)?", RxOpts, RxTimeout);
+    private static readonly Regex PureDotSshAuthKeyTokenPattern = new(@"^\.ssh/(?:authorized_keys2?|authorized_principals)$", RxOpts, RxTimeout);
+    private static readonly Regex HarmlessNullRedirectPattern = new(@"(?<![0-9&])(?:1|2|&)?\s*>\s*/dev/null(?=\s|$|[;&|\)])", RxOpts, RxTimeout);
+    private static readonly Regex HarmlessStderrToStdoutPattern = new(@"\b2\s*>&\s*1(?=\s|$|[;&|\)])", RxOpts, RxTimeout);
+    private static readonly Regex MutatingOrExecCommandPattern = new(
+        @"(?:^|[;&|\n\(\)`]|\b(?:then|do|else|elif|sudo|command|env)\s+)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\\|/(?:usr/)?s?bin/)?(?:tee|cp|mv|rm|unlink|shred|truncate|dd|install|ln|touch|mkdir|rmdir|chmod|chown|chgrp|chattr|setfacl|patch|ed|vi|vim|nano|sponge|rsync|scp|curl|wget|tar|zip|unzip|gzip|gunzip|sudoedit|crontab|python[0-9.]*|perl|ruby|node|nodejs|php|lua|tclsh|bash|sh|dash|zsh|ash|ksh|csh|eval|exec|source|xargs|base64)\b",
+        RxOpts, RxTimeout);
+    private static readonly Regex MutatingFlagPattern = new(
+        @"(?:^|[;&|\s\(\)`])(?:sudo\s+)?(?:sed\b[^;&|\n]*\s-(?:[a-zA-Z]*i|--in-place)\b|awk\b[^;&|\n]*(?:-i\s+inplace|\bsystem\s*\()|find\b[^;&|\n]*(?:-delete\b|-exec\b|-ok\b)|systemctl\b[^;&|\n]*\s(?:start|stop|restart|reload|enable|disable|mask|edit)\b)",
+        RxOpts, RxTimeout);
+    private static readonly Regex ReadOnlyInspectionCommandPattern = new(
+        @"(?:^|[;&|\n\(\)`]|\b(?:then|do|else|elif|sudo|command)\s+)\s*(?:\[(?=\s)|test\b|(?:\\|/(?:usr/)?s?bin/)?(?:stat|sha256sum|sha512sum|sha1sum|md5sum|cksum|b2sum|ls|ll|wc|cat|head|tail|grep|egrep|fgrep|rg|awk|sed|cut|sort|uniq|nl|file|readlink|realpath|lsattr|getfacl)\b)",
+        RxOpts, RxTimeout);
 
     private static readonly Regex OpenSslKeyGenPattern = new(
         @"\bopenssl\s+(?:genrsa|genpkey|ecparam\b[^;&|\n]*-genkey|req\b[^;&|\n]*-newkey)", RxOpts, RxTimeout);
@@ -118,9 +139,11 @@ public static class CommandGuard
     public static CommandGuardMatch? EvaluateSshBypass(string? command)
     {
         if (string.IsNullOrWhiteSpace(command)) return null;
-        foreach (var variant in BuildInspectionVariants(command))
+        var v = BuildInspectionVariants(command);
+
+        foreach (var variant in v.AllVariants())
         {
-            foreach (var (rule, reason, pattern) in SshBypassPatterns)
+            foreach (var (rule, reason, pattern) in AlwaysBlockedSshBypassPatterns)
             {
                 if (IsMatch(pattern, variant))
                     return new("L1", rule, reason);
@@ -130,18 +153,86 @@ public static class CommandGuard
             if (variant.Contains("sshd_config", StringComparison.OrdinalIgnoreCase) && !IsMatch(PureReadSshdConfigPattern, variant.Trim()))
                 return new("L1", "禁止修改 SSH 服务配置 (sshd_config)", "禁止通过命令修改 /etc/ssh/sshd_config 或 sshd_config.d，防止开启后门或绕过面板认证。");
         }
+
+        // Base64-encoded payloads mentioning authorized_keys or .ssh are never exempted.
+        foreach (var decoded in v.DecodedBase64)
+        {
+            if (IsMatch(AuthorizedKeysRule.Pattern, decoded))
+                return new("L1", AuthorizedKeysRule.Rule, AuthorizedKeysRule.Reason);
+            if (IsMatch(DotSshDirRule.Pattern, decoded))
+                return new("L1", DotSshDirRule.Rule, DotSshDirRule.Reason);
+        }
+
+        var hitsAuthKeys = IsMatch(AuthorizedKeysRule.Pattern, v.Normalized)
+            || (v.Collapsed is not null && IsMatch(AuthorizedKeysRule.Pattern, v.Collapsed));
+        var hitsDotSsh = IsMatch(DotSshDirRule.Pattern, v.Normalized)
+            || (v.Collapsed is not null && IsMatch(DotSshDirRule.Pattern, v.Collapsed));
+
+        if (hitsAuthKeys || hitsDotSsh)
+        {
+            if (IsPureReadOnlyAuthorizedKeysInspection(v.Normalized, v.Collapsed))
+                return null;
+
+            return hitsAuthKeys
+                ? new("L1", AuthorizedKeysRule.Rule, AuthorizedKeysRule.Reason)
+                : new("L1", DotSshDirRule.Rule, DotSshDirRule.Reason);
+        }
+
         return null;
     }
 
     public static CommandGuardMatch? EvaluateSshBypassContent(string? content)
     {
         if (string.IsNullOrWhiteSpace(content)) return null;
-        foreach (var variant in BuildInspectionVariants(content))
+        var v = BuildInspectionVariants(content);
+        foreach (var variant in v.AllVariants())
         {
             if (IsMatch(SshBypassContentPattern, variant))
                 return new("L1", "禁止写入 SSH 密钥或绕过脚本内容", "检测到写入内容包含 SSH 密钥、authorized_keys、sshd_config 或隧道指令，禁止 AI 通过写脚本绕过面板建立直连。");
         }
         return null;
+    }
+
+    private static bool IsPureReadOnlyAuthorizedKeysInspection(string normalized, string? collapsed)
+    {
+        try
+        {
+            // Any obfuscation that exposes extra authorized_keys or .ssh matches after collapsing quotes/escapes is blocked.
+            if (collapsed is not null)
+            {
+                if (AuthorizedKeysRule.Pattern.Matches(collapsed).Count != AuthorizedKeysRule.Pattern.Matches(normalized).Count)
+                    return false;
+                if (DotSshTokenPattern.Matches(collapsed).Count != DotSshTokenPattern.Matches(normalized).Count)
+                    return false;
+            }
+
+            // Every .ssh reference must specifically point to authorized_keys / authorized_keys2 / authorized_principals.
+            foreach (Match m in DotSshTokenPattern.Matches(normalized))
+            {
+                if (!PureDotSshAuthKeyTokenPattern.IsMatch(m.Value))
+                    return false;
+            }
+
+            // Reject any output redirection, append, or heredoc except harmless >/dev/null and 2>&1.
+            var withoutHarmlessRedirects = HarmlessStderrToStdoutPattern.Replace(
+                HarmlessNullRedirectPattern.Replace(normalized, " "), " ");
+            if (withoutHarmlessRedirects.Contains('>', StringComparison.Ordinal)
+                || withoutHarmlessRedirects.Contains("<<", StringComparison.Ordinal))
+                return false;
+
+            // Reject any mutating, archive-write, network transfer, shell/interpreter indirection, or base64 command.
+            if (MutatingOrExecCommandPattern.IsMatch(normalized))
+                return false;
+            if (MutatingFlagPattern.IsMatch(normalized))
+                return false;
+
+            // Must contain at least one recognized read-only inspection tool.
+            return ReadOnlyInspectionCommandPattern.IsMatch(normalized);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
     }
 
     public static bool IsProtectedSshOrAuthPath(string normalizedPath, bool isWrite, out string reason)
@@ -150,28 +241,11 @@ public static class CommandGuard
         var segments = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var fileName = segments.Length > 0 ? segments[^1] : "";
 
-        if (segments.Any(s => s.Equals(".ssh", StringComparison.OrdinalIgnoreCase)))
-        {
-            reason = "禁止 MCP 访问或修改任何 .ssh 目录及其中的密钥/授权文件。";
-            return true;
-        }
-        if (fileName.Equals("authorized_keys", StringComparison.OrdinalIgnoreCase)
-            || fileName.Equals("authorized_keys2", StringComparison.OrdinalIgnoreCase)
-            || fileName.Equals("authorized_principals", StringComparison.OrdinalIgnoreCase))
-        {
-            reason = "禁止 MCP 访问或修改 authorized_keys / authorized_principals 授权公钥文件。";
-            return true;
-        }
-        if (p.StartsWith("/etc/ssh/authorized_keys", StringComparison.OrdinalIgnoreCase)
-            || (p.StartsWith("/etc/ssh/ssh_host_", StringComparison.OrdinalIgnoreCase) && !p.EndsWith(".pub", StringComparison.OrdinalIgnoreCase)))
-        {
-            reason = "禁止 MCP 访问或修改系统级 SSH 授权公钥或主机私钥文件。";
-            return true;
-        }
         if (fileName.Equals("id_rsa", StringComparison.OrdinalIgnoreCase)
             || fileName.Equals("id_ed25519", StringComparison.OrdinalIgnoreCase)
             || fileName.Equals("id_ecdsa", StringComparison.OrdinalIgnoreCase)
-            || fileName.Equals("id_dsa", StringComparison.OrdinalIgnoreCase))
+            || fileName.Equals("id_dsa", StringComparison.OrdinalIgnoreCase)
+            || (p.StartsWith("/etc/ssh/ssh_host_", StringComparison.OrdinalIgnoreCase) && !p.EndsWith(".pub", StringComparison.OrdinalIgnoreCase)))
         {
             reason = "禁止 MCP 读取或写入 SSH 私钥文件（id_rsa / id_ed25519 等）。";
             return true;
@@ -182,6 +256,28 @@ public static class CommandGuard
             || p.Equals("/etc/gshadow-", StringComparison.OrdinalIgnoreCase))
         {
             reason = "禁止 MCP 访问系统密码哈希文件（/etc/shadow）。";
+            return true;
+        }
+
+        var isAuthKeysFile = fileName.Equals("authorized_keys", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("authorized_keys2", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("authorized_principals", StringComparison.OrdinalIgnoreCase)
+            || p.StartsWith("/etc/ssh/authorized_keys", StringComparison.OrdinalIgnoreCase);
+
+        if (!isWrite && isAuthKeysFile)
+        {
+            reason = "";
+            return false;
+        }
+
+        if (isAuthKeysFile)
+        {
+            reason = "禁止 MCP 写入或修改 authorized_keys / authorized_principals 授权公钥文件。";
+            return true;
+        }
+        if (segments.Any(s => s.Equals(".ssh", StringComparison.OrdinalIgnoreCase)))
+        {
+            reason = "禁止 MCP 访问或修改 .ssh 目录及其他密钥/配置文件。";
             return true;
         }
         if (isWrite)
@@ -223,11 +319,20 @@ public static class CommandGuard
         return result;
     }
 
-    private static List<string> BuildInspectionVariants(string input)
+    private sealed record InspectionVariants(string Normalized, string? Collapsed, List<string> DecodedBase64)
     {
-        var variants = new List<string>(4);
+        public IEnumerable<string> AllVariants()
+        {
+            yield return Normalized;
+            if (Collapsed is not null) yield return Collapsed;
+            foreach (var b in DecodedBase64) yield return b;
+        }
+    }
+
+    private static InspectionVariants BuildInspectionVariants(string input)
+    {
         var normalized = Regex.Replace(input, @"\\\r?\n", " ", RegexOptions.CultureInvariant, RxTimeout);
-        variants.Add(normalized);
+        var decodedList = new List<string>();
 
         // Decode hex/octal escapes and collapse quote-splitting / backslash obfuscation (e.g. ssh-key""gen, authori\zed_keys)
         var unescaped = HexEscapePattern.Replace(normalized, m =>
@@ -239,9 +344,8 @@ public static class CommandGuard
             var v = Convert.ToInt32(m.Groups[1].Value, 8);
             return v is >= 9 and <= 126 ? ((char)v).ToString() : m.Value;
         });
-        var collapsed = BackslashCharPattern.Replace(unescaped, "$1").Replace("\"", "", StringComparison.Ordinal).Replace("'", "", StringComparison.Ordinal);
-        if (!string.Equals(collapsed, normalized, StringComparison.Ordinal))
-            variants.Add(collapsed);
+        var rawCollapsed = BackslashCharPattern.Replace(unescaped, "$1").Replace("\"", "", StringComparison.Ordinal).Replace("'", "", StringComparison.Ordinal);
+        string? collapsed = !string.Equals(rawCollapsed, normalized, StringComparison.Ordinal) ? rawCollapsed : null;
 
         // Decode embedded Base64 text payloads (catches: echo <b64> | base64 -d | bash)
         try
@@ -270,12 +374,12 @@ public static class CommandGuard
                 if (hasNul || printable * 100 / raw.Length < 85) continue;
                 var decoded = Encoding.UTF8.GetString(raw);
                 if (!string.IsNullOrWhiteSpace(decoded))
-                    variants.Add(decoded);
+                    decodedList.Add(decoded);
             }
         }
         catch (RegexMatchTimeoutException) { }
 
-        return variants;
+        return new(normalized, collapsed, decodedList);
     }
 
     public static void ValidateCustomRules(string? raw)
