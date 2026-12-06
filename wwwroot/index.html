@@ -1460,6 +1460,19 @@
         </select>
       </label>
     </div>
+    <div class="form-grid" style="margin-top:8px">
+      <label>私钥保护口令 <small>留空生成无口令密钥（至少 4 位）</small>
+        <input id="key-gen-passphrase" name="passphrase" type="password" minlength="4" maxlength="1024" autocomplete="new-password" placeholder="可选：留空则无口令">
+      </label>
+      <label>确认私钥口令
+        <input id="key-gen-passphrase-confirm" name="confirmPassphrase" type="password" minlength="4" maxlength="1024" autocomplete="new-password" placeholder="再次输入保护口令">
+      </label>
+    </div>
+    <div class="toolbar" style="justify-content:space-between;align-items:center;margin:4px 0 10px">
+      <label class="check-line" style="margin:0"><input id="key-gen-show-pass" type="checkbox"> 显示保护口令</label>
+      <button type="button" id="key-gen-random-pass" class="button secondary sm">生成随机强口令</button>
+    </div>
+    <p class="footnote" style="margin:0 0 10px">设置口令后，生成的私钥将使用标准 OpenSSH bcrypt + AES-256-CTR 加密格式保护；密钥与口令均安全存储在密钥库中，下载或跨主机部署均可无缝使用。</p>
     <label>备注<input name="notes" maxlength="500" placeholder="例如 适用于测试与生产机群"></label>
     <p id="key-gen-error" class="error"></p>
     <div class="dialog-footer">

@@ -154,7 +154,7 @@ public sealed record AuditItem(string At, string Actor, string Server, string Ac
 public sealed record AuditPageResult(List<AuditItem> Items, int Page, int PageSize, long Total, long TotalPages);
 public sealed record SharedKeySummary(string Id, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, string CreatedAt, string UpdatedAt, List<string> ServerNames);
 public sealed record SharedKeyUpdateInput(string? Name, string? PrivateKey, string? Passphrase, string? Notes);
-public sealed record GenerateKeyInput(string? Name, string? Algorithm = "ed25519", string? Notes = null);
+public sealed record GenerateKeyInput(string? Name, string? Algorithm = "ed25519", string? Notes = null, string? Passphrase = null);
 public sealed record DeployKeyInput(List<string> ServerIds, bool BindAfterDeploy = false);
 public sealed record DeployKeyItemResult(string ServerId, string ServerName, bool Success, bool AlreadyInstalled, bool Bound, string Message, bool Verified = false);
 public sealed record DeployKeyResult(string KeyId, string KeyName, int Total, int Succeeded, int Failed, List<DeployKeyItemResult> Results);

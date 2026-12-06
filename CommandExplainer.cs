@@ -105,12 +105,12 @@ public static class CommandExplainer
 
     private static SegmentExplain? ExplainSegment(string segment)
     {
-        // If piped, check the rightmost / most impactful command too
-        var pipeParts = segment.Split('|', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        if (pipeParts.Length > 1)
+        // If piped outside quotes, check the rightmost / most impactful command too
+        var pipeParts = SplitUnquotedPipe(segment);
+        if (pipeParts.Count > 1)
         {
             // If pipeline feeds into xargs rm or sh/bash, prioritize the dangerous sink
-            for (var i = pipeParts.Length - 1; i >= 0; i--)
+            for (var i = pipeParts.Count - 1; i >= 0; i--)
             {
                 var p = ExplainSimpleCommand(pipeParts[i]);
                 if (p is not null && p.RiskRank >= 2) return p;
@@ -118,6 +118,37 @@ public static class CommandExplainer
             return ExplainSimpleCommand(pipeParts[0]);
         }
         return ExplainSimpleCommand(segment);
+    }
+
+    private static List<string> SplitUnquotedPipe(string segment)
+    {
+        var parts = new List<string>();
+        var sb = new System.Text.StringBuilder();
+        char quote = '\0';
+        for (var i = 0; i < segment.Length; i++)
+        {
+            var ch = segment[i];
+            if (quote != '\0')
+            {
+                if (quote == '"' && ch == '\\' && i + 1 < segment.Length) { sb.Append(ch).Append(segment[++i]); continue; }
+                if (ch == quote) quote = '\0';
+                sb.Append(ch);
+                continue;
+            }
+            if (ch == '\\' && i + 1 < segment.Length) { sb.Append(ch).Append(segment[++i]); continue; }
+            if (ch is '"' or '\'') { quote = ch; sb.Append(ch); continue; }
+            if (ch == '|')
+            {
+                var s = sb.ToString().Trim();
+                sb.Clear();
+                if (!string.IsNullOrEmpty(s)) parts.Add(s);
+                continue;
+            }
+            sb.Append(ch);
+        }
+        var tail = sb.ToString().Trim();
+        if (!string.IsNullOrEmpty(tail)) parts.Add(tail);
+        return parts;
     }
 
     private static SegmentExplain? ExplainSimpleCommand(string seg)

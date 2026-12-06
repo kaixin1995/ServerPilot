@@ -749,30 +749,8 @@ public sealed class ServerStore(AppOptions options)
         }
     }
 
-    private static string GeneratePrivateKeyPem(string algorithm)
-    {
-        var alg = (algorithm ?? "ed25519").Trim().ToLowerInvariant();
-        if (alg == "ed25519")
-        {
-            var gen = new Org.BouncyCastle.Crypto.Generators.Ed25519KeyPairGenerator();
-            gen.Init(new Org.BouncyCastle.Crypto.Parameters.Ed25519KeyGenerationParameters(new Org.BouncyCastle.Security.SecureRandom()));
-            var pair = gen.GenerateKeyPair();
-            var blob = Org.BouncyCastle.Crypto.Utilities.OpenSshPrivateKeyUtilities.EncodePrivateKey(pair.Private);
-            var b64 = Convert.ToBase64String(blob);
-            var sb = new StringBuilder();
-            sb.AppendLine("-----BEGIN OPENSSH PRIVATE KEY-----");
-            for (var i = 0; i < b64.Length; i += 70)
-                sb.AppendLine(b64.Substring(i, Math.Min(70, b64.Length - i)));
-            sb.AppendLine("-----END OPENSSH PRIVATE KEY-----");
-            return sb.ToString();
-        }
-        if (alg == "rsa4096")
-        {
-            using var rsa = RSA.Create(4096);
-            return rsa.ExportRSAPrivateKeyPem() + "\n";
-        }
-        throw new ArgumentException("仅支持生成 ed25519 或 rsa4096 密钥。");
-    }
+    private static string GeneratePrivateKeyPem(string algorithm, string? comment = null, string? passphrase = null) =>
+        OpenSshKeyGenerator.Generate(algorithm, comment ?? "serverpilot", passphrase);
 
     private void BackfillSharedKeyMetadata(SqliteConnection c)
     {
@@ -878,8 +856,12 @@ public sealed class ServerStore(AppOptions options)
     public SharedKeySummary GenerateSharedKey(GenerateKeyInput input)
     {
         var name = Required(input.Name, "密钥名称", 80);
-        var privateKey = GeneratePrivateKeyPem(input.Algorithm ?? "ed25519");
-        return AddSharedKeyCore(new SharedKeyInput(name, privateKey, null, input.Notes), generated: true);
+        var passphrase = string.IsNullOrEmpty(input.Passphrase) ? null : input.Passphrase;
+        if (passphrase is not null && passphrase.Length is < 4 or > 1024)
+            throw new ArgumentException("私钥保护口令长度应在 4–1024 个字符之间（留空则生成无口令密钥）。");
+
+        var privateKey = GeneratePrivateKeyPem(input.Algorithm ?? "ed25519", name, passphrase);
+        return AddSharedKeyCore(new SharedKeyInput(name, privateKey, passphrase, input.Notes), generated: true);
     }
 
     public SharedKeySummary UpdateSharedKey(string id, SharedKeyUpdateInput input)

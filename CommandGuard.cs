@@ -91,7 +91,7 @@ public static class CommandGuard
         @"\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/]{24,}|-----\s*BEGIN\s+(?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY\s*-----",
         RxOpts, RxTimeout);
     private static readonly Regex PrivateKeyPathPattern = new(
-        @"/etc/ssh/ssh_host_[a-z0-9_]+_key(?!\.pub\b)\b|(?:^|[/=])id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub\b)(?:$|[/'""])",
+        @"/etc/ssh/ssh_host_[a-z0-9_]+_key(?!\.pub\b)\b|(?:^|[\s'""=/])id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub\b)(?:\s|$|[;&|'""/)])",
         RxOpts, RxTimeout);
     private static readonly Regex ShadowPathPattern = new(
         @"(?:^|[/=])/etc/(?:g?shadow-?)(?:\b|$)",
@@ -521,7 +521,7 @@ public static class CommandGuard
                     return new("L2", "关键进程强杀操作", "检测到强杀 PID 1 或 sshd/systemd 等关键系统进程，可能导致服务中断或失联。");
             }
 
-            if (exe is "pkill" or "killall" && NonFlagArgs(seg.Args).Any(a => Regex.IsMatch(a, @"^(?:/usr/sbin/)?sshd?$", RxOpts, RxTimeout)))
+            if (exe is "pkill" or "killall" && NonFlagArgs(seg.Args).Any(a => Regex.IsMatch(a, @"(?:^|[\s/])sshd?(?:\s|$)", RxOpts, RxTimeout)))
                 return new("L2", "关键进程强杀操作", "检测到强杀 PID 1 或 sshd/systemd 等关键系统进程，可能导致服务中断或失联。");
 
             if (exe is "docker" or "podman")
@@ -865,6 +865,11 @@ public static class CommandGuard
                 continue;
             }
 
+            if (ch == '#' && (sb.Length == 0 || char.IsWhiteSpace(sb[^1])))
+            {
+                while (i + 1 < input.Length && input[i + 1] != '\n') i++;
+                continue;
+            }
             if (ch == '\\' && i + 1 < input.Length)
             {
                 sb.Append(ch).Append(input[++i]);
@@ -1154,6 +1159,11 @@ public static class CommandGuard
                 if (ch == '"') quote = '\0';
                 continue;
             }
+            if (ch == '#' && (i == 0 || char.IsWhiteSpace(input[i - 1])))
+            {
+                while (i + 1 < input.Length && input[i + 1] != '\n') i++;
+                continue;
+            }
             if (ch == '\\' && i + 1 < input.Length) { sb.Append(ch).Append(input[++i]); continue; }
             if (ch == '\'') { quote = '\''; sb.Append('\''); continue; }
             if (ch == '"') quote = '"';
@@ -1248,6 +1258,7 @@ public static class CommandGuard
     {
         if (seg.Exe is not ("awk" or "gawk" or "mawk")) return false;
         if (seg.RawSegment.Contains("system(", StringComparison.OrdinalIgnoreCase)) return true;
+        if (IsMatch(new(@">>|>\s*['""$]|\bprint[f]?\b[^;}]*>|\|\s*['""]", RxOpts, RxTimeout), seg.RawSegment)) return true;
         for (var i = 0; i < seg.Args.Count; i++)
         {
             var t = seg.Args[i].Text;

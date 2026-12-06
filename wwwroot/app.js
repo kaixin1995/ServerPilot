@@ -1423,7 +1423,7 @@ $('#key-import-zip-form').onsubmit = async e => {
 
 function showNewKeyBanner(k) {
   lastCreatedKey = k;
-  $('#new-key-banner-title').textContent = `密钥「${k.name}」已保存（${k.algorithm} · ${k.fingerprint}）`;
+  $('#new-key-banner-title').textContent = `密钥「${k.name}」已保存（${k.algorithm} · ${k.fingerprint}${k.hasPassphrase ? ' · 含口令保护' : ''}）`;
   $('#new-key-pub').textContent = k.publicKey || '';
   $('#new-key-banner').classList.remove('hidden');
 }
@@ -1432,13 +1432,35 @@ $('#copy-new-key-pub').onclick = () => { if (lastCreatedKey?.publicKey) copyText
 $('#download-new-key-btn')?.addEventListener('click', () => { if (lastCreatedKey) openDownloadKeyDialog(lastCreatedKey, false); });
 $('#deploy-new-key-btn').onclick = () => { if (lastCreatedKey) openDeployKeyDialog(lastCreatedKey); };
 
+function syncGenKeyPassVisibility() {
+  const show = !!$('#key-gen-show-pass')?.checked;
+  const type = show ? 'text' : 'password';
+  if ($('#key-gen-passphrase')) $('#key-gen-passphrase').type = type;
+  if ($('#key-gen-passphrase-confirm')) $('#key-gen-passphrase-confirm').type = type;
+}
+
 function openGenerateKeyDialog() {
   $('#key-generate-form').reset();
+  if ($('#key-gen-show-pass')) $('#key-gen-show-pass').checked = false;
+  syncGenKeyPassVisibility();
   $('#key-gen-error').textContent = '';
   $('#key-generate-dialog').showModal();
 }
 $('#open-generate-key').onclick = openGenerateKeyDialog;
 $('#empty-gen-key').onclick = openGenerateKeyDialog;
+$('#key-gen-show-pass')?.addEventListener('change', syncGenKeyPassVisibility);
+$('#key-gen-random-pass')?.addEventListener('click', () => {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*_-+=';
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  let pass = '';
+  for (let i = 0; i < bytes.length; i++) pass += alphabet[bytes[i] % alphabet.length];
+  if ($('#key-gen-passphrase')) $('#key-gen-passphrase').value = pass;
+  if ($('#key-gen-passphrase-confirm')) $('#key-gen-passphrase-confirm').value = pass;
+  if ($('#key-gen-show-pass')) $('#key-gen-show-pass').checked = true;
+  syncGenKeyPassVisibility();
+  copyText(pass, '已生成并复制 20 位随机私钥保护口令');
+});
 
 $('#key-generate-form').onsubmit = async e => {
   e.preventDefault();
@@ -1446,12 +1468,23 @@ $('#key-generate-form').onsubmit = async e => {
   b.disabled = true;
   $('#key-gen-error').textContent = '';
   try {
-    const data = Object.fromEntries(new FormData(f));
-    const created = await api('/api/keys/generate', { method: 'POST', body: data });
+    const raw = Object.fromEntries(new FormData(f));
+    const passphrase = raw.passphrase || '';
+    const confirmPassphrase = raw.confirmPassphrase || '';
+    if (passphrase !== confirmPassphrase) {
+      $('#key-gen-error').textContent = '两次输入的私钥保护口令不一致。';
+      return;
+    }
+    if (passphrase.length > 0 && passphrase.length < 4) {
+      $('#key-gen-error').textContent = '私钥保护口令至少需要 4 个字符（留空则生成无口令密钥）。';
+      return;
+    }
+    const body = { name: raw.name, algorithm: raw.algorithm, notes: raw.notes, passphrase: passphrase || null };
+    const created = await api('/api/keys/generate', { method: 'POST', body });
     $('#key-generate-dialog').close();
     showNewKeyBanner(created);
     await loadSharedKeys();
-    toast('密钥对已生成并加密保存');
+    toast(created.hasPassphrase ? '含口令保护的密钥对已生成并加密保存' : '密钥对已生成并加密保存');
   } catch (err) { $('#key-gen-error').textContent = err.message; }
   finally { b.disabled = false; }
 };
