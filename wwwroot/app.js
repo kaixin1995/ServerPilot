@@ -201,6 +201,7 @@ async function api(path, { method = 'GET', body } = {}) {
   if (res.status === 401 && path !== '/api/login') {
     closeTerminal();
     stopJobPoll();
+    $('#vault-lock')?.classList.add('hidden');
     showLogin();
     throw new Error('登录已过期，请重新登录。');
   }
@@ -211,8 +212,14 @@ async function api(path, { method = 'GET', body } = {}) {
       data = await res.json();
       msg = data.error || msg;
     } catch {}
+    if (res.status === 423 || data?.vaultSealed) {
+      closeTerminal();
+      stopJobPoll();
+      showVaultLock(msg);
+    }
     const err = new Error(msg);
     if (data) {
+      err.vaultSealed = !!(data.vaultSealed || res.status === 423);
       err.requiresConfirmation = !!data.requiresConfirmation;
       err.guardLevel = data.guardLevel || null;
       err.guardRule = data.guardRule || null;
@@ -3404,6 +3411,7 @@ $('#password-form').onsubmit = async e => {
   try {
     const data = Object.fromEntries(new FormData(e.target));
     await api('/api/password', { method: 'POST', body: data });
+    $('#vault-lock')?.classList.add('hidden');
     showLogin();
     $('#login-error').textContent = '密码已修改，请使用新密码登录。';
   } catch (err) { $('#password-result').textContent = err.message; }
@@ -3453,6 +3461,7 @@ async function loadSettings() {
     if ($('#set-notify-resource')) $('#set-notify-resource').checked = n.notifyOnResourceAlert ?? false;
     $('#set-notify-job').checked = n.notifyOnJobEvent;
     syncNotifyChannelFields();
+    loadVaultStatus();
     loadSecurityStatus();
   } catch (err) { toast(err.message); }
 }
@@ -3506,8 +3515,270 @@ $('#revoke-all-sessions-btn')?.addEventListener('click', async () => {
   try {
     await api('/api/security/revoke-sessions', { method: 'POST', body: {} });
     toast('已强制下线全部会话');
+    $('#vault-lock')?.classList.add('hidden');
     showLogin();
   } catch (err) { toast(err.message); }
+});
+
+// --- Vault Encryption & Anti-Exfiltration Seal ---
+let currentVaultStatus = null;
+let lastRecoveryKeyShown = '';
+
+function showVaultLock(initialErr = '') {
+  $('#login')?.classList.add('hidden');
+  $('#app')?.classList.add('hidden');
+  $('#vault-lock')?.classList.remove('hidden');
+  if ($('#vault-unseal-error')) $('#vault-unseal-error').textContent = initialErr || '';
+  if ($('#vault-unseal-secret')) {
+    $('#vault-unseal-secret').value = '';
+    setTimeout(() => $('#vault-unseal-secret')?.focus(), 30);
+  }
+}
+
+$('#vault-unseal-use-recovery')?.addEventListener('change', e => {
+  const rec = !!e.target.checked;
+  if ($('#vault-unseal-label-text')) $('#vault-unseal-label-text').textContent = rec ? '一次性离线恢复密钥（SPVR-...）' : 'Vault 主口令';
+  if ($('#vault-unseal-secret')) {
+    $('#vault-unseal-secret').type = rec ? 'text' : 'password';
+    $('#vault-unseal-secret').placeholder = rec ? 'SPVR-XXXX-XXXX-...' : '输入 Vault 主口令（与管理员登录密码独立）';
+    $('#vault-unseal-secret').value = '';
+    $('#vault-unseal-secret').focus();
+  }
+});
+
+$('#vault-lock-logout')?.addEventListener('click', async () => {
+  try { await api('/api/logout', { method: 'POST' }); } catch {}
+  $('#vault-lock')?.classList.add('hidden');
+  showLogin();
+});
+
+$('#vault-unseal-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const btn = e.submitter;
+  if (btn) btn.disabled = true;
+  if ($('#vault-unseal-error')) $('#vault-unseal-error').textContent = '';
+  try {
+    const secret = $('#vault-unseal-secret')?.value || '';
+    const useRecoveryKey = !!$('#vault-unseal-use-recovery')?.checked;
+    await api('/api/vault/unseal', { method: 'POST', body: { secret, useRecoveryKey } });
+    if ($('#vault-unseal-secret')) $('#vault-unseal-secret').value = '';
+    $('#vault-lock')?.classList.add('hidden');
+    toast('保险库已解封');
+    await showApp();
+  } catch (err) {
+    if ($('#vault-unseal-error')) $('#vault-unseal-error').textContent = err.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+function showRecoveryKeyModal(recoveryKey) {
+  lastRecoveryKeyShown = recoveryKey || '';
+  if ($('#vault-recovery-key-text')) $('#vault-recovery-key-text').textContent = lastRecoveryKeyShown;
+  if ($('#vault-recovery-ack')) $('#vault-recovery-ack').checked = false;
+  if ($('#vault-recovery-done')) $('#vault-recovery-done').disabled = true;
+  $('#vault-recovery-dialog')?.showModal();
+}
+
+$('#vault-recovery-ack')?.addEventListener('change', e => {
+  if ($('#vault-recovery-done')) $('#vault-recovery-done').disabled = !e.target.checked;
+});
+$('#vault-recovery-copy')?.addEventListener('click', () => copyText(lastRecoveryKeyShown, '已复制恢复密钥，请立即保存至离线安全位置'));
+$('#vault-recovery-download')?.addEventListener('click', () => {
+  const content = `ServerPilot Vault 一次性离线恢复密钥\n签发时间：${new Date().toISOString()}\n恢复密钥：${lastRecoveryKeyShown}\n\n警告：请将该文件保存到离线加密盘或密码管理器，不要存放在与 ServerPilot 同一台服务器的数据目录内。\n`;
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `serverpilot-vault-recovery-${new Date().toISOString().slice(0, 10)}.txt`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+});
+$('#vault-recovery-done')?.addEventListener('click', () => $('#vault-recovery-dialog')?.close());
+
+async function loadVaultStatus() {
+  const badgeEl = $('#vault-risk-badge');
+  const sumEl = $('#vault-risk-summary');
+  const metricsEl = $('#vault-summary-badges');
+  if (!badgeEl || !sumEl || !metricsEl) return;
+  try {
+    const v = await api('/api/vault/status');
+    currentVaultStatus = v;
+    const riskCls = v.riskLevel === 'high' ? 'danger' : (v.riskLevel === 'medium' ? 'warn' : 'ok');
+    const riskText = v.riskLevel === 'high' ? '高风险（密钥与数据库同目录）' : (v.riskLevel === 'medium' ? '已保护（外部环境注入）' : '已加固保护');
+    badgeEl.className = `badge ${riskCls}`;
+    badgeEl.textContent = riskText;
+
+    sumEl.style.background = v.riskLevel === 'high' ? 'var(--danger-bg, #fef2f2)' : 'var(--bg-soft, #f8fafc)';
+    sumEl.style.borderColor = v.riskLevel === 'high' ? 'rgba(220,38,38,.28)' : 'var(--line)';
+    sumEl.textContent = v.riskSummary || '';
+
+    metricsEl.innerHTML = `
+      <span class="badge blue">模式：${escapeHtml(v.keyModeLabel)}</span>
+      <span class="badge mono">DEK ID：${escapeHtml(v.keyId || '—')}</span>
+      ${v.kdfIterations ? `<span class="badge ok">KDF：PBKDF2-SHA256 (${Number(v.kdfIterations).toLocaleString()} 次)</span>` : ''}
+      <span class="badge">SQLite：secure_delete=ON</span>
+      <span class="badge">加密凭据/私钥：${v.encryptedCredentialCount} 条</span>
+      <span class="badge">加密备注：${v.encryptedNotesCount} 条</span>
+      <span class="badge">加密快照：${v.encryptedSnapshotCount} 条</span>
+      ${v.legacyPlaintextCount > 0 ? `<span class="badge warn">待升级存量记录：${v.legacyPlaintextCount} 条</span>` : '<span class="badge ok">全库已为 v2-AAD 密文</span>'}
+      ${v.lastAutoBackupAt ? `<span class="badge">最近密钥自动快照：${escapeHtml(fmtDate(v.lastAutoBackupAt))}</span>` : ''}`;
+
+    $('#vault-seal-now-btn')?.classList.toggle('hidden', !v.sealEnabled || v.isSealed);
+    $('#vault-enable-seal-box')?.classList.toggle('hidden', v.sealEnabled || v.externalKeyConfigured);
+    $('#vault-sealed-controls')?.classList.toggle('hidden', !v.sealEnabled);
+    $('#vault-external-controls')?.classList.toggle('hidden', !v.externalKeyConfigured);
+    if (v.externalKeyConfigured && $('#vault-external-desc')) {
+      $('#vault-external-desc').textContent = v.keyMode === 'external_key_file'
+        ? '当前正通过独立密钥文件 (SERVERPILOT_ENCRYPTION_KEY_FILE) 启动运行，主密钥未保存在 data 目录。如需切换为 Vault 主口令密封，请移除外部密钥文件配置并重启后再启用。'
+        : '当前正通过环境变量 SERVERPILOT_ENCRYPTION_KEY 注入主密钥。环境变量模式下不支持在线改写密钥值，可执行全库 v2-AAD 密文升级。';
+      $('#vault-external-rekey-btn')?.classList.toggle('hidden', v.keyMode !== 'external_key_file');
+    }
+    const upBox = $('#vault-upgrade-legacy-box');
+    if (upBox) {
+      upBox.classList.toggle('hidden', !(v.legacyPlaintextCount > 0 || v.keyMode === 'external_env'));
+      if ($('#vault-legacy-note')) {
+        $('#vault-legacy-note').textContent = v.legacyPlaintextCount > 0
+          ? `检测到 ${v.legacyPlaintextCount} 条旧版 v1 密文或历史明文备注/快照，点击右侧按钮立即在事务内升级为 v2-AAD 强加密。`
+          : '全部记录当前可保持当前 DEK 原地重加密刷新随机 Nonce 与 AAD。';
+      }
+    }
+  } catch (err) {
+    badgeEl.className = 'badge danger';
+    badgeEl.textContent = '状态加载失败';
+    sumEl.textContent = err.message;
+  }
+}
+
+$('#refresh-vault-status')?.addEventListener('click', loadVaultStatus);
+
+$('#vault-seal-now-btn')?.addEventListener('click', async () => {
+  if (!confirm('确认立即锁定保险库并从内存彻底擦除主加密密钥？所有活跃 WebSSH 终端与 MCP 请求将立即中断，恢复运行需重新输入 Vault 主口令。')) return;
+  try {
+    await api('/api/vault/seal', { method: 'POST', body: {} });
+    toast('保险库已锁定，内存 DEK 已清零擦除');
+    showVaultLock();
+  } catch (err) { toast(err.message); }
+});
+
+$('#vault-enable-seal-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  if ($('#vault-enable-error')) $('#vault-enable-error').textContent = '';
+  try {
+    const masterPassphrase = $('#vault-enable-pass')?.value || '';
+    const confirmPassphrase = $('#vault-enable-confirm')?.value || '';
+    const res = await api('/api/vault/enable-seal', { method: 'POST', body: { masterPassphrase, confirmPassphrase } });
+    e.target.reset();
+    toast('已启用 Vault 主口令密封，本地明文密钥已彻底删除');
+    showRecoveryKeyModal(res.recoveryKey);
+    await loadVaultStatus();
+  } catch (err) {
+    if ($('#vault-enable-error')) $('#vault-enable-error').textContent = err.message;
+  } finally {
+    if (b) b.disabled = false;
+  }
+});
+
+$('#vault-open-change-pass')?.addEventListener('click', () => {
+  $('#vault-change-pass-form')?.reset();
+  if ($('#vault-cp-error')) $('#vault-cp-error').textContent = '';
+  $('#vault-change-pass-dialog')?.showModal();
+});
+$('#vault-change-pass-close')?.addEventListener('click', () => $('#vault-change-pass-dialog')?.close());
+$('#vault-cp-cancel')?.addEventListener('click', () => $('#vault-change-pass-dialog')?.close());
+$('#vault-change-pass-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  if ($('#vault-cp-error')) $('#vault-cp-error').textContent = '';
+  try {
+    await api('/api/vault/change-passphrase', {
+      method: 'POST',
+      body: {
+        currentPassphrase: $('#vault-cp-cur')?.value || '',
+        newPassphrase: $('#vault-cp-new')?.value || '',
+        confirmPassphrase: $('#vault-cp-confirm')?.value || ''
+      }
+    });
+    $('#vault-change-pass-dialog')?.close();
+    toast('Vault 主口令已更新');
+    await loadVaultStatus();
+  } catch (err) {
+    if ($('#vault-cp-error')) $('#vault-cp-error').textContent = err.message;
+  } finally {
+    if (b) b.disabled = false;
+  }
+});
+
+function openRekeyDialog() {
+  $('#vault-rekey-form')?.reset();
+  if ($('#vault-rekey-error')) $('#vault-rekey-error').textContent = '';
+  const needPass = !!currentVaultStatus?.sealEnabled;
+  $('#vault-rekey-pass-wrap')?.classList.toggle('hidden', !needPass);
+  if ($('#vault-rekey-pass')) $('#vault-rekey-pass').required = needPass;
+  $('#vault-rekey-dialog')?.showModal();
+}
+$('#vault-open-rekey')?.addEventListener('click', openRekeyDialog);
+$('#vault-external-rekey-btn')?.addEventListener('click', openRekeyDialog);
+$('#vault-rekey-close')?.addEventListener('click', () => $('#vault-rekey-dialog')?.close());
+$('#vault-rekey-cancel')?.addEventListener('click', () => $('#vault-rekey-dialog')?.close());
+$('#vault-rekey-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  if ($('#vault-rekey-error')) $('#vault-rekey-error').textContent = '';
+  try {
+    const masterPassphrase = currentVaultStatus?.sealEnabled ? ($('#vault-rekey-pass')?.value || '') : null;
+    const res = await api('/api/vault/rekey?rotateDek=true', { method: 'POST', body: { masterPassphrase } });
+    $('#vault-rekey-dialog')?.close();
+    toast(`已完成 DEK 轮换，事务重加密 ${res.upgradedOrRekeyedRows} 条记录`);
+    if (res.newRecoveryKey) showRecoveryKeyModal(res.newRecoveryKey);
+    await loadVaultStatus();
+  } catch (err) {
+    if ($('#vault-rekey-error')) $('#vault-rekey-error').textContent = err.message;
+  } finally {
+    if (b) b.disabled = false;
+  }
+});
+
+$('#vault-upgrade-cipher-btn')?.addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await api('/api/vault/rekey?rotateDek=false', { method: 'POST', body: {} });
+    toast(`已完成全库 v2-AAD 密文升级，处理 ${res.upgradedOrRekeyedRows} 条记录`);
+    await loadVaultStatus();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#vault-open-disable-seal')?.addEventListener('click', () => {
+  $('#vault-disable-seal-form')?.reset();
+  if ($('#vault-disable-error')) $('#vault-disable-error').textContent = '';
+  $('#vault-disable-seal-dialog')?.showModal();
+});
+$('#vault-disable-seal-close')?.addEventListener('click', () => $('#vault-disable-seal-dialog')?.close());
+$('#vault-disable-cancel')?.addEventListener('click', () => $('#vault-disable-seal-dialog')?.close());
+$('#vault-disable-seal-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  if ($('#vault-disable-error')) $('#vault-disable-error').textContent = '';
+  try {
+    const masterPassphrase = $('#vault-disable-pass')?.value || '';
+    await api('/api/vault/disable-seal', { method: 'POST', body: { masterPassphrase } });
+    $('#vault-disable-seal-dialog')?.close();
+    toast('已关闭 Vault 密封，恢复为本地密钥文件模式');
+    await loadVaultStatus();
+  } catch (err) {
+    if ($('#vault-disable-error')) $('#vault-disable-error').textContent = err.message;
+  } finally {
+    if (b) b.disabled = false;
+  }
 });
 
 document.querySelectorAll('.staging-preset-btn').forEach(btn => {
@@ -4047,7 +4318,10 @@ window.SPCore = {
 (async () => {
   try {
     const session = await api('/api/session');
-    if (session.authenticated) await showApp();
+    if (session.authenticated) {
+      if (session.vaultSealed) showVaultLock();
+      else await showApp();
+    }
     else if (session.needsSetup) showSetup();
     else showLogin();
   } catch {

@@ -21,7 +21,7 @@ public sealed record ServerView(string Id, string Name, string Host, int Port, s
 public sealed record Credential(string? Password, string? PrivateKey, string? Passphrase, string? ProxyUrl = null);
 public sealed record StoredServer(ServerView View, Credential Credential);
 
-public sealed class ServerStore(AppOptions options)
+public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
 {
     private readonly string _connectionString = new SqliteConnectionStringBuilder { DataSource = Path.Combine(options.DataDirectory, "serverpilot.db"), Mode = SqliteOpenMode.ReadWriteCreate }.ToString();
     private readonly ConcurrentDictionary<string, (string Name, string Version, DateTimeOffset At)> _mcpIdentityCache = new(StringComparer.Ordinal);
@@ -37,7 +37,7 @@ public sealed class ServerStore(AppOptions options)
     private SqliteConnection Open()
     {
         var c = new SqliteConnection(_connectionString); c.Open();
-        using var cmd = c.CreateCommand(); cmd.CommandText = "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"; cmd.ExecuteNonQuery();
+        using var cmd = c.CreateCommand(); cmd.CommandText = "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;"; cmd.ExecuteNonQuery();
         return c;
     }
 
@@ -115,11 +115,24 @@ public sealed class ServerStore(AppOptions options)
             """;
         cmd.ExecuteNonQuery();
         EnsureColumns(c);
-        BackfillSharedKeyMetadata(c);
         SeedDefaultSnippets(c);
         CleanupAudit();
-        EnsureInitialKeyBackup();
+        if (!vault.IsSealed)
+            RunPostUnsealMaintenanceCore(c);
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(Path.Combine(options.DataDirectory, "serverpilot.db"), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    public void RunPostUnsealMaintenance()
+    {
+        if (vault.IsSealed) return;
+        using var c = Open();
+        RunPostUnsealMaintenanceCore(c);
+    }
+
+    private void RunPostUnsealMaintenanceCore(SqliteConnection c)
+    {
+        BackfillSharedKeyMetadata(c);
+        EnsureInitialKeyBackup();
     }
 
     private static void EnsureColumns(SqliteConnection c)
@@ -205,9 +218,9 @@ public sealed class ServerStore(AppOptions options)
         mark.ExecuteNonQuery();
     }
 
-    private static ServerView View(SqliteDataReader r) => new(
+    private ServerView View(SqliteDataReader r) => new(
         r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4),
-        r.GetString(5), r.GetString(6), r.GetString(7), r.GetString(8), r.GetString(9),
+        r.GetString(5), r.GetString(6), r.GetString(7), DecryptTextOrLegacy(r.GetString(8), $"servers.notes:{r.GetString(0)}"), r.GetString(9),
         r.GetInt32(10) != 0, r.GetInt32(11) != 0, MaskProxy(r.GetString(12)), r.GetString(13), r.GetString(14), r.GetString(15),
         r.GetString(16), r.GetString(17), r.GetString(18), r.GetString(19), r.GetString(20),
         r.IsDBNull(21) ? null : r.GetDouble(21), r.IsDBNull(22) ? null : r.GetInt32(22), r.GetInt32(23) != 0);
@@ -227,7 +240,7 @@ public sealed class ServerStore(AppOptions options)
         using var r = cmd.ExecuteReader();
         if (!r.Read()) throw new ArgumentException("找不到指定服务器。请使用服务器 ID 或名称。");
         var view = View(r);
-        var cred = Decrypt(r.GetString(24));
+        var cred = Decrypt(r.GetString(24), $"servers.cred:{view.Id}");
         if (string.IsNullOrWhiteSpace(cred.ProxyUrl) && !string.IsNullOrWhiteSpace(r.GetString(12)))
             cred = cred with { ProxyUrl = r.GetString(12) };
         if (view.AuthType == "privateKey" && !string.IsNullOrEmpty(view.SharedKeyId))
@@ -317,6 +330,7 @@ public sealed class ServerStore(AppOptions options)
         if (trafficResetDay.HasValue && trafficResetDay.Value is < 1 or > 31)
             throw new ArgumentException("流量重置日应在 1–31 之间。");
 
+        var notes = Optional(input.Notes, 1000);
         var updated = DateTimeOffset.UtcNow.ToString("O");
         using var c = Open();
         if (previous is not null)
@@ -340,8 +354,8 @@ public sealed class ServerStore(AppOptions options)
         foreach (var (k, v) in new Dictionary<string, object>
         {
             ["$id"] = id, ["$name"] = name, ["$host"] = host, ["$port"] = input.Port, ["$username"] = username,
-            ["$auth"] = auth, ["$fp"] = fingerprint, ["$tags"] = Optional(input.Tags, 300), ["$notes"] = Optional(input.Notes, 1000),
-            ["$credential"] = Encrypt(credential), ["$updated"] = updated, ["$serviceKey"] = input.UseServiceKey ? 1 : 0,
+            ["$auth"] = auth, ["$fp"] = fingerprint, ["$tags"] = Optional(input.Tags, 300), ["$notes"] = EncryptText(notes, $"servers.notes:{id}"),
+            ["$credential"] = Encrypt(credential, $"servers.cred:{id}"), ["$updated"] = updated, ["$serviceKey"] = input.UseServiceKey ? 1 : 0,
             ["$keyboard"] = input.TryKeyboard ? 1 : 0, ["$proxy"] = maskedProxy, ["$allowed"] = allowedRemote, ["$jump"] = jumpServerId, ["$sharedKey"] = sharedKeyId,
             ["$provider"] = provider, ["$region"] = region, ["$expiresAt"] = expiresAt, ["$billingCycle"] = billingCycle, ["$renewalPrice"] = renewalPrice,
             ["$trafficLimit"] = (object?)trafficLimitGb ?? DBNull.Value, ["$trafficReset"] = (object?)trafficResetDay ?? DBNull.Value,
@@ -350,7 +364,7 @@ public sealed class ServerStore(AppOptions options)
         try { cmd.ExecuteNonQuery(); } catch (SqliteException e) when (e.SqliteErrorCode == 19) { throw new ArgumentException("服务器名称已存在。"); }
         Audit("web", name, previous is null ? "server.create" : "server.update", "success");
         ServerChanged?.Invoke(id);
-        return new(id, name, host, input.Port, username, auth, fingerprint, Optional(input.Tags, 300), Optional(input.Notes, 1000), updated,
+        return new(id, name, host, input.Port, username, auth, fingerprint, Optional(input.Tags, 300), notes, updated,
             input.UseServiceKey, input.TryKeyboard, maskedProxy, allowedRemote, jumpServerId, sharedKeyId,
             provider, region, expiresAt, billingCycle, renewalPrice, trafficLimitGb, trafficResetDay, input.Disabled);
     }
@@ -383,7 +397,7 @@ public sealed class ServerStore(AppOptions options)
         using var cmd = c.CreateCommand();
         cmd.CommandText = "UPDATE servers SET auth_type='privateKey', shared_key_id=$keyId, credential=$cred, updated_at=$at WHERE id=$id";
         cmd.Parameters.AddWithValue("$keyId", sharedKeyId);
-        cmd.Parameters.AddWithValue("$cred", Encrypt(newCred));
+        cmd.Parameters.AddWithValue("$cred", Encrypt(newCred, $"servers.cred:{server.View.Id}"));
         cmd.Parameters.AddWithValue("$at", updated);
         cmd.Parameters.AddWithValue("$id", server.View.Id);
         cmd.ExecuteNonQuery();
@@ -401,18 +415,19 @@ public sealed class ServerStore(AppOptions options)
             sk.Parameters.AddWithValue("$id", prev.View.SharedKeyId);
             sharedName = sk.ExecuteScalar() as string ?? "";
         }
+        var histId = Guid.NewGuid().ToString("N");
         using var ins = c.CreateCommand();
         ins.CommandText = """
             INSERT INTO server_credential_history(id,server_id,server_name,auth_type,shared_key_id,shared_key_name,credential,reason,archived_at)
             VALUES($id,$sid,$sname,$auth,$skid,$skname,$cred,$reason,$at)
             """;
-        ins.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
+        ins.Parameters.AddWithValue("$id", histId);
         ins.Parameters.AddWithValue("$sid", prev.View.Id);
         ins.Parameters.AddWithValue("$sname", prev.View.Name);
         ins.Parameters.AddWithValue("$auth", prev.View.AuthType);
         ins.Parameters.AddWithValue("$skid", prev.View.SharedKeyId);
         ins.Parameters.AddWithValue("$skname", sharedName);
-        ins.Parameters.AddWithValue("$cred", Encrypt(prev.Credential));
+        ins.Parameters.AddWithValue("$cred", Encrypt(prev.Credential, $"server_cred_history.cred:{histId}"));
         ins.Parameters.AddWithValue("$reason", reason);
         ins.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
         ins.ExecuteNonQuery();
@@ -475,7 +490,7 @@ public sealed class ServerStore(AppOptions options)
             encCred = r.GetString(3);
         }
 
-        var restoredCred = Decrypt(encCred);
+        var restoredCred = Decrypt(encCred, $"server_cred_history.cred:{historyId}");
         var effectiveSharedKeyId = sharedKeyId;
         var effectiveCred = new Credential(restoredCred.Password, restoredCred.PrivateKey, restoredCred.Passphrase, current.Credential.ProxyUrl ?? restoredCred.ProxyUrl);
 
@@ -488,11 +503,12 @@ public sealed class ServerStore(AppOptions options)
             if ((long)chk.ExecuteScalar()! == 0)
             {
                 using var hsel = c.CreateCommand();
-                hsel.CommandText = "SELECT credential FROM shared_key_history WHERE original_key_id=$id ORDER BY archived_at DESC LIMIT 1";
+                hsel.CommandText = "SELECT id, credential FROM shared_key_history WHERE original_key_id=$id ORDER BY archived_at DESC LIMIT 1";
                 hsel.Parameters.AddWithValue("$id", sharedKeyId);
-                if (hsel.ExecuteScalar() is string histEnc)
+                using var hr = hsel.ExecuteReader();
+                if (hr.Read())
                 {
-                    var hk = Decrypt(histEnc);
+                    var hk = Decrypt(hr.GetString(1), $"shared_key_history.cred:{hr.GetString(0)}");
                     effectiveSharedKeyId = "";
                     effectiveCred = new Credential(null, hk.PrivateKey, hk.Passphrase, current.Credential.ProxyUrl);
                 }
@@ -510,7 +526,7 @@ public sealed class ServerStore(AppOptions options)
             upd.CommandText = "UPDATE servers SET auth_type=$auth, shared_key_id=$skid, credential=$cred, updated_at=$at WHERE id=$id";
             upd.Parameters.AddWithValue("$auth", authType);
             upd.Parameters.AddWithValue("$skid", effectiveSharedKeyId);
-            upd.Parameters.AddWithValue("$cred", Encrypt(effectiveCred));
+            upd.Parameters.AddWithValue("$cred", Encrypt(effectiveCred, $"servers.cred:{current.View.Id}"));
             upd.Parameters.AddWithValue("$at", updated);
             upd.Parameters.AddWithValue("$id", current.View.Id);
             upd.ExecuteNonQuery();
@@ -564,10 +580,14 @@ public sealed class ServerStore(AppOptions options)
 
     public void SaveSnapshot(ServerSnapshot snap)
     {
+        var json = JsonSerializer.SerializeToUtf8Bytes(snap, ApiJsonContext.Default.ServerSnapshot);
+        string payload;
+        try { payload = EncryptRaw(json, $"server_snapshots:{snap.ServerId}"); }
+        finally { CryptographicOperations.ZeroMemory(json); }
         using var c = Open(); using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT OR REPLACE INTO server_snapshots(server_id, payload, checked_at) VALUES ($id, $payload, $at)";
         cmd.Parameters.AddWithValue("$id", snap.ServerId);
-        cmd.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(snap, ApiJsonContext.Default.ServerSnapshot));
+        cmd.Parameters.AddWithValue("$payload", payload);
         cmd.Parameters.AddWithValue("$at", snap.CheckedAt);
         cmd.ExecuteNonQuery();
     }
@@ -576,15 +596,28 @@ public sealed class ServerStore(AppOptions options)
     {
         var list = new List<ServerSnapshot>();
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT s.payload FROM server_snapshots s INNER JOIN servers srv ON srv.id = s.server_id";
+        cmd.CommandText = "SELECT s.server_id, s.payload FROM server_snapshots s INNER JOIN servers srv ON srv.id = s.server_id";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
             try
             {
-                var snap = JsonSerializer.Deserialize(r.GetString(0), ApiJsonContext.Default.ServerSnapshot);
+                var sid = r.GetString(0);
+                var raw = r.GetString(1);
+                ServerSnapshot? snap;
+                if (raw.StartsWith("v2:", StringComparison.Ordinal))
+                {
+                    var plain = DecryptRaw(raw, $"server_snapshots:{sid}");
+                    try { snap = JsonSerializer.Deserialize(plain, ApiJsonContext.Default.ServerSnapshot); }
+                    finally { CryptographicOperations.ZeroMemory(plain); }
+                }
+                else
+                {
+                    snap = JsonSerializer.Deserialize(raw, ApiJsonContext.Default.ServerSnapshot);
+                }
                 if (snap is not null) list.Add(snap);
             }
+            catch (VaultSealedException) { throw; }
             catch { }
         }
         return list;
@@ -765,7 +798,7 @@ public sealed class ServerStore(AppOptions options)
         {
             try
             {
-                var cred = Decrypt(enc);
+                var cred = Decrypt(enc, $"shared_keys.cred:{id}");
                 if (string.IsNullOrWhiteSpace(cred.PrivateKey)) continue;
                 var meta = InspectPrivateKey(cred.PrivateKey, cred.Passphrase, name);
                 using var upd = c.CreateCommand();
@@ -820,7 +853,7 @@ public sealed class ServerStore(AppOptions options)
     private Credential GetSharedKey(string id)
     {
         using var c = Open(); using var cmd = c.CreateCommand(); cmd.CommandText = "SELECT credential FROM shared_keys WHERE id=$id"; cmd.Parameters.AddWithValue("$id", id);
-        var encrypted = cmd.ExecuteScalar() as string ?? throw new ArgumentException("找不到指定的共享私钥。"); return Decrypt(encrypted);
+        var encrypted = cmd.ExecuteScalar() as string ?? throw new ArgumentException("找不到指定的共享私钥。"); return Decrypt(encrypted, $"shared_keys.cred:{id}");
     }
 
     public SharedKeySummary AddSharedKey(SharedKeyInput input) => AddSharedKeyCore(input, generated: false);
@@ -837,7 +870,7 @@ public sealed class ServerStore(AppOptions options)
         cmd.CommandText = "INSERT INTO shared_keys(id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at) VALUES($id,$name,$credential,$created,$alg,$fp,$pub,$hp,$notes,$updated)";
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$name", name);
-        cmd.Parameters.AddWithValue("$credential", Encrypt(new Credential(null, privateKey, input.Passphrase)));
+        cmd.Parameters.AddWithValue("$credential", Encrypt(new Credential(null, privateKey, input.Passphrase), $"shared_keys.cred:{id}"));
         cmd.Parameters.AddWithValue("$created", now);
         cmd.Parameters.AddWithValue("$alg", meta.Algorithm);
         cmd.Parameters.AddWithValue("$fp", meta.Fingerprint);
@@ -881,7 +914,7 @@ public sealed class ServerStore(AppOptions options)
             rotatedMeta = meta;
             ArchiveSharedKey(c, existing.Id, "rotated");
             cmd.CommandText = "UPDATE shared_keys SET name=$name,credential=$cred,algorithm=$alg,fingerprint=$fp,public_key=$pub,has_passphrase=$hp,notes=$notes,updated_at=$at WHERE id=$id";
-            cmd.Parameters.AddWithValue("$cred", Encrypt(new Credential(null, input.PrivateKey, input.Passphrase)));
+            cmd.Parameters.AddWithValue("$cred", Encrypt(new Credential(null, input.PrivateKey, input.Passphrase), $"shared_keys.cred:{existing.Id}"));
             cmd.Parameters.AddWithValue("$alg", meta.Algorithm);
             cmd.Parameters.AddWithValue("$fp", meta.Fingerprint);
             cmd.Parameters.AddWithValue("$pub", meta.PublicKey);
@@ -939,7 +972,7 @@ public sealed class ServerStore(AppOptions options)
         SafeWriteAutoKeyBackup();
     }
 
-    private static void ArchiveSharedKey(SqliteConnection c, string keyId, string reason, SqliteTransaction? tx = null)
+    private void ArchiveSharedKey(SqliteConnection c, string keyId, string reason, SqliteTransaction? tx = null)
     {
         string name = "", cred = "", alg = "", fp = "", pub = "", notes = "";
         int hp = 0;
@@ -958,16 +991,19 @@ public sealed class ServerStore(AppOptions options)
             hp = r.GetInt32(5);
             notes = r.GetString(6);
         }
+        var histId = Guid.NewGuid().ToString("N");
+        var plainCred = Decrypt(cred, $"shared_keys.cred:{keyId}");
+        var rewrappedCred = Encrypt(plainCred, $"shared_key_history.cred:{histId}");
         using var ins = c.CreateCommand();
         ins.Transaction = tx;
         ins.CommandText = """
             INSERT INTO shared_key_history(id,original_key_id,name,credential,algorithm,fingerprint,public_key,has_passphrase,notes,reason,archived_at)
             VALUES($id,$orig,$name,$cred,$alg,$fp,$pub,$hp,$notes,$reason,$at)
             """;
-        ins.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
+        ins.Parameters.AddWithValue("$id", histId);
         ins.Parameters.AddWithValue("$orig", keyId);
         ins.Parameters.AddWithValue("$name", name);
-        ins.Parameters.AddWithValue("$cred", cred);
+        ins.Parameters.AddWithValue("$cred", rewrappedCred);
         ins.Parameters.AddWithValue("$alg", alg);
         ins.Parameters.AddWithValue("$fp", fp);
         ins.Parameters.AddWithValue("$pub", pub);
@@ -1015,8 +1051,8 @@ public sealed class ServerStore(AppOptions options)
             notes = r.GetString(6);
         }
 
-        // Validate credential is still decryptable
-        _ = Decrypt(encCred);
+        // Decrypt historical credential with history AAD and re-encrypt under the new shared_keys row ID AAD
+        var credObj = Decrypt(encCred, $"shared_key_history.cred:{historyId}");
 
         var baseName = string.IsNullOrWhiteSpace(newName) ? origName : Required(newName, "密钥名称", 80);
         var finalName = baseName;
@@ -1041,7 +1077,7 @@ public sealed class ServerStore(AppOptions options)
             ins.CommandText = "INSERT INTO shared_keys(id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at) VALUES($id,$name,$cred,$created,$alg,$fp,$pub,$hp,$notes,$updated)";
             ins.Parameters.AddWithValue("$id", id);
             ins.Parameters.AddWithValue("$name", finalName);
-            ins.Parameters.AddWithValue("$cred", encCred);
+            ins.Parameters.AddWithValue("$cred", Encrypt(credObj, $"shared_keys.cred:{id}"));
             ins.Parameters.AddWithValue("$created", now);
             ins.Parameters.AddWithValue("$alg", alg);
             ins.Parameters.AddWithValue("$fp", fp);
@@ -1091,12 +1127,12 @@ public sealed class ServerStore(AppOptions options)
 
     private void SafeWriteAutoKeyBackup()
     {
+        if (vault.IsSealed) return;
         try { WriteAutoKeyBackup(); }
         catch { /* Avoid failing key mutations if backup dir temporarily unavailable */ }
     }
 
-    private byte[] DeriveAutoBackupKey() =>
-        HMACSHA256.HashData(options.EncryptionKey, Encoding.UTF8.GetBytes("ServerPilot-key-autobackup-v1"));
+    private byte[] DeriveAutoBackupKey() => vault.DeriveAutoBackupKey();
 
     private KeyVaultBackupBundle BuildKeyVaultBundle(List<string>? keyIds = null, bool includeHistory = true)
     {
@@ -1116,7 +1152,7 @@ public sealed class ServerStore(AppOptions options)
                 var id = r.GetString(0);
                 var name = r.GetString(1);
                 if (filterSet is not null && !filterSet.Contains(id) && !filterSet.Contains(name)) continue;
-                keys.Add(new(id, name, Decrypt(r.GetString(2)), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetInt32(7) != 0, r.GetString(8), r.GetString(9)));
+                keys.Add(new(id, name, Decrypt(r.GetString(2), $"shared_keys.cred:{id}"), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetInt32(7) != 0, r.GetString(8), r.GetString(9)));
             }
         }
         if (includeHistory)
@@ -1129,7 +1165,7 @@ public sealed class ServerStore(AppOptions options)
                 var origId = r.GetString(1);
                 var name = r.GetString(2);
                 if (filterSet is not null && !filterSet.Contains(origId) && !filterSet.Contains(name)) continue;
-                history.Add(new(r.GetString(0), origId, name, r.GetString(3), r.GetString(4), r.GetString(5), r.GetInt32(6) != 0, r.GetString(7), Decrypt(r.GetString(8)), r.GetString(9), r.GetString(10)));
+                history.Add(new(r.GetString(0), origId, name, r.GetString(3), r.GetString(4), r.GetString(5), r.GetInt32(6) != 0, r.GetString(7), Decrypt(r.GetString(8), $"shared_key_history.cred:{r.GetString(0)}"), r.GetString(9), r.GetString(10)));
             }
         }
         return new KeyVaultBackupBundle(1, DateTimeOffset.UtcNow.ToString("O"), keys, history);
@@ -1304,7 +1340,7 @@ public sealed class ServerStore(AppOptions options)
             return (Encoding.UTF8.GetBytes(pubKey.Trim() + "\n"), "text/plain; charset=utf-8", stem + ".pub");
         }
 
-        var cred = Decrypt(encCred);
+        var cred = Decrypt(encCred, fromHistory ? $"shared_key_history.cred:{id}" : $"shared_keys.cred:{id}");
         var pem = NormalizePrivateKeyText(cred.PrivateKey ?? "");
         if (string.IsNullOrWhiteSpace(pem)) throw new InvalidOperationException("该密钥缺少可用私钥内容。");
 
@@ -1676,7 +1712,7 @@ public sealed class ServerStore(AppOptions options)
                 upd.CommandText = "UPDATE shared_keys SET name=$name,credential=$cred,algorithm=$alg,fingerprint=$fp,public_key=$pub,has_passphrase=$hp,notes=$notes,updated_at=$upd WHERE id=$id";
                 upd.Parameters.AddWithValue("$id", existingId);
                 upd.Parameters.AddWithValue("$name", k.Name);
-                upd.Parameters.AddWithValue("$cred", Encrypt(k.Credential));
+                upd.Parameters.AddWithValue("$cred", Encrypt(k.Credential, $"shared_keys.cred:{existingId}"));
                 upd.Parameters.AddWithValue("$alg", k.Algorithm ?? "");
                 upd.Parameters.AddWithValue("$fp", k.Fingerprint ?? "");
                 upd.Parameters.AddWithValue("$pub", k.PublicKey ?? "");
@@ -1694,7 +1730,7 @@ public sealed class ServerStore(AppOptions options)
                 ins.CommandText = "INSERT INTO shared_keys(id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at) VALUES($id,$name,$cred,$at,$alg,$fp,$pub,$hp,$notes,$upd)";
                 ins.Parameters.AddWithValue("$id", k.Id);
                 ins.Parameters.AddWithValue("$name", k.Name);
-                ins.Parameters.AddWithValue("$cred", Encrypt(k.Credential));
+                ins.Parameters.AddWithValue("$cred", Encrypt(k.Credential, $"shared_keys.cred:{k.Id}"));
                 ins.Parameters.AddWithValue("$at", k.CreatedAt);
                 ins.Parameters.AddWithValue("$alg", k.Algorithm ?? "");
                 ins.Parameters.AddWithValue("$fp", k.Fingerprint ?? "");
@@ -1719,7 +1755,7 @@ public sealed class ServerStore(AppOptions options)
             ins.Parameters.AddWithValue("$id", h.Id);
             ins.Parameters.AddWithValue("$orig", h.OriginalKeyId);
             ins.Parameters.AddWithValue("$name", h.Name);
-            ins.Parameters.AddWithValue("$cred", Encrypt(h.Credential));
+            ins.Parameters.AddWithValue("$cred", Encrypt(h.Credential, $"shared_key_history.cred:{h.Id}"));
             ins.Parameters.AddWithValue("$alg", h.Algorithm ?? "");
             ins.Parameters.AddWithValue("$fp", h.Fingerprint ?? "");
             ins.Parameters.AddWithValue("$pub", h.PublicKey ?? "");
@@ -2385,10 +2421,11 @@ public sealed class ServerStore(AppOptions options)
             return new(false, "generic", "", "", "", true, true, true, false);
         try
         {
-            var plain = DecryptRaw(raw);
+            var plain = DecryptRaw(raw, "settings:notification_config");
             try { return JsonSerializer.Deserialize(plain, StorageJsonContext.Default.NotificationConfig) ?? new(false, "generic", "", "", "", true, true, true, false); }
             finally { CryptographicOperations.ZeroMemory(plain); }
         }
+        catch (VaultSealedException) { throw; }
         catch { return new(false, "generic", "", "", "", true, true, true, false); }
     }
 
@@ -2461,7 +2498,7 @@ public sealed class ServerStore(AppOptions options)
                 input.Notifications.NotifyOnServerAlert, input.Notifications.NotifyOnJobEvent,
                 gotifyUrl, gotifyToken, gotifyPriority, notifyOnSecurity, notifyOnResourceAlert);
             var plain = JsonSerializer.SerializeToUtf8Bytes(next, StorageJsonContext.Default.NotificationConfig);
-            try { SetSetting("notification_config_enc", EncryptRaw(plain)); }
+            try { SetSetting("notification_config_enc", EncryptRaw(plain, "settings:notification_config")); }
             finally { CryptographicOperations.ZeroMemory(plain); }
         }
         var settingsDetail = prevAllowDirect != input.AllowDirectConnect
@@ -2553,7 +2590,10 @@ public sealed class ServerStore(AppOptions options)
             cmd.CommandText = "SELECT id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at FROM shared_keys ORDER BY name";
             using var r = cmd.ExecuteReader();
             while (r.Read())
-                sharedKeys.Add(new(r.GetString(0), r.GetString(1), Decrypt(r.GetString(2)), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetInt32(7) != 0, r.GetString(8), r.GetString(9)));
+            {
+                var kid = r.GetString(0);
+                sharedKeys.Add(new(kid, r.GetString(1), Decrypt(r.GetString(2), $"shared_keys.cred:{kid}"), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetInt32(7) != 0, r.GetString(8), r.GetString(9)));
+            }
         }
 
         var bundle = new BackupBundle(
@@ -2638,7 +2678,7 @@ public sealed class ServerStore(AppOptions options)
                 : "INSERT OR IGNORE INTO shared_keys(id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at) VALUES($id,$name,$cred,$at,$alg,$fp,$pub,$hp,$notes,$upd)";
             cmd.Parameters.AddWithValue("$id", k.Id);
             cmd.Parameters.AddWithValue("$name", k.Name);
-            cmd.Parameters.AddWithValue("$cred", Encrypt(k.Credential));
+            cmd.Parameters.AddWithValue("$cred", Encrypt(k.Credential, $"shared_keys.cred:{k.Id}"));
             cmd.Parameters.AddWithValue("$at", k.CreatedAt);
             cmd.Parameters.AddWithValue("$alg", k.Algorithm ?? "");
             cmd.Parameters.AddWithValue("$fp", k.Fingerprint ?? "");
@@ -2689,8 +2729,8 @@ public sealed class ServerStore(AppOptions options)
             cmd.Parameters.AddWithValue("$auth", s.View.AuthType);
             cmd.Parameters.AddWithValue("$fp", s.View.HostFingerprint);
             cmd.Parameters.AddWithValue("$tags", s.View.Tags);
-            cmd.Parameters.AddWithValue("$notes", s.View.Notes);
-            cmd.Parameters.AddWithValue("$cred", Encrypt(string.IsNullOrEmpty(s.View.SharedKeyId) ? s.Credential : new Credential(null, null, null, s.Credential.ProxyUrl)));
+            cmd.Parameters.AddWithValue("$notes", EncryptText(s.View.Notes ?? "", $"servers.notes:{s.View.Id}"));
+            cmd.Parameters.AddWithValue("$cred", Encrypt(string.IsNullOrEmpty(s.View.SharedKeyId) ? s.Credential : new Credential(null, null, null, s.Credential.ProxyUrl), $"servers.cred:{s.View.Id}"));
             cmd.Parameters.AddWithValue("$at", s.View.UpdatedAt);
             cmd.Parameters.AddWithValue("$sk", s.View.UseServiceKey ? 1 : 0);
             cmd.Parameters.AddWithValue("$kb", s.View.TryKeyboard ? 1 : 0);
@@ -2731,36 +2771,269 @@ public sealed class ServerStore(AppOptions options)
         return derive.GetBytes(32);
     }
 
-    // --- Encryption Helpers ---
-    private string EncryptRaw(byte[] plain)
+    // --- Vault Status, Anti-Exfiltration Rekey & Encryption Helpers ---
+    public VaultStatusView GetVaultStatus()
     {
-        var nonce = RandomNumberGenerator.GetBytes(12); var tag = new byte[16]; var cipher = new byte[plain.Length];
-        using var aes = new AesGcm(options.EncryptionKey, 16); aes.Encrypt(nonce, plain, cipher, tag);
-        return Convert.ToBase64String(nonce.Concat(tag).Concat(cipher).ToArray());
+        var snap = vault.GetSnapshot();
+        int credCount, encNotesCount, encSnapCount, legacyCount;
+        using (var c = Open())
+        {
+            static int ScalarInt(SqliteConnection conn, string sql)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = sql;
+                return Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
+            }
+
+            var srvCred = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE credential != ''");
+            var skCred = ScalarInt(c, "SELECT COUNT(*) FROM shared_keys WHERE credential != ''");
+            var skHistCred = ScalarInt(c, "SELECT COUNT(*) FROM shared_key_history WHERE credential != ''");
+            var srvHistCred = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != ''");
+            var hasNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != ''");
+            credCount = srvCred + skCred + skHistCred + srvHistCred + hasNotif;
+
+            encNotesCount = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes LIKE 'v2:%'");
+            encSnapCount = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload LIKE 'v2:%'");
+
+            var legNotes = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes != '' AND notes NOT LIKE 'v2:%'");
+            var legSnap = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload != '' AND payload NOT LIKE 'v2:%'");
+            var legSrvCred = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE credential != '' AND credential NOT LIKE 'v2:%'");
+            var legSkCred = ScalarInt(c, "SELECT COUNT(*) FROM shared_keys WHERE credential != '' AND credential NOT LIKE 'v2:%'");
+            var legSkHist = ScalarInt(c, "SELECT COUNT(*) FROM shared_key_history WHERE credential != '' AND credential NOT LIKE 'v2:%'");
+            var legSrvHist = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != '' AND credential NOT LIKE 'v2:%'");
+            var legNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != '' AND value NOT LIKE 'v2:%'");
+            legacyCount = legNotes + legSnap + legSrvCred + legSkCred + legSkHist + legSrvHist + legNotif;
+        }
+
+        var autoBackup = GetKeyBackupStatus();
+        return new VaultStatusView(
+            snap.KeyMode,
+            snap.KeyModeLabel,
+            snap.RiskLevel,
+            snap.RiskSummary,
+            snap.SealEnabled,
+            snap.IsSealed,
+            snap.KeyId,
+            snap.KdfIterations,
+            credCount,
+            encNotesCount,
+            encSnapCount,
+            legacyCount,
+            snap.UpdatedAt,
+            snap.UnsealedAt,
+            autoBackup.LatestBackupAt,
+            snap.ExternalKeyConfigured);
     }
 
-    private byte[] DecryptRaw(string text)
+    public VaultRekeyResult UpgradeAndRekeyAllRecords(string? masterPassphrase, bool rotateDek)
     {
-        var data = Convert.FromBase64String(text); var plain = new byte[data.Length - 28];
-        using var aes = new AesGcm(options.EncryptionKey, 16); aes.Decrypt(data.AsSpan(0, 12), data.AsSpan(28), data.AsSpan(12, 16), plain);
-        return plain;
+        int updated;
+        string? newRecoveryKey = null;
+        if (rotateDek)
+        {
+            var res = vault.RotateDek(masterPassphrase, (oldDek, nextDek, persistBeforeCommit) => ReencryptAllRowsCore(oldDek, nextDek, persistBeforeCommit));
+            updated = res.RowsUpdated;
+            newRecoveryKey = res.NewRecoveryKey;
+            SafeWriteAutoKeyBackup();
+            Audit("web", "-", "vault.rekey", "success", $"轮换主加密密钥 (DEK -> {res.KeyId}) 并全量重加密 {updated} 条加密记录（v2-AAD + SQLite secure_delete）", alwaysRecordDetail: true);
+        }
+        else
+        {
+            updated = vault.UpgradeCiphertextsInPlace(dek => ReencryptAllRowsCore(dek, dek, null));
+            SafeWriteAutoKeyBackup();
+            Audit("web", "-", "vault.upgrade_cipher", "success", $"全量升级并绑定表/行级 AAD 上下文认证，共处理 {updated} 条数据库记录", alwaysRecordDetail: true);
+        }
+        return new VaultRekeyResult(updated, GetVaultStatus(), newRecoveryKey);
     }
 
-    private string Encrypt(Credential value)
+    private int ReencryptAllRowsCore(byte[] readKey, byte[] writeKey, Action? persistBeforeCommit)
     {
-        var plain = JsonSerializer.SerializeToUtf8Bytes(value, StorageJsonContext.Default.Credential);
-        try { return EncryptRaw(plain); }
+        using var c = Open();
+        using var tx = c.BeginTransaction();
+        var updated = 0;
+
+        static List<(string Id, string Col1, string Col2)> ReadRows(SqliteConnection conn, SqliteTransaction t, string sql, bool twoCols)
+        {
+            var list = new List<(string, string, string)>();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = t;
+            cmd.CommandText = sql;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                list.Add((r.GetString(0), r.GetString(1), twoCols ? r.GetString(2) : ""));
+            return list;
+        }
+
+        // 1. servers (notes + credential)
+        foreach (var (id, notesRaw, credRaw) in ReadRows(c, tx, "SELECT id, notes, credential FROM servers", twoCols: true))
+        {
+            var newNotes = "";
+            if (!string.IsNullOrEmpty(notesRaw))
+            {
+                var notesPlain = notesRaw.StartsWith("v2:", StringComparison.Ordinal)
+                    ? VaultKeyManager.DecryptAnyWithKey(readKey, notesRaw, Encoding.UTF8.GetBytes($"servers.notes:{id}"))
+                    : Encoding.UTF8.GetBytes(notesRaw);
+                try { newNotes = VaultKeyManager.EncryptV2WithKey(writeKey, notesPlain, Encoding.UTF8.GetBytes($"servers.notes:{id}")); }
+                finally { CryptographicOperations.ZeroMemory(notesPlain); }
+            }
+
+            var newCred = credRaw;
+            if (!string.IsNullOrEmpty(credRaw))
+            {
+                var credPlain = VaultKeyManager.DecryptAnyWithKey(readKey, credRaw, Encoding.UTF8.GetBytes($"servers.cred:{id}"));
+                try { newCred = VaultKeyManager.EncryptV2WithKey(writeKey, credPlain, Encoding.UTF8.GetBytes($"servers.cred:{id}")); }
+                finally { CryptographicOperations.ZeroMemory(credPlain); }
+            }
+
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE servers SET notes=$notes, credential=$cred WHERE id=$id";
+            upd.Parameters.AddWithValue("$notes", newNotes);
+            upd.Parameters.AddWithValue("$cred", newCred);
+            upd.Parameters.AddWithValue("$id", id);
+            updated += upd.ExecuteNonQuery();
+        }
+
+        // 2. shared_keys
+        foreach (var (id, credRaw, _) in ReadRows(c, tx, "SELECT id, credential FROM shared_keys", twoCols: false))
+        {
+            if (string.IsNullOrEmpty(credRaw)) continue;
+            var plain = VaultKeyManager.DecryptAnyWithKey(readKey, credRaw, Encoding.UTF8.GetBytes($"shared_keys.cred:{id}"));
+            string nextCred;
+            try { nextCred = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"shared_keys.cred:{id}")); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE shared_keys SET credential=$cred WHERE id=$id";
+            upd.Parameters.AddWithValue("$cred", nextCred);
+            upd.Parameters.AddWithValue("$id", id);
+            updated += upd.ExecuteNonQuery();
+        }
+
+        // 3. shared_key_history
+        foreach (var (id, credRaw, _) in ReadRows(c, tx, "SELECT id, credential FROM shared_key_history", twoCols: false))
+        {
+            if (string.IsNullOrEmpty(credRaw)) continue;
+            var plain = VaultKeyManager.DecryptAnyWithKey(readKey, credRaw, Encoding.UTF8.GetBytes($"shared_key_history.cred:{id}"));
+            string nextCred;
+            try { nextCred = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"shared_key_history.cred:{id}")); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE shared_key_history SET credential=$cred WHERE id=$id";
+            upd.Parameters.AddWithValue("$cred", nextCred);
+            upd.Parameters.AddWithValue("$id", id);
+            updated += upd.ExecuteNonQuery();
+        }
+
+        // 4. server_credential_history
+        foreach (var (id, credRaw, _) in ReadRows(c, tx, "SELECT id, credential FROM server_credential_history", twoCols: false))
+        {
+            if (string.IsNullOrEmpty(credRaw)) continue;
+            var plain = VaultKeyManager.DecryptAnyWithKey(readKey, credRaw, Encoding.UTF8.GetBytes($"server_cred_history.cred:{id}"));
+            string nextCred;
+            try { nextCred = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"server_cred_history.cred:{id}")); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE server_credential_history SET credential=$cred WHERE id=$id";
+            upd.Parameters.AddWithValue("$cred", nextCred);
+            upd.Parameters.AddWithValue("$id", id);
+            updated += upd.ExecuteNonQuery();
+        }
+
+        // 5. server_snapshots
+        foreach (var (sid, payloadRaw, _) in ReadRows(c, tx, "SELECT server_id, payload FROM server_snapshots", twoCols: false))
+        {
+            if (string.IsNullOrEmpty(payloadRaw)) continue;
+            var plain = payloadRaw.StartsWith("v2:", StringComparison.Ordinal)
+                ? VaultKeyManager.DecryptAnyWithKey(readKey, payloadRaw, Encoding.UTF8.GetBytes($"server_snapshots:{sid}"))
+                : Encoding.UTF8.GetBytes(payloadRaw);
+            string nextPayload;
+            try { nextPayload = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"server_snapshots:{sid}")); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE server_snapshots SET payload=$p WHERE server_id=$id";
+            upd.Parameters.AddWithValue("$p", nextPayload);
+            upd.Parameters.AddWithValue("$id", sid);
+            updated += upd.ExecuteNonQuery();
+        }
+
+        // 6. settings:notification_config_enc
+        string? notifRaw = null;
+        using (var sel = c.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT value FROM settings WHERE key='notification_config_enc'";
+            notifRaw = sel.ExecuteScalar() as string;
+        }
+        if (!string.IsNullOrEmpty(notifRaw))
+        {
+            var plain = VaultKeyManager.DecryptAnyWithKey(readKey, notifRaw, Encoding.UTF8.GetBytes("settings:notification_config"));
+            string nextNotif;
+            try { nextNotif = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes("settings:notification_config")); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE settings SET value=$v, updated_at=$at WHERE key='notification_config_enc'";
+            upd.Parameters.AddWithValue("$v", nextNotif);
+            upd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
+            updated += upd.ExecuteNonQuery();
+        }
+
+        persistBeforeCommit?.Invoke();
+        tx.Commit();
+        return updated;
+    }
+
+    private string EncryptRaw(byte[] plain, string aad) =>
+        vault.EncryptV2(plain, Encoding.UTF8.GetBytes(aad));
+
+    private byte[] DecryptRaw(string text, string aad) =>
+        vault.DecryptAny(text, Encoding.UTF8.GetBytes(aad));
+
+    private string EncryptText(string plainText, string aad)
+    {
+        if (string.IsNullOrEmpty(plainText)) return "";
+        var plain = Encoding.UTF8.GetBytes(plainText);
+        try { return EncryptRaw(plain, aad); }
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
-    private Credential Decrypt(string text)
+    private string DecryptTextOrLegacy(string stored, string aad)
+    {
+        if (string.IsNullOrEmpty(stored)) return "";
+        if (!stored.StartsWith("v2:", StringComparison.Ordinal)) return stored;
+        try
+        {
+            var plain = DecryptRaw(stored, aad);
+            try { return Encoding.UTF8.GetString(plain); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+        catch (VaultSealedException) { throw; }
+        catch (Exception e) when (e is CryptographicException or FormatException)
+        {
+            throw new InvalidOperationException("无法解密文本字段，请确认加密密钥或保险库状态正常。");
+        }
+    }
+
+    private string Encrypt(Credential value, string aad)
+    {
+        var plain = JsonSerializer.SerializeToUtf8Bytes(value, StorageJsonContext.Default.Credential);
+        try { return EncryptRaw(plain, aad); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    private Credential Decrypt(string text, string aad)
     {
         try
         {
-            var plain = DecryptRaw(text);
+            var plain = DecryptRaw(text, aad);
             try { return JsonSerializer.Deserialize(plain, StorageJsonContext.Default.Credential) ?? throw new InvalidOperationException("无法读取凭据。"); }
             finally { CryptographicOperations.ZeroMemory(plain); }
         }
+        catch (VaultSealedException) { throw; }
         catch (Exception e) when (e is CryptographicException or FormatException) { throw new InvalidOperationException("无法解密凭据，请确认加密密钥没有改变。"); }
     }
 

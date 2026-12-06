@@ -11,9 +11,9 @@ public sealed record LoginInput(string? Password);
 public sealed record PasswordSetupInput(string? NewPassword, string? ConfirmPassword);
 public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPassword, string? ConfirmPassword);
 public sealed record OkResponse(bool Ok);
-public sealed record SessionResponse(bool Authenticated, bool NeedsSetup);
+public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false);
 public sealed record PasswordChangedResponse(bool Changed);
-public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null);
+public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null, bool VaultSealed = false);
 
 // --- Server & SSH Inputs/Outputs ---
 public sealed record CommandInput(string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
@@ -339,7 +339,16 @@ public sealed record TelegramSendPayload(string ChatId, string Text);
 public sealed record GotifyPayload(string Title, string Message, int Priority);
 
 // --- Internal Storage Records ---
-internal sealed record PasswordFile(string Salt, string Hash);
+internal sealed record PasswordFile(string Salt, string Hash, int Iterations = 150_000);
+internal sealed record SealedKeySlot(string Salt, string Nonce, string Tag, string Ciphertext, int Iterations);
+internal sealed record SealedVaultFile(int Version, string CreatedAt, string UpdatedAt, string KeyId, int KdfIterations, SealedKeySlot PrimarySlot, SealedKeySlot RecoverySlot);
+public sealed record VaultStatusView(string KeyMode, string KeyModeLabel, string RiskLevel, string RiskSummary, bool SealEnabled, bool IsSealed, string KeyId, int KdfIterations, int EncryptedCredentialCount, int EncryptedNotesCount, int EncryptedSnapshotCount, int LegacyPlaintextCount, string? UpdatedAt, string? UnsealedAt, string? LastAutoBackupAt, bool ExternalKeyConfigured);
+public sealed record VaultEnableSealInput(string? MasterPassphrase, string? ConfirmPassphrase);
+public sealed record VaultEnableSealResult(string RecoveryKey, VaultStatusView Status);
+public sealed record VaultUnsealInput(string? Secret, bool UseRecoveryKey = false);
+public sealed record VaultChangePassphraseInput(string? CurrentPassphrase, string? NewPassphrase, string? ConfirmPassphrase);
+public sealed record VaultRekeyResult(int UpgradedOrRekeyedRows, VaultStatusView Status, string? NewRecoveryKey = null);
+public sealed record VaultDisableSealInput(string? MasterPassphrase);
 public sealed record BackupKeyHistoryRecord(string Id, string OriginalKeyId, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, Credential Credential, string Reason, string ArchivedAt);
 public sealed record KeyVaultBackupBundle(int Version, string ExportedAt, List<BackupSharedKeyRecord> Keys, List<BackupKeyHistoryRecord> History);
 public sealed record KeyVaultManifestItem(string Name, string Algorithm, string Fingerprint, string PublicKeyFile, string EncryptedPrivateKeyFile, bool HasPassphrase, bool IsHistory, string ArchivedAt, List<string> BoundServers);
@@ -347,6 +356,8 @@ public sealed record KeyVaultManifest(int Version, string ExportedAt, string Cip
 
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(PasswordFile))]
+[JsonSerializable(typeof(SealedKeySlot))]
+[JsonSerializable(typeof(SealedVaultFile))]
 [JsonSerializable(typeof(Credential))]
 [JsonSerializable(typeof(NotificationConfig))]
 [JsonSerializable(typeof(BackupBundle))]
@@ -492,6 +503,13 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(WeComWebhookPayload))]
 [JsonSerializable(typeof(TelegramSendPayload))]
 [JsonSerializable(typeof(GotifyPayload))]
+[JsonSerializable(typeof(VaultStatusView))]
+[JsonSerializable(typeof(VaultEnableSealInput))]
+[JsonSerializable(typeof(VaultEnableSealResult))]
+[JsonSerializable(typeof(VaultUnsealInput))]
+[JsonSerializable(typeof(VaultChangePassphraseInput))]
+[JsonSerializable(typeof(VaultRekeyResult))]
+[JsonSerializable(typeof(VaultDisableSealInput))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]

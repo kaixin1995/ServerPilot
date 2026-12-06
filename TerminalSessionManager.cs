@@ -61,6 +61,20 @@ public sealed class TerminalSessionManager : IDisposable
         return true;
     }
 
+    public int CloseAll()
+    {
+        var count = 0;
+        foreach (var k in _sessions.Keys.ToList())
+        {
+            if (_sessions.TryRemove(k, out var session))
+            {
+                try { session.Dispose(); } catch { }
+                count++;
+            }
+        }
+        return count;
+    }
+
     public void PruneExpired()
     {
         var now = DateTimeOffset.UtcNow;

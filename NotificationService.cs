@@ -9,9 +9,14 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
 
     public void Fire(string eventType, string title, string message, bool highPriority = false)
     {
+        NotificationConfig cfg;
+        try { cfg = store.GetNotificationConfig(); }
+        catch (VaultSealedException) { return; }
+        catch { return; }
+        if (!cfg.Enabled) return;
         _ = Task.Run(async () =>
         {
-            try { await SendIfEnabledAsync(eventType, title, message, highPriority); }
+            try { await SendWithConfigAsync(cfg, eventType, title, message, highPriority); }
             catch (Exception ex) { logger.LogWarning("发送通知失败 ({Event}): {Type}", eventType, ex.GetType().Name); }
         });
     }
@@ -37,10 +42,9 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
         return new(true, "测试通知已发送。");
     }
 
-    private async Task SendIfEnabledAsync(string eventType, string title, string message, bool highPriority)
+    private Task SendWithConfigAsync(NotificationConfig cfg, string eventType, string title, string message, bool highPriority)
     {
-        var cfg = store.GetNotificationConfig();
-        if (!cfg.Enabled) return;
+        if (!cfg.Enabled) return Task.CompletedTask;
         var shouldSend = eventType switch
         {
             "login" => cfg.NotifyOnLogin,
@@ -51,8 +55,8 @@ public sealed class NotificationService(ServerStore store, ILogger<NotificationS
             "job" => cfg.NotifyOnJobEvent,
             _ => true
         };
-        if (!shouldSend) return;
-        await DispatchAsync(cfg, eventType, title, message, highPriority, CancellationToken.None);
+        if (!shouldSend) return Task.CompletedTask;
+        return DispatchAsync(cfg, eventType, title, message, highPriority, CancellationToken.None);
     }
 
     private async Task DispatchAsync(NotificationConfig cfg, string eventType, string title, string message, bool highPriority, CancellationToken ct)

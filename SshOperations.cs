@@ -57,6 +57,7 @@ public sealed class SshOperations : IDisposable
 
     private readonly ServerStore store;
     private readonly AppOptions options;
+    private readonly VaultKeyManager vault;
     private readonly NotificationService notifications;
     private readonly CommandApprovalService approvals;
     private readonly StagingDownloadTokenService downloadTokens;
@@ -76,14 +77,23 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, NotificationService notifications, CommandApprovalService approvals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, NotificationService notifications, CommandApprovalService approvals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
+        this.vault = vault;
         this.notifications = notifications;
         this.approvals = approvals;
         this.downloadTokens = downloadTokens;
         this.logger = logger;
+        ReloadSnapshotsFromStore();
+        store.ServerChanged += InvalidateServerPool;
+        _evictionTimer = new Timer(_ => EvictIdle(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
+    }
+
+    public void ReloadSnapshotsFromStore()
+    {
+        if (vault.IsSealed) return;
         var enabledIds = store.List().Where(s => !s.Disabled).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var snap in store.LoadSnapshots())
         {
@@ -95,8 +105,16 @@ public sealed class SshOperations : IDisposable
                 ResourceAlertActive = snap.Online && ((snap.DiskPercent ?? 0) >= 90 || (snap.MemPercent ?? 0) >= 90)
             };
         }
-        store.ServerChanged += InvalidateServerPool;
-        _evictionTimer = new Timer(_ => EvictIdle(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
+    }
+
+    public void CloseAllConnectionsForSeal()
+    {
+        foreach (var k in _sshSlots.Keys.ToList())
+            if (_sshSlots.TryRemove(k, out var slot)) try { slot.Dispose(); } catch { }
+        foreach (var k in _sftpPool.Keys.ToList())
+            if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) try { item.Dispose(); } catch { }
+        _snapshots.Clear();
+        lock (_alertStateLock) { _alertStates.Clear(); }
     }
 
     private sealed class JumpTunnel : IDisposable

@@ -38,6 +38,28 @@
 </div>
 
 <!-- Main Workspace -->
+<div id="vault-lock" class="login-shell hidden">
+  <section class="login-card">
+    <div class="brand-mark">🔒</div>
+    <h1>保险库已密封锁定</h1>
+    <p class="footnote">主加密密钥 (DEK) 未保存在磁盘且已从内存中擦除。即使服务器数据目录被整体打包窃取，凭据与私钥也无法解密；请输入 Vault 主口令或离线恢复密钥解锁运行。</p>
+    <form id="vault-unseal-form">
+      <label>
+        <span id="vault-unseal-label-text">Vault 主口令</span>
+        <input id="vault-unseal-secret" type="password" autocomplete="off" required placeholder="输入 Vault 主口令（与管理员登录密码独立）">
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin:2px 0 8px;cursor:pointer">
+        <input id="vault-unseal-use-recovery" type="checkbox"> 使用一次性离线恢复密钥（SPVR-...）解封
+      </label>
+      <p id="vault-unseal-error" class="error"></p>
+      <div class="toolbar" style="justify-content:space-between;margin-top:8px">
+        <button type="button" id="vault-lock-logout" class="button secondary">退出登录</button>
+        <button type="submit" class="button primary">🔓 解封并进入面板</button>
+      </div>
+    </form>
+  </section>
+</div>
+
 <div id="app" class="layout hidden">
   <aside class="sidebar">
     <div class="brand">
@@ -698,6 +720,58 @@
           </div>
         </div>
       </form>
+
+      <div class="panel padded" id="vault-panel" style="margin-bottom:18px">
+        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+          <div>
+            <h2>🛡️ 防扒库加密与保险库密封（最后一道防线）</h2>
+            <p>所有服务器凭据、SSH 私钥、服务器备注、实时快照与通知配置均使用 AES-256-GCM + 表/行级上下文 AAD（<code>v2:</code>）加密，并强制 SQLite <code>secure_delete=ON</code>。启用 Vault 密封后，磁盘不再留存任何明文主密钥。</p>
+          </div>
+          <div class="toolbar">
+            <span id="vault-risk-badge" class="badge">加载中…</span>
+            <button type="button" id="refresh-vault-status" class="button secondary sm">↻ 刷新状态</button>
+            <button type="button" id="vault-seal-now-btn" class="button danger-btn sm hidden">🔒 立即锁定（擦除内存密钥）</button>
+          </div>
+        </div>
+        <div id="vault-risk-summary" style="padding:10px 12px;border-radius:8px;border:1px solid var(--line);margin-bottom:12px;font-size:13px;line-height:1.55"></div>
+        <div id="vault-summary-badges" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap"></div>
+
+        <div id="vault-enable-seal-box" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
+          <div class="field-title" style="margin-top:0">启用 Vault 主口令密封（强烈推荐：彻底消除「库与密钥同目录」单点失效）</div>
+          <p class="footnote" style="margin-bottom:10px">启用后，系统会使用 <strong>PBKDF2-SHA256 (600,000 次迭代)</strong> 双槽封装主密钥，生成一份<strong>一次性离线恢复密钥</strong>，随后<strong>随机覆写并彻底删除</strong> <code>data/.encryption-key</code>。服务重启时必须输入 Vault 主口令才能解封。</p>
+          <form id="vault-enable-seal-form" style="max-width:560px">
+            <div class="two-col" style="gap:10px">
+              <label>设置 Vault 主口令（10–1024 位，须与管理员密码不同）
+                <input id="vault-enable-pass" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="至少 10 位独立强口令">
+              </label>
+              <label>确认 Vault 主口令
+                <input id="vault-enable-confirm" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="再次输入主口令">
+              </label>
+            </div>
+            <p id="vault-enable-error" class="error"></p>
+            <button type="submit" class="button primary">🛡️ 启用密封并彻底删除本地明文密钥</button>
+          </form>
+        </div>
+
+        <div id="vault-sealed-controls" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
+          <div class="toolbar" style="flex-wrap:wrap;gap:10px">
+            <button type="button" id="vault-open-change-pass" class="button secondary">🔑 修改 Vault 主口令</button>
+            <button type="button" id="vault-open-rekey" class="button secondary">🔄 轮换主加密密钥 (DEK)</button>
+            <button type="button" id="vault-open-disable-seal" class="button danger-btn">⚠️ 关闭密封（降级回明文密钥文件）</button>
+          </div>
+          <p class="footnote" style="margin-top:8px">提示：修改主口令会重新封装主口令槽（离线恢复密钥保持不变）；轮换 DEK 将生成全新 256-bit 主密钥并重加密全库，同时签发新的离线恢复密钥。</p>
+        </div>
+
+        <div id="vault-external-controls" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
+          <p id="vault-external-desc" class="footnote" style="margin-bottom:8px"></p>
+          <button type="button" id="vault-external-rekey-btn" class="button secondary hidden">🔄 轮换独立密钥文件 (DEK)</button>
+        </div>
+
+        <div id="vault-upgrade-legacy-box" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <span id="vault-legacy-note" class="footnote" style="margin:0"></span>
+          <button type="button" id="vault-upgrade-cipher-btn" class="button secondary sm">⬆️ 立即全量升级为 v2-AAD 密文</button>
+        </div>
+      </div>
 
       <div class="panel padded" style="margin-bottom:18px">
         <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
@@ -2133,6 +2207,84 @@
     <div class="dialog-footer">
       <button type="button" id="ws-prompt-cancel" class="button secondary">取消</button>
       <button type="submit" class="button primary">确定</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="vault-recovery-dialog" style="width:min(540px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div>
+      <h2>🗝️ 请立即离线保存 Vault 恢复密钥</h2>
+      <p>此恢复密钥仅在本次显示一次，ServerPilot 不会以明文保存在任何位置。若遗忘 Vault 主口令，这是解封数据库的唯一备用凭证。</p>
+    </div>
+  </div>
+  <div style="margin:12px 0;padding:12px;border-radius:8px;border:1px solid var(--line);background:var(--bg-soft,#f8fafc)">
+    <div id="vault-recovery-key-text" class="mono" style="font-size:14px;font-weight:700;word-break:break-all;user-select:all"></div>
+  </div>
+  <div class="toolbar" style="margin-bottom:12px">
+    <button type="button" id="vault-recovery-copy" class="button secondary sm">📋 复制恢复密钥</button>
+    <button type="button" id="vault-recovery-download" class="button secondary sm">⬇️ 导出为文本文件</button>
+  </div>
+  <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin:8px 0 14px;cursor:pointer">
+    <input id="vault-recovery-ack" type="checkbox"> 我已将此恢复密钥保存至密码管理器或离线安全介质
+  </label>
+  <div class="dialog-footer">
+    <button type="button" id="vault-recovery-done" class="button primary" disabled>确认已完成备份并关闭</button>
+  </div>
+</dialog>
+
+<dialog id="vault-change-pass-dialog" style="width:min(480px,calc(100vw - 28px))">
+  <form id="vault-change-pass-form">
+    <div class="dialog-header">
+      <div>
+        <h2>修改 Vault 主口令</h2>
+        <p>须与管理员登录密码不同（10–1024 位）；原离线恢复密钥继续有效。</p>
+      </div>
+      <button type="button" class="close" id="vault-change-pass-close"></button>
+    </div>
+    <label>当前 Vault 主口令<input id="vault-cp-cur" type="password" required autocomplete="off"></label>
+    <label>新 Vault 主口令（≥ 10 位）<input id="vault-cp-new" type="password" minlength="10" maxlength="1024" required autocomplete="new-password"></label>
+    <label>确认新 Vault 主口令<input id="vault-cp-confirm" type="password" minlength="10" maxlength="1024" required autocomplete="new-password"></label>
+    <p id="vault-cp-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" id="vault-cp-cancel" class="button secondary">取消</button>
+      <button type="submit" class="button primary">保存新主口令</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="vault-rekey-dialog" style="width:min(480px,calc(100vw - 28px))">
+  <form id="vault-rekey-form">
+    <div class="dialog-header">
+      <div>
+        <h2>轮换主加密密钥 (DEK) 并重加密全库</h2>
+        <p>将生成全新的 256-bit 随机 DEK，在单个数据库事务内重加密所有凭据、私钥、历史与快照；若已启用密封，同时会签发新的离线恢复密钥（旧恢复密钥随即失效）。</p>
+      </div>
+      <button type="button" class="close" id="vault-rekey-close"></button>
+    </div>
+    <label id="vault-rekey-pass-wrap">当前 Vault 主口令<input id="vault-rekey-pass" type="password" autocomplete="off" placeholder="验证当前 Vault 主口令"></label>
+    <p id="vault-rekey-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" id="vault-rekey-cancel" class="button secondary">取消</button>
+      <button type="submit" class="button primary">🔄 开始轮换并全库重加密</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="vault-disable-seal-dialog" style="width:min(480px,calc(100vw - 28px))">
+  <form id="vault-disable-seal-form">
+    <div class="dialog-header">
+      <div>
+        <h2>⚠️ 确认关闭保险库密封保护？</h2>
+        <p>关闭后，主加密密钥将重新明文写入 <code>data/.encryption-key</code> 以便重启自动解锁；若整个 data 目录被窃取，防扒库保护将随之失效。</p>
+      </div>
+      <button type="button" class="close" id="vault-disable-seal-close"></button>
+    </div>
+    <label>当前 Vault 主口令<input id="vault-disable-pass" type="password" required autocomplete="off" placeholder="输入主口令以确认降级"></label>
+    <p id="vault-disable-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" id="vault-disable-cancel" class="button secondary">取消</button>
+      <button type="submit" class="button danger-btn">确认关闭密封并写入本地密钥</button>
     </div>
   </form>
 </dialog>
