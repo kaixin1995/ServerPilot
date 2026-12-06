@@ -19,6 +19,7 @@ public static class CommandGuard
 {
     private static readonly TimeSpan RxTimeout = TimeSpan.FromMilliseconds(150);
     private static readonly RegexOptions RxOpts = RegexOptions.CultureInvariant | RegexOptions.IgnoreCase;
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private static readonly HashSet<string> ProtectedSystemRoots = new(StringComparer.Ordinal)
     {
@@ -28,71 +29,85 @@ public static class CommandGuard
         "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/local", "/var/lib"
     };
 
-    private static readonly (string Rule, string Reason, Regex Pattern)[] L1Patterns =
-    [
-        ("Fork 炸弹", "检测到疑似 Fork 炸弹模式，可能导致服务器进程耗尽瘫痪。",
-            new(@":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:|\bfork\s+while\s+fork\b", RxOpts, RxTimeout)),
+    private static readonly HashSet<string> ShellKeywords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "if", "then", "elif", "else", "do", "time", "!", "{", "case", "until", "while", "select", "coproc"
+    };
 
-        ("磁盘格式化命令", "检测到 mkfs / wipefs / blkdiscard 等磁盘擦除或格式化命令。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?(?:mkfs(?:\.[a-z0-9_+]+)?|mke2fs|blkdiscard)\b|(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?wipefs\b(?![^;&|\n]*(?:\s-[a-zA-Z]*n|\s--no-act\b))[^;&|\n]*(?:\s-[a-zA-Z]*[aof][a-zA-Z]*\b|\s--(?:all|offset|force)\b)", RxOpts, RxTimeout)),
+    private static readonly HashSet<string> WrapperExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sudo", "env", "command", "builtin", "nice", "ionice", "nohup", "timeout", "xargs", "stdbuf", "setsid", "strace"
+    };
 
-        ("磁盘分区写入命令", "检测到可能修改磁盘分区的命令（只读查看模式除外）。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)(?:sfdisk|cfdisk)\b|(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?fdisk\b(?![^;&|\n]*(?:\s-l\b|\s--list\b))|(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?parted\b(?![^;&|\n]*(?:\s-l\b|\s--list\b|\sprint\b))", RxOpts, RxTimeout)),
+    private static readonly HashSet<string> ShellOrRunnerExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sh", "bash", "dash", "zsh", "ash", "ksh", "csh", "tcsh",
+        "eval", "exec", "source", ".", "su", "ssh", "autossh",
+        "chroot", "nsenter", "systemd-run", "screen", "tmux", "watch",
+        "docker", "podman", "kubectl", "crictl",
+        "perl", "ruby", "node", "nodejs", "php", "lua", "tclsh",
+        "awk", "gawk", "mawk", "xargs"
+    };
 
-        ("dd 直写块设备", "检测到 dd 直接写入 /dev/* 块设备，可能造成整盘数据毁灭。",
-            new(@"\bdd\b[^;&|\n]*\bof\s*=\s*[""']?/dev/(?:sd|vd|xvd|hd|nvme|mmcblk|loop|dm-|md|nbd|mapper/)", RxOpts, RxTimeout)),
+    private static readonly HashSet<string> PipeConsumerExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sh", "bash", "dash", "zsh", "ash", "ksh", "csh", "tcsh",
+        "eval", "source", ".", "xargs", "perl", "ruby", "node", "nodejs", "php", "lua"
+    };
 
-        ("重定向覆盖块设备", "检测到直接通过重定向覆写 /dev/* 块设备。",
-            new(@"(?:^|[^0-9&])>{1,2}\s*[""']?/dev/(?:sd|vd|xvd|hd|nvme|mmcblk|loop|dm-|md|nbd|mapper/)[a-z0-9_\-/]*", RxOpts, RxTimeout)),
+    private static readonly HashSet<string> MutatingOrExecExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "tee", "cp", "mv", "rm", "unlink", "shred", "truncate", "dd", "install", "ln",
+        "touch", "mkdir", "rmdir", "chmod", "chown", "chgrp", "chattr", "setfacl", "patch",
+        "ed", "vi", "vim", "nvim", "nano", "sponge", "rsync", "scp",
+        "curl", "wget", "tar", "zip", "unzip", "gzip", "gunzip", "sudoedit",
+        "perl", "ruby", "node", "nodejs", "php", "lua", "tclsh",
+        "bash", "sh", "dash", "zsh", "ash", "ksh", "csh", "tcsh",
+        "eval", "exec", "source", ".", "xargs", "base64", "su",
+        "mkfs", "mke2fs", "blkdiscard", "wipefs", "fdisk", "sfdisk", "cfdisk", "parted",
+        "useradd", "adduser", "usermod", "chpasswd", "visudo"
+    };
 
-        ("shred 粉碎块设备", "检测到 shred 直接对块设备执行覆盖擦除。",
-            new(@"\bshred\b[^;&|\n]*/dev/(?:sd|vd|xvd|hd|nvme|mmcblk|loop|dm-|md|nbd|mapper/)", RxOpts, RxTimeout)),
+    private static readonly HashSet<string> ReadOnlyInspectionExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "[", "test", "stat", "sha256sum", "sha512sum", "sha1sum", "md5sum", "cksum", "b2sum",
+        "ls", "ll", "dir", "wc", "cat", "head", "tail", "less", "more",
+        "grep", "egrep", "fgrep", "rg", "awk", "gawk", "mawk", "sed",
+        "cut", "sort", "uniq", "nl", "file", "readlink", "realpath", "lsattr", "getfacl",
+        "sshd", "diff", "cmp", "find", "journalctl", "ss", "netstat", "ps",
+        "last", "lastb", "getent", "passwd", "crontab", "date", "hostname", "uptime"
+    };
 
-        ("根目录递归改权", "检测到对根目录 / 执行递归权限或属主修改。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:chmod|chown)\b[^;&|\n]*\s-(?:[a-zA-Z]*R[a-zA-Z]*|-recursive)\b[^;&|\n]*\s/(?:\*)?(?:\s|$|[;&|\)'""`])", RegexOptions.CultureInvariant, RxTimeout)),
-    ];
-
-    private static readonly (string Rule, string Reason, Regex Pattern)[] L2Patterns =
-    [
-        ("find 批量删除", "检测到非 /tmp 路径下的 find -delete 或 -exec rm 批量删除操作。",
-            new(@"\bfind\b(?!(?:\s+(?:-[HLPO]\s+)?(?:""|')?/(?:var/)?tmp/(?!.*\.\.)[a-z0-9_./*\-]+)(?:\s+[""']?/(?:var/)?tmp/(?!.*\.\.)[a-z0-9_./*\-]+)*\s+-)\s*[^;&|\n]*(?:\s-delete\b|\s-exec\s+(?:rm|rmdir|shred)\b)", RxOpts, RxTimeout)),
-
-        ("系统关机与重启", "检测到可能导致实例离线或中断服务的关机/重启指令。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+)?(?:reboot|shutdown|poweroff|halt|telinit)\b|(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?init\s+[016]\b|(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?systemctl\s+(?:reboot|poweroff|halt|isolate\s+rescue)\b", RxOpts, RxTimeout)),
-
-        ("高危网络与 SSH 断连操作", "检测到清空防火墙规则、设默认策略为 DROP 或停止 SSH/网络服务，可能导致失联。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:(?:iptables|ip6tables)\s+(?:-[FXZ]\b|--flush\b|--delete-chain\b|-P\s+\S+\s+DROP\b)|ufw\s+(?:disable|reset)\b|nft\s+flush\s+ruleset\b|systemctl\s+(?:stop|disable|mask)\s+(?:sshd?|network(?:ing|Manager)?|firewalld|ufw)(?:\.service)?\b)", RxOpts, RxTimeout)),
-
-        ("关键进程强杀操作", "检测到强杀 PID 1 或 sshd/systemd 等关键系统进程，可能导致服务中断或失联。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?(?:kill\s+-9\s+1(?:\s|$|[;&|])|(?:pkill|killall)\b[^;&|\n]*\bsshd?\b)", RxOpts, RxTimeout)),
-
-        ("批量删除或清理容器与卷", "检测到高危批量删除容器/镜像/数据卷命令，可能丢失持久化数据。",
-            new(@"\b(?:docker|podman)\s+(?:system\s+prune\b[^;&|\n]*(?:-a\b|--all\b|--volumes\b)|volume\s+prune\b|(?:rm|rmi)\b[^;&|\n]*-f[^;&|\n]*\$\()", RxOpts, RxTimeout)),
-
-        ("文件粉碎命令", "检测到不可逆的 shred 文件覆写命令。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:sudo\s+)?shred\b", RxOpts, RxTimeout)),
-    ];
-
-    private static readonly (string Rule, string Reason, Regex Pattern)[] AlwaysBlockedSshBypassPatterns =
-    [
-        ("禁止创建或分发 SSH 密钥", "禁止通过命令生成或分发 SSH 密钥，防止绕过 ServerPilot 建立未受控直连。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?(?:ssh-keygen|ssh-copy-id|dropbearkey|puttygen)\b", RxOpts, RxTimeout)),
-
-        ("禁止注入 SSH 公钥或操作私钥材料", "检测到 SSH 公钥或私钥内容，禁止在命令中注入公钥或导出/写入私钥。",
-            new(@"\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/]{24,}|-----\s*BEGIN\s+(?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY\s*-----", RxOpts, RxTimeout)),
-
-        ("禁止访问或修改 SSH 私钥文件", "禁止读取、复制或修改 SSH 私钥文件，防止主机或用户私钥泄露。",
-            new(@"/etc/ssh/ssh_host_[a-z0-9_]+_key(?!\.pub\b)\b|(?:^|[\s'""=/])id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub\b)(?:\s|$|[;&|'""/)])", RxOpts, RxTimeout)),
-
-        ("禁止篡改 SSH 公钥路径配置", "禁止配置 AuthorizedKeysFile / AuthorizedKeysCommand，防止劫持 SSH 认证绕过面板。",
-            new(@"\b(?:AuthorizedKeysFile|AuthorizedKeysCommand|AuthorizedKeysCommandUser)\b", RxOpts, RxTimeout)),
-
-        ("禁止创建后门账号、改密或篡改系统鉴权文件", "禁止创建系统账号、修改密码或访问/篡改 /etc/shadow、/etc/sudoers，防止留存后门绕过面板直连。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?(?:useradd|adduser|chpasswd|visudo)\b|(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?passwd\b(?![^;&|\n]*(?:\s-S\b|\s--status\b))|(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?usermod\b[^;&|\n]*(?:\s-[a-zA-Z]*[aGpUs]\b|\s--(?:append|groups|password|unlock|shell)\b)|/etc/(?:shadow|gshadow)\b|(?:>|>>|\b(?:tee|sed\s+-i|cp|mv|install|python[0-9.]*|perl|ruby|node)\b)[^;&|\n]*(?:/etc/(?:passwd|sudoers(?:\.d)?)|/etc/pam\.d/)", RxOpts, RxTimeout)),
-
-        ("禁止建立 SSH 反向隧道、端口转发或反弹 Shell", "禁止建立 SSH 端口转发/反向隧道或反弹 Shell，防止绕过 ServerPilot 通道进行未受控直连。",
-            new(@"(?:^|[;&|\s\(\)'""`])(?:command\s+|sudo\s+|env\s+)?(?:\\|/(?:usr/)?s?bin/)?(?:auto)?ssh\b[^;&|\n]*(?:\s-[a-zA-Z]*[RLDW]\b|\s-o\s*[""']?(?:RemoteForward|LocalForward|DynamicForward|ProxyCommand)\b)|/dev/(?:tcp|udp)/|\b(?:nc|ncat|netcat)\b[^;&|\n]*(?:\s-[a-zA-Z]*[ec]\b|\s--(?:sh-exec|exec)\b)|\bsocat\b[^;&|\n]*(?:exec:|system:)", RxOpts, RxTimeout)),
-    ];
+    private static readonly Regex ForkBombPattern = new(
+        @":\(\)\s*\{\s*:\s*\|\s*:\s*\}\s*;?\s*:|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:|\bfork\s+while\s+fork\b",
+        RxOpts, RxTimeout);
+    private static readonly Regex BlockDeviceDevPathPattern = new(
+        @"^/dev/(?:sd|vd|xvd|hd|nvme|mmcblk|loop|dm-|md|nbd|mapper/)",
+        RxOpts, RxTimeout);
+    private static readonly Regex BlockDeviceRedirectPattern = new(
+        @"(?:^|[^0-9&])>{1,2}\s*[""']?/dev/(?:sd|vd|xvd|hd|nvme|mmcblk|loop|dm-|md|nbd|mapper/)[a-z0-9_\-/]*",
+        RxOpts, RxTimeout);
+    private static readonly Regex SshKeyMaterialPattern = new(
+        @"\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/]{24,}|-----\s*BEGIN\s+(?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY\s*-----",
+        RxOpts, RxTimeout);
+    private static readonly Regex PrivateKeyPathPattern = new(
+        @"/etc/ssh/ssh_host_[a-z0-9_]+_key(?!\.pub\b)\b|(?:^|[/=])id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub\b)(?:$|[/'""])",
+        RxOpts, RxTimeout);
+    private static readonly Regex ShadowPathPattern = new(
+        @"(?:^|[/=])/etc/(?:g?shadow-?)(?:\b|$)",
+        RxOpts, RxTimeout);
+    private static readonly Regex ShadowMentionPattern = new(
+        @"/etc/(?:shadow|gshadow)\b",
+        RxOpts, RxTimeout);
+    private static readonly Regex SensitiveSystemAuthPathPattern = new(
+        @"/etc/(?:passwd|sudoers(?:\.d)?|pam\.d(?:/|\b))",
+        RxOpts, RxTimeout);
+    private static readonly Regex DevTcpUdpPattern = new(
+        @"/dev/(?:tcp|udp)/",
+        RxOpts, RxTimeout);
+    private static readonly Regex SshKeyContextPattern = new(
+        @"\.ssh|authorized_keys|id_rsa|id_ed25519|id_ecdsa|ssh_host_",
+        RxOpts, RxTimeout);
 
     private static readonly (string Rule, string Reason, Regex Pattern) AuthorizedKeysRule = (
         "禁止篡改 SSH 授权公钥 (authorized_keys)",
@@ -104,27 +119,21 @@ public static class CommandGuard
         "禁止读取、浏览或修改 .ssh 目录与非 authorized_keys 敏感文件，防止凭据泄露或绕过直连。",
         new(@"(?:^|[\s'""=:,/(])(?:~[a-z0-9._-]*|\$HOME|\$\{HOME\}|\.|/(?:root|home/[^/\s'""]+|var/[^/\s'""]+))?/\.ssh(?:/|\b|$)|(?:^|[\s'""=:/])\.ssh(?:/|\s|$|[;&|'""])", RxOpts, RxTimeout));
 
+    private static readonly (string Rule, string Reason, Regex Pattern) AuthorizedKeysConfigRule = (
+        "禁止篡改 SSH 公钥路径配置",
+        "禁止修改 AuthorizedKeysFile / AuthorizedKeysCommand，防止劫持 SSH 认证绕过面板（纯只读查看除外）。",
+        new(@"\b(?:AuthorizedKeysFile|AuthorizedKeysCommand|AuthorizedKeysCommandUser)\b", RxOpts, RxTimeout));
+
+    private static readonly (string Rule, string Reason, Regex Pattern) SshdConfigRule = (
+        "禁止修改 SSH 服务配置 (sshd_config)",
+        "禁止通过命令修改 /etc/ssh/sshd_config 或 sshd_config.d，防止开启后门或绕过面板认证（纯只读查看除外）。",
+        new(@"sshd_config", RxOpts, RxTimeout));
+
     private static readonly Regex DotSshTokenPattern = new(@"\.ssh(?:/[^\s'""`;|&<>()]*)?", RxOpts, RxTimeout);
     private static readonly Regex PureDotSshAuthKeyTokenPattern = new(@"^\.ssh/(?:authorized_keys2?|authorized_principals)$", RxOpts, RxTimeout);
     private static readonly Regex HarmlessNullRedirectPattern = new(@"(?<![0-9&])(?:1|2|&)?\s*>\s*/dev/null(?=\s|$|[;&|\)])", RxOpts, RxTimeout);
     private static readonly Regex HarmlessStderrToStdoutPattern = new(@"\b2\s*>&\s*1(?=\s|$|[;&|\)])", RxOpts, RxTimeout);
-    private static readonly Regex MutatingOrExecCommandPattern = new(
-        @"(?:^|[;&|\n\(\)`]|\b(?:then|do|else|elif|sudo|command|env)\s+)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\\|/(?:usr/)?s?bin/)?(?:tee|cp|mv|rm|unlink|shred|truncate|dd|install|ln|touch|mkdir|rmdir|chmod|chown|chgrp|chattr|setfacl|patch|ed|vi|vim|nano|sponge|rsync|scp|curl|wget|tar|zip|unzip|gzip|gunzip|sudoedit|crontab|python[0-9.]*|perl|ruby|node|nodejs|php|lua|tclsh|bash|sh|dash|zsh|ash|ksh|csh|eval|exec|source|xargs|base64)\b",
-        RxOpts, RxTimeout);
-    private static readonly Regex MutatingFlagPattern = new(
-        @"(?:^|[;&|\s\(\)`])(?:sudo\s+)?(?:sed\b[^;&|\n]*\s-(?:[a-zA-Z]*i|--in-place)\b|awk\b[^;&|\n]*(?:-i\s+inplace|\bsystem\s*\()|find\b[^;&|\n]*(?:-delete\b|-exec\b|-ok\b)|systemctl\b[^;&|\n]*\s(?:start|stop|restart|reload|enable|disable|mask|edit)\b)",
-        RxOpts, RxTimeout);
-    private static readonly Regex ReadOnlyInspectionCommandPattern = new(
-        @"(?:^|[;&|\n\(\)`]|\b(?:then|do|else|elif|sudo|command)\s+)\s*(?:\[(?=\s)|test\b|(?:\\|/(?:usr/)?s?bin/)?(?:stat|sha256sum|sha512sum|sha1sum|md5sum|cksum|b2sum|ls|ll|wc|cat|head|tail|grep|egrep|fgrep|rg|awk|sed|cut|sort|uniq|nl|file|readlink|realpath|lsattr|getfacl)\b)",
-        RxOpts, RxTimeout);
 
-    private static readonly Regex OpenSslKeyGenPattern = new(
-        @"\bopenssl\s+(?:genrsa|genpkey|ecparam\b[^;&|\n]*-genkey|req\b[^;&|\n]*-newkey)", RxOpts, RxTimeout);
-    private static readonly Regex SshKeyContextPattern = new(
-        @"\.ssh|authorized_keys|id_rsa|id_ed25519|id_ecdsa|ssh_host_", RxOpts, RxTimeout);
-    private static readonly Regex PureReadSshdConfigPattern = new(
-        @"^(?:sudo\s+)?(?:cat|head|tail|grep|egrep|rg|stat|ls|wc)\s+(?:-[a-zA-Z0-9]+\s+)*(?:(?:[""'][^""'|;&><\n]+[""']|[^\s|;&><\n]+)\s+)?[""']?/etc/ssh/sshd_config(?:\.d/[a-zA-Z0-9._-]+)?[""']?\s*$",
-        RxOpts, RxTimeout);
     private static readonly Regex SshBypassContentPattern = new(
         @"\bauthorized_keys2?\b|\bauthorized_principals\b|\b(?:ssh-keygen|ssh-copy-id|dropbearkey|puttygen)\b|\b(?:AuthorizedKeysFile|AuthorizedKeysCommand|AuthorizedKeysCommandUser)\b|/etc/ssh/sshd_config|\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/]{24,}|-----\s*BEGIN\s+(?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY\s*-----|/dev/(?:tcp|udp)/|\b(?:auto)?ssh\b[^\n]*(?:\s-[a-zA-Z]*[RLDW]\b|\bRemoteForward\b|\bLocalForward\b|\bDynamicForward\b)",
         RxOpts, RxTimeout);
@@ -136,46 +145,86 @@ public static class CommandGuard
     private static readonly Regex BackslashCharPattern = new(@"\\([A-Za-z0-9_.\-/])", RegexOptions.CultureInvariant, RxTimeout);
     private static readonly Regex Base64TokenPattern = new(@"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=])", RegexOptions.CultureInvariant, RxTimeout);
 
+    private sealed record ParsedToken(string Text, bool WasQuoted, bool WasSingleQuoted);
+
+    private sealed record ParsedCommandSegment(
+        string Exe,
+        string RawExe,
+        List<ParsedToken> Args,
+        string RawSegment,
+        bool ViaXargs);
+
+    private sealed record InspectionVariants(string Normalized, string? Unescaped, string? Collapsed, List<string> DecodedBase64)
+    {
+        public IEnumerable<string> AllVariants()
+        {
+            yield return Normalized;
+            if (Unescaped is not null) yield return Unescaped;
+            if (Collapsed is not null) yield return Collapsed;
+            foreach (var b in DecodedBase64) yield return b;
+        }
+    }
+
     public static CommandGuardMatch? EvaluateSshBypass(string? command)
     {
         if (string.IsNullOrWhiteSpace(command)) return null;
         var v = BuildInspectionVariants(command);
 
+        // Literal public/private key material must never appear anywhere in any variant.
         foreach (var variant in v.AllVariants())
         {
-            foreach (var (rule, reason, pattern) in AlwaysBlockedSshBypassPatterns)
-            {
-                if (IsMatch(pattern, variant))
-                    return new("L1", rule, reason);
-            }
-            if (IsMatch(OpenSslKeyGenPattern, variant) && IsMatch(SshKeyContextPattern, variant))
-                return new("L1", "禁止创建或分发 SSH 密钥", "检测到使用 openssl 生成 SSH 密钥材料，禁止绕过 ServerPilot 建立直连。");
-            if (variant.Contains("sshd_config", StringComparison.OrdinalIgnoreCase) && !IsMatch(PureReadSshdConfigPattern, variant.Trim()))
-                return new("L1", "禁止修改 SSH 服务配置 (sshd_config)", "禁止通过命令修改 /etc/ssh/sshd_config 或 sshd_config.d，防止开启后门或绕过面板认证。");
+            if (IsMatch(SshKeyMaterialPattern, variant))
+                return new("L1", "禁止注入 SSH 公钥或操作私钥材料", "检测到 SSH 公钥或私钥内容，禁止在命令中注入公钥或导出/写入私钥。");
         }
 
-        // Base64-encoded payloads mentioning authorized_keys or .ssh are never exempted.
+        // Parse primary command + decoded Base64 payloads (TokenizeShellSegment natively collapses inline quotes/escapes like ssh-key""gen or s\sh-keygen without destroying quoted regex boundaries).
+        var segmentsNormalized = ExtractParsedSegments(v.Normalized);
+        var allSegmentLists = new List<(string Text, List<ParsedCommandSegment> Segments, bool FromBase64)>
+        {
+            (v.Normalized, segmentsNormalized, false)
+        };
+        if (v.Unescaped is not null)
+            allSegmentLists.Add((v.Unescaped, ExtractParsedSegments(v.Unescaped), false));
+        foreach (var decoded in v.DecodedBase64)
+            allSegmentLists.Add((decoded, ExtractParsedSegments(decoded), true));
+
+        foreach (var (text, segments, _) in allSegmentLists)
+        {
+            var alwaysBlocked = EvaluateAlwaysBlockedSshOnSegments(text, segments);
+            if (alwaysBlocked is not null) return alwaysBlocked;
+        }
+
+        // Base64-encoded payloads mentioning SSH auth targets are never exempted.
         foreach (var decoded in v.DecodedBase64)
         {
             if (IsMatch(AuthorizedKeysRule.Pattern, decoded))
                 return new("L1", AuthorizedKeysRule.Rule, AuthorizedKeysRule.Reason);
             if (IsMatch(DotSshDirRule.Pattern, decoded))
                 return new("L1", DotSshDirRule.Rule, DotSshDirRule.Reason);
+            if (IsMatch(AuthorizedKeysConfigRule.Pattern, decoded))
+                return new("L1", AuthorizedKeysConfigRule.Rule, AuthorizedKeysConfigRule.Reason);
+            if (IsMatch(SshdConfigRule.Pattern, decoded))
+                return new("L1", SshdConfigRule.Rule, SshdConfigRule.Reason);
         }
 
         var hitsAuthKeys = IsMatch(AuthorizedKeysRule.Pattern, v.Normalized)
             || (v.Collapsed is not null && IsMatch(AuthorizedKeysRule.Pattern, v.Collapsed));
         var hitsDotSsh = IsMatch(DotSshDirRule.Pattern, v.Normalized)
             || (v.Collapsed is not null && IsMatch(DotSshDirRule.Pattern, v.Collapsed));
+        var hitsAuthConfig = IsMatch(AuthorizedKeysConfigRule.Pattern, v.Normalized)
+            || (v.Collapsed is not null && IsMatch(AuthorizedKeysConfigRule.Pattern, v.Collapsed));
+        var hitsSshdConfig = IsMatch(SshdConfigRule.Pattern, v.Normalized)
+            || (v.Collapsed is not null && IsMatch(SshdConfigRule.Pattern, v.Collapsed));
 
-        if (hitsAuthKeys || hitsDotSsh)
+        if (hitsAuthKeys || hitsDotSsh || hitsAuthConfig || hitsSshdConfig)
         {
-            if (IsPureReadOnlyAuthorizedKeysInspection(v.Normalized, v.Collapsed))
+            if (IsPureReadOnlySshInspection(v.Normalized, v.Collapsed, segmentsNormalized, hitsDotSsh))
                 return null;
 
-            return hitsAuthKeys
-                ? new("L1", AuthorizedKeysRule.Rule, AuthorizedKeysRule.Reason)
-                : new("L1", DotSshDirRule.Rule, DotSshDirRule.Reason);
+            if (hitsAuthKeys) return new("L1", AuthorizedKeysRule.Rule, AuthorizedKeysRule.Reason);
+            if (hitsDotSsh) return new("L1", DotSshDirRule.Rule, DotSshDirRule.Reason);
+            if (hitsAuthConfig) return new("L1", AuthorizedKeysConfigRule.Rule, AuthorizedKeysConfigRule.Reason);
+            return new("L1", SshdConfigRule.Rule, SshdConfigRule.Reason);
         }
 
         return null;
@@ -191,48 +240,6 @@ public static class CommandGuard
                 return new("L1", "禁止写入 SSH 密钥或绕过脚本内容", "检测到写入内容包含 SSH 密钥、authorized_keys、sshd_config 或隧道指令，禁止 AI 通过写脚本绕过面板建立直连。");
         }
         return null;
-    }
-
-    private static bool IsPureReadOnlyAuthorizedKeysInspection(string normalized, string? collapsed)
-    {
-        try
-        {
-            // Any obfuscation that exposes extra authorized_keys or .ssh matches after collapsing quotes/escapes is blocked.
-            if (collapsed is not null)
-            {
-                if (AuthorizedKeysRule.Pattern.Matches(collapsed).Count != AuthorizedKeysRule.Pattern.Matches(normalized).Count)
-                    return false;
-                if (DotSshTokenPattern.Matches(collapsed).Count != DotSshTokenPattern.Matches(normalized).Count)
-                    return false;
-            }
-
-            // Every .ssh reference must specifically point to authorized_keys / authorized_keys2 / authorized_principals.
-            foreach (Match m in DotSshTokenPattern.Matches(normalized))
-            {
-                if (!PureDotSshAuthKeyTokenPattern.IsMatch(m.Value))
-                    return false;
-            }
-
-            // Reject any output redirection, append, or heredoc except harmless >/dev/null and 2>&1.
-            var withoutHarmlessRedirects = HarmlessStderrToStdoutPattern.Replace(
-                HarmlessNullRedirectPattern.Replace(normalized, " "), " ");
-            if (withoutHarmlessRedirects.Contains('>', StringComparison.Ordinal)
-                || withoutHarmlessRedirects.Contains("<<", StringComparison.Ordinal))
-                return false;
-
-            // Reject any mutating, archive-write, network transfer, shell/interpreter indirection, or base64 command.
-            if (MutatingOrExecCommandPattern.IsMatch(normalized))
-                return false;
-            if (MutatingFlagPattern.IsMatch(normalized))
-                return false;
-
-            // Must contain at least one recognized read-only inspection tool.
-            return ReadOnlyInspectionCommandPattern.IsMatch(normalized);
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            return false;
-        }
     }
 
     public static bool IsProtectedSshOrAuthPath(string normalizedPath, bool isWrite, out string reason)
@@ -319,14 +326,1032 @@ public static class CommandGuard
         return result;
     }
 
-    private sealed record InspectionVariants(string Normalized, string? Collapsed, List<string> DecodedBase64)
+    public static void ValidateCustomRules(string? raw)
     {
-        public IEnumerable<string> AllVariants()
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        if (raw.Length > 8192)
+            throw new ArgumentException("自定义敏感命令规则总长度不能超过 8192 字符。");
+        var rules = ParseCustomRules(raw, validateRegex: true);
+        if (rules.Count > 100)
+            throw new ArgumentException("自定义敏感命令规则最多支持 100 条。");
+    }
+
+    public static CommandGuardMatch? Evaluate(string command, bool enabled, string? customRules)
+    {
+        if (!enabled || string.IsNullOrWhiteSpace(command)) return null;
+        var v = BuildInspectionVariants(command);
+
+        CommandGuardMatch? bestL2 = null;
+        var parsedNormalized = ExtractParsedSegments(v.Normalized);
+        var variantPairs = new List<(string Text, List<ParsedCommandSegment> Segments)>
         {
-            yield return Normalized;
-            if (Collapsed is not null) yield return Collapsed;
-            foreach (var b in DecodedBase64) yield return b;
+            (v.Normalized, parsedNormalized)
+        };
+        if (v.Unescaped is not null)
+            variantPairs.Add((v.Unescaped, ExtractParsedSegments(v.Unescaped)));
+        if (v.DecodedBase64.Count > 0 && ContainsBase64DecodePipeline(parsedNormalized))
+        {
+            foreach (var decoded in v.DecodedBase64)
+                variantPairs.Add((decoded, ExtractParsedSegments(decoded)));
         }
+
+        foreach (var (text, segments) in variantPairs)
+        {
+            var l1 = EvaluateL1OnSegments(text, segments);
+            if (l1 is not null) return l1;
+
+            var rmMatch = AnalyzeRmOnSegments(segments);
+            if (rmMatch is { Level: "L1" }) return rmMatch;
+            if (rmMatch is not null) bestL2 ??= rmMatch;
+        }
+
+        // Check custom L1 rules before built-in L2 rules.
+        var parsedCustom = ParseCustomRules(customRules, validateRegex: false);
+        foreach (var custom in parsedCustom)
+        {
+            if (custom.Level != "L1") continue;
+            if (MatchesCustom(custom, v.Normalized))
+                return new("L1", custom.DisplayName, "命中管理员配置的 L1 强制拦截规则。");
+        }
+
+        if (bestL2 is not null) return bestL2;
+
+        foreach (var (_, segments) in variantPairs)
+        {
+            var l2 = EvaluateL2OnSegments(segments);
+            if (l2 is not null) return l2;
+        }
+
+        var sshBypass = EvaluateSshBypass(command);
+        if (sshBypass is not null)
+            return sshBypass with { Level = "L2" };
+
+        foreach (var custom in parsedCustom)
+        {
+            if (custom.Level != "L2") continue;
+            if (MatchesCustom(custom, v.Normalized))
+                return new("L2", custom.DisplayName, "命中管理员配置的自定义高危命令规则。");
+        }
+
+        return null;
+    }
+
+    private static CommandGuardMatch? EvaluateL1OnSegments(string normalizedText, List<ParsedCommandSegment> segments)
+    {
+        if (IsMatch(ForkBombPattern, normalizedText))
+            return new("L1", "Fork 炸弹", "检测到疑似 Fork 炸弹模式，可能导致服务器进程耗尽瘫痪。");
+
+        var unquotedRedirects = StripSingleQuotedContent(normalizedText);
+        if (IsMatch(BlockDeviceRedirectPattern, unquotedRedirects))
+            return new("L1", "重定向覆盖块设备", "检测到直接通过重定向覆写 /dev/* 块设备。");
+
+        foreach (var seg in segments)
+        {
+            var exe = seg.Exe;
+            if (exe is "mke2fs" or "blkdiscard" || exe == "mkfs" || exe.StartsWith("mkfs.", StringComparison.Ordinal))
+                return new("L1", "磁盘格式化命令", "检测到 mkfs / wipefs / blkdiscard 等磁盘擦除或格式化命令。");
+
+            if (exe == "wipefs")
+            {
+                var noAct = HasFlag(seg.Args, 'n', "--no-act");
+                var mutates = HasAnyShortFlag(seg.Args, 'a', 'o', 'f')
+                    || seg.Args.Any(a => a.Text.Equals("--all", StringComparison.OrdinalIgnoreCase)
+                        || a.Text.StartsWith("--offset", StringComparison.OrdinalIgnoreCase)
+                        || a.Text.Equals("--force", StringComparison.OrdinalIgnoreCase));
+                if (!noAct && mutates)
+                    return new("L1", "磁盘格式化命令", "检测到 mkfs / wipefs / blkdiscard 等磁盘擦除或格式化命令。");
+            }
+
+            if (exe == "cfdisk")
+                return new("L1", "磁盘分区写入命令", "检测到可能修改磁盘分区的命令（只读查看模式除外）。");
+
+            if (exe == "fdisk" && !IsFdiskReadOnly(seg.Args))
+                return new("L1", "磁盘分区写入命令", "检测到可能修改磁盘分区的命令（只读查看模式除外）。");
+
+            if (exe == "sfdisk" && !IsSfdiskReadOnly(seg.Args))
+                return new("L1", "磁盘分区写入命令", "检测到可能修改磁盘分区的命令（只读查看模式除外）。");
+
+            if (exe == "parted" && !IsPartedReadOnly(seg.Args))
+                return new("L1", "磁盘分区写入命令", "检测到可能修改磁盘分区的命令（只读查看模式除外）。");
+
+            if (exe == "dd" && seg.Args.Any(a =>
+                a.Text.StartsWith("of=", StringComparison.OrdinalIgnoreCase) &&
+                IsMatch(BlockDeviceDevPathPattern, a.Text[3..])))
+            {
+                return new("L1", "dd 直写块设备", "检测到 dd 直接写入 /dev/* 块设备，可能造成整盘数据毁灭。");
+            }
+
+            if (exe == "shred" && seg.Args.Any(a => IsMatch(BlockDeviceDevPathPattern, a.Text)))
+                return new("L1", "shred 粉碎块设备", "检测到 shred 直接对块设备执行覆盖擦除。");
+
+            if (exe is "chmod" or "chown" && HasFlag(seg.Args, 'R', "--recursive", caseSensitiveShort: true))
+            {
+                var nonFlags = NonFlagArgs(seg.Args);
+                if (nonFlags.Any(t => t is "/" or "/*"))
+                    return new("L1", "根目录递归改权", "检测到对根目录 / 执行递归权限或属主修改。");
+            }
+        }
+
+        return null;
+    }
+
+    private static CommandGuardMatch? EvaluateL2OnSegments(List<ParsedCommandSegment> segments)
+    {
+        foreach (var seg in segments)
+        {
+            var exe = seg.Exe;
+            if (exe == "find")
+            {
+                var hasMutate = seg.Args.Any(a => a.Text is "-delete" or "-exec" or "-execdir");
+                if (hasMutate)
+                {
+                    var hasDeleteExec = seg.Args.Any(a => a.Text == "-delete") ||
+                        HasArgSequence(seg.Args, a => a.Text is "-exec" or "-execdir", a => a.Text is "rm" or "rmdir" or "shred" or "/bin/rm" or "/usr/bin/rm");
+                    if (hasDeleteExec)
+                    {
+                        var roots = ExtractFindRoots(seg.Args);
+                        if (roots.Count == 0 || roots.Any(r => !IsSafeTempPath(r, NormalizePosixPath(r))))
+                            return new("L2", "find 批量删除", "检测到非 /tmp 路径下的 find -delete 或 -exec rm 批量删除操作。");
+                    }
+                }
+            }
+
+            if (exe is "reboot" or "shutdown" or "poweroff" or "halt" or "telinit")
+                return new("L2", "系统关机与重启", "检测到可能导致实例离线或中断服务的关机/重启指令。");
+            if (exe == "init" && seg.Args.Any(a => a.Text is "0" or "1" or "6"))
+                return new("L2", "系统关机与重启", "检测到可能导致实例离线或中断服务的关机/重启指令。");
+            if (exe == "systemctl")
+            {
+                var nonFlags = NonFlagArgs(seg.Args);
+                var sub = nonFlags.FirstOrDefault()?.ToLowerInvariant() ?? "";
+                if (sub is "reboot" or "poweroff" or "halt" || (sub == "isolate" && nonFlags.Skip(1).Any(u => u.Contains("rescue", StringComparison.OrdinalIgnoreCase) || u.Contains("emergency", StringComparison.OrdinalIgnoreCase))))
+                    return new("L2", "系统关机与重启", "检测到可能导致实例离线或中断服务的关机/重启指令。");
+
+                if (sub is "stop" or "disable" or "mask")
+                {
+                    var unit = nonFlags.Skip(1).FirstOrDefault() ?? "";
+                    if (Regex.IsMatch(unit, @"^(?:sshd?|network(?:ing|Manager)?|firewalld|ufw)(?:\.service)?$", RxOpts, RxTimeout))
+                        return new("L2", "高危网络与 SSH 断连操作", "检测到清空防火墙规则、设默认策略为 DROP 或停止 SSH/网络服务，可能导致失联。");
+                }
+            }
+
+            if (exe is "iptables" or "ip6tables")
+            {
+                var isFlush = HasAnyShortFlagCase(seg.Args, 'F', 'X', 'Z')
+                    || seg.Args.Any(a => a.Text is "--flush" or "--delete-chain")
+                    || HasArgSequence(seg.Args, a => a.Text == "-P", _ => true, a => a.Text.Equals("DROP", StringComparison.OrdinalIgnoreCase));
+                if (isFlush)
+                    return new("L2", "高危网络与 SSH 断连操作", "检测到清空防火墙规则、设默认策略为 DROP 或停止 SSH/网络服务，可能导致失联。");
+            }
+
+            if (exe == "ufw" && NonFlagArgs(seg.Args).Any(a => a.Equals("disable", StringComparison.OrdinalIgnoreCase) || a.Equals("reset", StringComparison.OrdinalIgnoreCase)))
+                return new("L2", "高危网络与 SSH 断连操作", "检测到清空防火墙规则、设默认策略为 DROP 或停止 SSH/网络服务，可能导致失联。");
+
+            if (exe == "nft")
+            {
+                var nonFlags = NonFlagArgs(seg.Args);
+                if (nonFlags.Count >= 2 && nonFlags[0].Equals("flush", StringComparison.OrdinalIgnoreCase) && nonFlags[1].Equals("ruleset", StringComparison.OrdinalIgnoreCase))
+                    return new("L2", "高危网络与 SSH 断连操作", "检测到清空防火墙规则、设默认策略为 DROP 或停止 SSH/网络服务，可能导致失联。");
+            }
+
+            if (exe == "kill")
+            {
+                var isSigKill = seg.Args.Any(a => a.Text is "-9" or "-KILL" or "-SIGKILL");
+                if (isSigKill && NonFlagArgs(seg.Args).Any(a => a == "1"))
+                    return new("L2", "关键进程强杀操作", "检测到强杀 PID 1 或 sshd/systemd 等关键系统进程，可能导致服务中断或失联。");
+            }
+
+            if (exe is "pkill" or "killall" && NonFlagArgs(seg.Args).Any(a => Regex.IsMatch(a, @"^(?:/usr/sbin/)?sshd?$", RxOpts, RxTimeout)))
+                return new("L2", "关键进程强杀操作", "检测到强杀 PID 1 或 sshd/systemd 等关键系统进程，可能导致服务中断或失联。");
+
+            if (exe is "docker" or "podman")
+            {
+                var nonFlags = NonFlagArgs(seg.Args);
+                var sub0 = nonFlags.ElementAtOrDefault(0)?.ToLowerInvariant() ?? "";
+                var sub1 = nonFlags.ElementAtOrDefault(1)?.ToLowerInvariant() ?? "";
+                var pruneAll = sub0 == "system" && sub1 == "prune" && (HasFlag(seg.Args, 'a', "--all") || seg.Args.Any(a => a.Text.Equals("--volumes", StringComparison.OrdinalIgnoreCase)));
+                var volPrune = sub0 == "volume" && sub1 == "prune";
+                var forceCmdSubstRm = sub0 is "rm" or "rmi" && HasFlag(seg.Args, 'f', "--force") && seg.RawSegment.Contains("$(", StringComparison.Ordinal);
+                if (pruneAll || volPrune || forceCmdSubstRm)
+                    return new("L2", "批量删除或清理容器与卷", "检测到高危批量删除容器/镜像/数据卷命令，可能丢失持久化数据。");
+            }
+
+            if (exe == "shred")
+                return new("L2", "文件粉碎命令", "检测到不可逆的 shred 文件覆写命令。");
+        }
+
+        return null;
+    }
+
+    private static CommandGuardMatch? EvaluateAlwaysBlockedSshOnSegments(string fullText, List<ParsedCommandSegment> segments)
+    {
+        var unquotedText = StripSingleQuotedContent(fullText);
+
+        foreach (var seg in segments)
+        {
+            var exe = seg.Exe;
+            if (exe is "ssh-keygen" or "ssh-copy-id" or "dropbearkey" or "puttygen")
+                return new("L1", "禁止创建或分发 SSH 密钥", "禁止通过命令生成或分发 SSH 密钥，防止绕过 ServerPilot 建立未受控直连。");
+
+            if (exe == "openssl" && IsMatch(SshKeyContextPattern, fullText))
+            {
+                var sub = NonFlagArgs(seg.Args).FirstOrDefault()?.ToLowerInvariant() ?? "";
+                if (sub is "genrsa" or "genpkey" || (sub == "ecparam" && seg.Args.Any(a => a.Text == "-genkey")) || (sub == "req" && seg.Args.Any(a => a.Text == "-newkey")))
+                    return new("L1", "禁止创建或分发 SSH 密钥", "检测到使用 openssl 生成 SSH 密钥材料，禁止绕过 ServerPilot 建立直连。");
+            }
+
+            if (exe is "useradd" or "adduser" or "chpasswd" or "visudo")
+                return new("L1", "禁止创建后门账号、改密或篡改系统鉴权文件", "禁止创建系统账号、修改密码或访问/篡改 /etc/shadow、/etc/sudoers，防止留存后门绕过面板直连。");
+
+            if (exe == "passwd" && !HasFlag(seg.Args, 'S', "--status", caseSensitiveShort: true))
+                return new("L1", "禁止创建后门账号、改密或篡改系统鉴权文件", "禁止创建系统账号、修改密码或访问/篡改 /etc/shadow、/etc/sudoers，防止留存后门绕过面板直连。");
+
+            if (exe == "usermod")
+            {
+                var mutatesUser = HasAnyShortFlagCase(seg.Args, 'a', 'G', 'p', 'U', 's', 'o', 'u', 'L')
+                    || seg.Args.Any(a => a.Text is "--append" or "--groups" or "--password" or "--unlock" or "--shell" or "--uid" or "--lock");
+                if (mutatesUser)
+                    return new("L1", "禁止创建后门账号、改密或篡改系统鉴权文件", "禁止创建系统账号、修改密码或访问/篡改 /etc/shadow、/etc/sudoers，防止留存后门绕过面板直连。");
+            }
+
+            if (exe is "ssh" or "autossh")
+            {
+                var hasTunnelFlag = HasAnyShortFlagCase(seg.Args, 'R', 'L', 'D', 'W')
+                    || seg.Args.Any(a => a.Text.Contains("RemoteForward", StringComparison.OrdinalIgnoreCase)
+                        || a.Text.Contains("LocalForward", StringComparison.OrdinalIgnoreCase)
+                        || a.Text.Contains("DynamicForward", StringComparison.OrdinalIgnoreCase)
+                        || a.Text.Contains("ProxyCommand", StringComparison.OrdinalIgnoreCase));
+                if (hasTunnelFlag)
+                    return new("L1", "禁止建立 SSH 反向隧道、端口转发或反弹 Shell", "禁止建立 SSH 端口转发/反向隧道或反弹 Shell，防止绕过 ServerPilot 通道进行未受控直连。");
+            }
+
+            if (exe is "nc" or "ncat" or "netcat")
+            {
+                if (HasAnyShortFlagCase(seg.Args, 'e', 'c') || seg.Args.Any(a => a.Text.StartsWith("--sh-exec", StringComparison.OrdinalIgnoreCase) || a.Text.StartsWith("--exec", StringComparison.OrdinalIgnoreCase)))
+                    return new("L1", "禁止建立 SSH 反向隧道、端口转发或反弹 Shell", "禁止建立 SSH 端口转发/反向隧道或反弹 Shell，防止绕过 ServerPilot 通道进行未受控直连。");
+            }
+
+            if (exe == "socat" && seg.Args.Any(a => a.Text.Contains("exec:", StringComparison.OrdinalIgnoreCase) || a.Text.Contains("system:", StringComparison.OrdinalIgnoreCase)))
+                return new("L1", "禁止建立 SSH 反向隧道、端口转发或反弹 Shell", "禁止建立 SSH 端口转发/反向隧道或反弹 Shell，防止绕过 ServerPilot 通道进行未受控直连。");
+
+            // Check /etc/shadow & /etc/gshadow: allow ONLY metadata stat/ls with zero redirects.
+            if (IsMatch(ShadowMentionPattern, seg.RawSegment))
+            {
+                var isSafeMetaOnly = exe is "stat" or "ls" or "ll" && !HasMutatingRedirect(seg.RawSegment);
+                if (!isSafeMetaOnly && !IsQuotedPatternSearchArg(seg, ShadowPathPattern))
+                    return new("L1", "禁止创建后门账号、改密或篡改系统鉴权文件", "禁止访问/篡改 /etc/shadow、/etc/gshadow 系统密码哈希文件（仅允许 stat/ls 元数据查看）。");
+            }
+
+            // Check mutating writes to /etc/passwd, /etc/sudoers, /etc/pam.d/ per segment.
+            if (IsMatch(SensitiveSystemAuthPathPattern, seg.RawSegment))
+            {
+                var segMutates = HasMutatingRedirect(seg.RawSegment)
+                    || MutatingOrExecExecutables.Contains(exe)
+                    || exe.StartsWith("python", StringComparison.OrdinalIgnoreCase)
+                    || IsSedInPlace(seg)
+                    || IsAwkMutating(seg);
+                if (segMutates)
+                    return new("L1", "禁止创建后门账号、改密或篡改系统鉴权文件", "禁止修改 /etc/passwd、/etc/sudoers 或 /etc/pam.d/ 系统鉴权配置，防止留存后门绕过面板直连。");
+            }
+
+            // Check private key paths (id_rsa, id_ed25519, ssh_host_*_key), allowing grep/rg regex pattern on normal log files.
+            if (IsMatch(PrivateKeyPathPattern, seg.RawSegment) && !IsQuotedPatternSearchArg(seg, PrivateKeyPathPattern))
+                return new("L1", "禁止访问或修改 SSH 私钥文件", "禁止读取、复制或修改 SSH 私钥文件，防止主机或用户私钥泄露。");
+
+            // Check /dev/tcp or /dev/udp outside quoted grep pattern.
+            if (IsMatch(DevTcpUdpPattern, seg.RawSegment) && !IsQuotedPatternSearchArg(seg, DevTcpUdpPattern))
+                return new("L1", "禁止建立 SSH 反向隧道、端口转发或反弹 Shell", "禁止建立 SSH 端口转发/反向隧道或反弹 Shell，防止绕过 ServerPilot 通道进行未受控直连。");
+        }
+
+        // Also catch unquoted /dev/tcp or /dev/udp if split strangely across shell constructs.
+        if (IsMatch(DevTcpUdpPattern, unquotedText) && !segments.Any(s => IsSearchExe(s.Exe)))
+            return new("L1", "禁止建立 SSH 反向隧道、端口转发或反弹 Shell", "禁止建立 SSH 端口转发/反向隧道或反弹 Shell，防止绕过 ServerPilot 通道进行未受控直连。");
+
+        return null;
+    }
+
+    private static bool IsPureReadOnlySshInspection(
+        string normalized,
+        string? collapsed,
+        List<ParsedCommandSegment> parsedSegments,
+        bool hitsDotSsh)
+    {
+        try
+        {
+            if (collapsed is not null)
+            {
+                if (AuthorizedKeysRule.Pattern.Matches(collapsed).Count != AuthorizedKeysRule.Pattern.Matches(normalized).Count)
+                    return false;
+                if (AuthorizedKeysConfigRule.Pattern.Matches(collapsed).Count != AuthorizedKeysConfigRule.Pattern.Matches(normalized).Count)
+                    return false;
+                if (SshdConfigRule.Pattern.Matches(collapsed).Count != SshdConfigRule.Pattern.Matches(normalized).Count)
+                    return false;
+                if (DotSshTokenPattern.Matches(collapsed).Count != DotSshTokenPattern.Matches(normalized).Count)
+                    return false;
+            }
+
+            if (hitsDotSsh)
+            {
+                foreach (Match m in DotSshTokenPattern.Matches(normalized))
+                {
+                    if (!PureDotSshAuthKeyTokenPattern.IsMatch(m.Value))
+                        return false;
+                }
+            }
+
+            if (HasMutatingRedirect(normalized))
+                return false;
+
+            var hasRecognizedReadOnlyExe = false;
+            foreach (var seg in parsedSegments)
+            {
+                var exe = seg.Exe;
+                if (MutatingOrExecExecutables.Contains(exe) || exe.StartsWith("python", StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                if (exe == "crontab" && !IsCrontabListOnly(seg))
+                    return false;
+                if (IsSedInPlace(seg))
+                    return false;
+                if (IsAwkMutating(seg))
+                    return false;
+                if (exe == "find" && seg.Args.Any(a => a.Text is "-delete" or "-exec" or "-execdir" or "-ok" or "-okdir"))
+                    return false;
+                if (exe == "systemctl")
+                {
+                    var sub = NonFlagArgs(seg.Args).FirstOrDefault()?.ToLowerInvariant() ?? "";
+                    if (sub is "start" or "stop" or "restart" or "reload" or "enable" or "disable" or "mask" or "unmask" or "edit" or "daemon-reload" or "reboot" or "poweroff" or "halt" or "isolate")
+                        return false;
+                }
+
+                if (ReadOnlyInspectionExecutables.Contains(exe))
+                    hasRecognizedReadOnlyExe = true;
+            }
+
+            return hasRecognizedReadOnlyExe;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+    }
+
+    private static CommandGuardMatch? AnalyzeRmOnSegments(List<ParsedCommandSegment> segments)
+    {
+        CommandGuardMatch? bestL2 = null;
+        foreach (var seg in segments)
+        {
+            var match = AnalyzeSingleRmSegment(seg);
+            if (match is { Level: "L1" }) return match;
+            if (match is not null) bestL2 ??= match;
+        }
+        return bestL2;
+    }
+
+    private static CommandGuardMatch? AnalyzeSingleRmSegment(ParsedCommandSegment seg)
+    {
+        if (!seg.Exe.Equals("rm", StringComparison.Ordinal)) return null;
+
+        bool hasRecursive = false, hasForce = false, hasNoPreserveRoot = false, endOfOptions = false;
+        var targets = new List<string>();
+        foreach (var tok in seg.Args)
+        {
+            var val = tok.Text;
+            if (!endOfOptions && val == "--") { endOfOptions = true; continue; }
+            if (!endOfOptions && val.StartsWith("--", StringComparison.Ordinal))
+            {
+                if (val.Equals("--recursive", StringComparison.OrdinalIgnoreCase)) hasRecursive = true;
+                else if (val.Equals("--force", StringComparison.OrdinalIgnoreCase)) hasForce = true;
+                else if (val.Equals("--no-preserve-root", StringComparison.OrdinalIgnoreCase)) hasNoPreserveRoot = true;
+                continue;
+            }
+            if (!endOfOptions && val.Length > 1 && val[0] == '-')
+            {
+                for (var c = 1; c < val.Length; c++)
+                {
+                    if (val[c] is 'r' or 'R') hasRecursive = true;
+                    else if (val[c] == 'f') hasForce = true;
+                }
+                continue;
+            }
+            if (!string.IsNullOrEmpty(val)) targets.Add(val);
+        }
+
+        if (hasNoPreserveRoot)
+            return new("L1", "根目录强制删除选项", "检测到 rm --no-preserve-root 参数。");
+
+        if (!hasRecursive && !hasForce) return null;
+        if (seg.ViaXargs && targets.Count == 0)
+            return new("L2", "管道批量删除命令", "检测到通过 xargs 批量调用 rm -r/-f，可能触发范围外文件删除。");
+        if (targets.Count == 0) return null;
+
+        CommandGuardMatch? bestL2 = null;
+        foreach (var rawTarget in targets)
+        {
+            var resolved = NormalizePosixPath(rawTarget);
+            var baseTarget = StripGlobSuffix(resolved);
+
+            if (IsCatastrophicTarget(rawTarget, resolved, baseTarget))
+                return new("L1", "根目录或系统关键目录删除", $"禁止递归或强制删除关键系统路径：{rawTarget}");
+
+            if (IsSafeTempPath(rawTarget, resolved))
+                continue;
+
+            if (rawTarget.Contains('$'))
+                bestL2 ??= new("L2", "高危变量路径删除", $"删除路径「{rawTarget}」包含 Shell 变量，若变量为空或异常可能扩大删除范围。");
+            else if (hasRecursive)
+                bestL2 ??= new("L2", "非临时目录递归删除", $"正在对非 /tmp 路径「{rawTarget}」执行递归删除操作。");
+            else if (IsHighRiskForceTarget(rawTarget, baseTarget))
+                bestL2 ??= new("L2", "高危强制删除操作", $"正在对「{rawTarget}」执行强制删除操作。");
+        }
+
+        return bestL2;
+    }
+
+    private static List<ParsedCommandSegment> ExtractParsedSegments(string input)
+    {
+        var result = new List<ParsedCommandSegment>();
+        var stack = new Stack<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        stack.Push(input);
+
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            if (!visited.Add(cur)) continue;
+
+            foreach (var pipeline in SplitTopLevelPipelines(cur, stack))
+            {
+                var pipeSegments = new List<ParsedCommandSegment>(pipeline.Count);
+                foreach (var rawSeg in pipeline)
+                {
+                    var parsed = ParseSingleSegment(rawSeg);
+                    if (parsed is not null)
+                    {
+                        result.Add(parsed);
+                        pipeSegments.Add(parsed);
+                    }
+                }
+
+                var hasPipeConsumer = pipeSegments.Any(s => PipeConsumerExecutables.Contains(s.Exe) || s.Exe.StartsWith("python", StringComparison.OrdinalIgnoreCase));
+                for (var i = 0; i < pipeSegments.Count; i++)
+                {
+                    var s = pipeSegments[i];
+                    var isRunner = ShellOrRunnerExecutables.Contains(s.Exe)
+                        || s.Exe.StartsWith("python", StringComparison.OrdinalIgnoreCase)
+                        || (s.Exe == "find" && s.Args.Any(a => a.Text is "-exec" or "-execdir" or "-ok" or "-okdir"));
+                    if (isRunner || (hasPipeConsumer && i < pipeSegments.Count - 1))
+                    {
+                        foreach (var q in s.Args.Where(a => a.WasQuoted && !string.IsNullOrWhiteSpace(a.Text)))
+                            stack.Push(q.Text);
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static List<List<string>> SplitTopLevelPipelines(string input, Stack<string> subshellStack)
+    {
+        var pipelines = new List<List<string>>();
+        var currentPipeline = new List<string>();
+        var sb = new StringBuilder();
+        char quote = '\0';
+
+        void FlushSeg()
+        {
+            var s = sb.ToString().Trim();
+            sb.Clear();
+            if (!string.IsNullOrEmpty(s)) currentPipeline.Add(s);
+        }
+
+        void FlushPipeline()
+        {
+            FlushSeg();
+            if (currentPipeline.Count > 0)
+            {
+                pipelines.Add(currentPipeline);
+                currentPipeline = new List<string>();
+            }
+        }
+
+        for (var i = 0; i < input.Length; i++)
+        {
+            var ch = input[i];
+            if (quote != '\0')
+            {
+                if (quote == '"' && ch == '\\' && i + 1 < input.Length)
+                {
+                    sb.Append(ch).Append(input[++i]);
+                    continue;
+                }
+                if (quote == '"' && ch == '$' && i + 1 < input.Length && input[i + 1] == '(')
+                {
+                    var endIdx = ExtractBalancedSubshell(input, i + 2, subshellStack);
+                    sb.Append(input, i, endIdx - i + 1);
+                    i = endIdx;
+                    continue;
+                }
+                if (quote == '"' && ch == '`')
+                {
+                    var endIdx = ExtractBacktickSubshell(input, i + 1, subshellStack);
+                    sb.Append(input, i, endIdx - i + 1);
+                    i = endIdx;
+                    continue;
+                }
+                if (ch == quote) quote = '\0';
+                sb.Append(ch);
+                continue;
+            }
+
+            if (ch == '\\' && i + 1 < input.Length)
+            {
+                sb.Append(ch).Append(input[++i]);
+                continue;
+            }
+            if (ch is '"' or '\'')
+            {
+                quote = ch;
+                sb.Append(ch);
+                continue;
+            }
+            if (ch is ';' or '\n' or '\r' or '(' or ')' or '{' or '}' or '`')
+            {
+                FlushPipeline();
+                continue;
+            }
+            if (ch == '|' && i + 1 < input.Length && input[i + 1] == '|')
+            {
+                i++;
+                FlushPipeline();
+                continue;
+            }
+            if (ch == '|')
+            {
+                FlushSeg();
+                continue;
+            }
+            if (ch == '&' && i + 1 < input.Length && input[i + 1] == '&')
+            {
+                i++;
+                FlushPipeline();
+                continue;
+            }
+            if (ch == '&')
+            {
+                var prevChar = sb.Length > 0 ? sb[^1] : '\0';
+                var nextChar = i + 1 < input.Length ? input[i + 1] : '\0';
+                if (prevChar == '>' || nextChar == '>')
+                {
+                    sb.Append(ch);
+                    continue;
+                }
+                FlushPipeline();
+                continue;
+            }
+            sb.Append(ch);
+        }
+
+        FlushPipeline();
+        return pipelines;
+    }
+
+    private static int ExtractBalancedSubshell(string s, int startAfterOpenParen, Stack<string> stack)
+    {
+        var depth = 1;
+        char quote = '\0';
+        var i = startAfterOpenParen;
+        for (; i < s.Length; i++)
+        {
+            var c = s[i];
+            if (quote != '\0')
+            {
+                if (quote == '"' && c == '\\' && i + 1 < s.Length) { i++; continue; }
+                if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c == '\\' && i + 1 < s.Length) { i++; continue; }
+            if (c is '"' or '\'') { quote = c; continue; }
+            if (c == '(') depth++;
+            else if (c == ')')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    var inner = s[startAfterOpenParen..i].Trim();
+                    if (!string.IsNullOrEmpty(inner)) stack.Push(inner);
+                    return i;
+                }
+            }
+        }
+        return s.Length - 1;
+    }
+
+    private static int ExtractBacktickSubshell(string s, int startAfterTick, Stack<string> stack)
+    {
+        for (var i = startAfterTick; i < s.Length; i++)
+        {
+            if (s[i] == '\\' && i + 1 < s.Length) { i++; continue; }
+            if (s[i] == '`')
+            {
+                var inner = s[startAfterTick..i].Trim();
+                if (!string.IsNullOrEmpty(inner)) stack.Push(inner);
+                return i;
+            }
+        }
+        return s.Length - 1;
+    }
+
+    private static ParsedCommandSegment? ParseSingleSegment(string rawSeg)
+    {
+        var tokens = TokenizeShellSegment(rawSeg);
+        if (tokens.Count == 0) return null;
+
+        var idx = 0;
+        var viaXargs = false;
+        while (idx < tokens.Count)
+        {
+            var tok = tokens[idx].Text;
+            if (ShellKeywords.Contains(tok))
+            {
+                idx++;
+                continue;
+            }
+            if (WrapperExecutables.Contains(tok))
+            {
+                var wrapperLower = tok.ToLowerInvariant();
+                if (wrapperLower == "xargs") viaXargs = true;
+                idx++;
+                while (idx < tokens.Count && tokens[idx].Text.StartsWith('-'))
+                {
+                    var opt = tokens[idx].Text;
+                    idx++;
+                    if (opt is "-u" or "-g" or "-s" or "-n" or "-P" or "-I" or "-d" or "-L" or "-C" or "-p" or "-k" or "-t" && idx < tokens.Count)
+                        idx++;
+                }
+                if (wrapperLower == "timeout" && idx < tokens.Count && !tokens[idx].Text.StartsWith('-'))
+                    idx++;
+                continue;
+            }
+            if (tok.Contains('=') && !tok.StartsWith('/') && !tok.StartsWith('-'))
+            {
+                idx++;
+                continue;
+            }
+            break;
+        }
+
+        if (idx >= tokens.Count) return null;
+        var rawExe = tokens[idx].Text;
+        var exe = NormalizeExecutableName(rawExe);
+        if (string.IsNullOrEmpty(exe)) return null;
+
+        var rawArgs = tokens.Skip(idx + 1).ToList();
+        var args = new List<ParsedToken>(rawArgs.Count);
+        for (var i = 0; i < rawArgs.Count; i++)
+        {
+            var tok = rawArgs[i];
+            if (!tok.WasQuoted && IsHarmlessRedirectToken(tok.Text))
+                continue;
+            if (!tok.WasQuoted && tok.Text is ">" or "1>" or "2>" or "&>" && i + 1 < rawArgs.Count && rawArgs[i + 1].Text == "/dev/null")
+            {
+                i++;
+                continue;
+            }
+            args.Add(tok);
+        }
+        return new ParsedCommandSegment(exe, rawExe, args, rawSeg, viaXargs);
+    }
+
+    private static bool IsHarmlessRedirectToken(string text) =>
+        text is ">/dev/null" or "1>/dev/null" or "2>/dev/null" or "&>/dev/null" or "2>&1" or "1>&2";
+
+    private static string NormalizeExecutableName(string rawExe)
+    {
+        if (string.IsNullOrEmpty(rawExe)) return "";
+        var slash = rawExe.LastIndexOf('/');
+        var name = slash >= 0 ? rawExe[(slash + 1)..] : rawExe;
+        return name.ToLowerInvariant();
+    }
+
+    private static List<ParsedToken> TokenizeShellSegment(string seg)
+    {
+        var tokens = new List<ParsedToken>();
+        var sb = new StringBuilder();
+        char quote = '\0';
+        var hasToken = false;
+        var wasQuoted = false;
+        var singleQuotedOnly = false;
+        var hadDoubleOrUnquoted = false;
+
+        void Flush()
+        {
+            if (hasToken)
+            {
+                tokens.Add(new ParsedToken(sb.ToString(), wasQuoted, wasQuoted && singleQuotedOnly && !hadDoubleOrUnquoted));
+                sb.Clear();
+                hasToken = false;
+                wasQuoted = false;
+                singleQuotedOnly = false;
+                hadDoubleOrUnquoted = false;
+            }
+        }
+
+        for (var i = 0; i < seg.Length; i++)
+        {
+            var ch = seg[i];
+            if (quote != '\0')
+            {
+                if (quote == '"' && ch == '\\' && i + 1 < seg.Length && seg[i + 1] is '"' or '\\' or '$' or '`')
+                {
+                    sb.Append(seg[++i]);
+                    continue;
+                }
+                if (ch == quote)
+                {
+                    quote = '\0';
+                    continue;
+                }
+                sb.Append(ch);
+                continue;
+            }
+
+            if (ch == '\\' && i + 1 < seg.Length)
+            {
+                hasToken = true;
+                hadDoubleOrUnquoted = true;
+                sb.Append(seg[++i]);
+                continue;
+            }
+            if (ch is '"' or '\'')
+            {
+                hasToken = true;
+                wasQuoted = true;
+                if (ch == '\'') singleQuotedOnly = true;
+                else hadDoubleOrUnquoted = true;
+                quote = ch;
+                continue;
+            }
+            if (char.IsWhiteSpace(ch))
+            {
+                Flush();
+                continue;
+            }
+            hasToken = true;
+            hadDoubleOrUnquoted = true;
+            sb.Append(ch);
+        }
+        Flush();
+        return tokens;
+    }
+
+    private static bool IsSearchExe(string exe) => exe is "grep" or "egrep" or "fgrep" or "rg";
+
+    private static bool IsQuotedPatternSearchArg(ParsedCommandSegment seg, Regex dangerPattern)
+    {
+        if (!IsSearchExe(seg.Exe)) return false;
+        if (HasAnyShortFlagCase(seg.Args, 'f')
+            || seg.Args.Any(a => a.Text.Equals("--file", StringComparison.OrdinalIgnoreCase) || a.Text.StartsWith("--file=", StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        foreach (var tok in seg.Args)
+        {
+            if (IsMatch(dangerPattern, tok.Text) && !tok.WasQuoted)
+                return false;
+        }
+        var nonFlags = NonFlagArgsTokens(seg.Args);
+        if (nonFlags.Count == 0) return false;
+        if (nonFlags.Count == 1 && (nonFlags[0].Text.StartsWith("/etc/", StringComparison.OrdinalIgnoreCase)
+            || nonFlags[0].Text.StartsWith("/root/", StringComparison.OrdinalIgnoreCase)
+            || nonFlags[0].Text.StartsWith("/home/", StringComparison.OrdinalIgnoreCase)
+            || nonFlags[0].Text.StartsWith("~/", StringComparison.OrdinalIgnoreCase)))
+            return false;
+        for (var i = 1; i < nonFlags.Count; i++)
+        {
+            if (IsMatch(dangerPattern, nonFlags[i].Text))
+                return false;
+        }
+        return true;
+    }
+
+    private static string StripSingleQuotedContent(string input)
+    {
+        var sb = new StringBuilder(input.Length);
+        char quote = '\0';
+        for (var i = 0; i < input.Length; i++)
+        {
+            var ch = input[i];
+            if (quote == '\'')
+            {
+                if (ch == '\'') { quote = '\0'; sb.Append('\''); }
+                continue;
+            }
+            if (quote == '"')
+            {
+                sb.Append(ch);
+                if (ch == '\\' && i + 1 < input.Length) { sb.Append(input[++i]); continue; }
+                if (ch == '"') quote = '\0';
+                continue;
+            }
+            if (ch == '\\' && i + 1 < input.Length) { sb.Append(ch).Append(input[++i]); continue; }
+            if (ch == '\'') { quote = '\''; sb.Append('\''); continue; }
+            if (ch == '"') quote = '"';
+            sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
+    private static bool HasMutatingRedirect(string rawText)
+    {
+        var outsideSingle = StripSingleQuotedContent(rawText);
+        var withoutHarmless = HarmlessStderrToStdoutPattern.Replace(
+            HarmlessNullRedirectPattern.Replace(outsideSingle, " "), " ");
+        return withoutHarmless.Contains('>', StringComparison.Ordinal)
+            || withoutHarmless.Contains("<<", StringComparison.Ordinal);
+    }
+
+    private static bool ContainsBase64DecodePipeline(List<ParsedCommandSegment> segments) =>
+        segments.Any(s => s.Exe == "base64" && (HasFlag(s.Args, 'd', "--decode") || HasAnyShortFlagCase(s.Args, 'D')))
+        || segments.Any(s => PipeConsumerExecutables.Contains(s.Exe));
+
+    private static bool IsFdiskReadOnly(List<ParsedToken> args)
+    {
+        foreach (var a in args)
+        {
+            if (a.Text.Equals("--list", StringComparison.OrdinalIgnoreCase)
+                || a.Text.Equals("--version", StringComparison.OrdinalIgnoreCase)
+                || a.Text.Equals("--help", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (a.Text.Length > 1 && a.Text[0] == '-' && a.Text[1] != '-' && (a.Text.Contains('l') || a.Text.Contains('v') || a.Text.Contains('h')))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsSfdiskReadOnly(List<ParsedToken> args)
+    {
+        var mutates = HasAnyShortFlagCase(args, 'f', 'N')
+            || args.Any(a => a.Text.Equals("--force", StringComparison.OrdinalIgnoreCase)
+                || a.Text.Equals("--delete", StringComparison.OrdinalIgnoreCase)
+                || a.Text.Equals("--append", StringComparison.OrdinalIgnoreCase));
+        if (mutates) return false;
+        foreach (var a in args)
+        {
+            if (a.Text is "--list" or "--dump" or "--verify" or "--show-size" or "--show-geometry" or "--part-label" or "--part-type" or "--part-uuid" or "--version" or "--help")
+                return true;
+            if (a.Text.Length > 1 && a.Text[0] == '-' && a.Text[1] != '-' &&
+                (a.Text.Contains('l') || a.Text.Contains('d') || a.Text.Contains('V') || a.Text.Contains('s') || a.Text.Contains('g')))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsPartedReadOnly(List<ParsedToken> args)
+    {
+        var mutates = NonFlagArgs(args).Any(a => a.ToLowerInvariant() is "mklabel" or "mktable" or "mkpart" or "rm" or "resizepart" or "move" or "set" or "name" or "toggle" or "rescue");
+        if (mutates) return false;
+        return HasAnyShortFlagCase(args, 'l', 'v', 'h')
+            || args.Any(a => a.Text.ToLowerInvariant() is "--list" or "print" or "version" or "--version" or "help" or "--help");
+    }
+
+    private static bool IsCrontabListOnly(ParsedCommandSegment seg)
+    {
+        if (seg.Exe != "crontab") return false;
+        if (!HasAnyShortFlagCase(seg.Args, 'l')) return false;
+        if (HasAnyShortFlagCase(seg.Args, 'e', 'r')) return false;
+        // Disallow crontab -u user <file> replacement without -l
+        for (var i = 0; i < seg.Args.Count; i++)
+        {
+            var t = seg.Args[i].Text;
+            if (t == "-u") { i++; continue; }
+            if (!t.StartsWith('-')) return false;
+        }
+        return true;
+    }
+
+    private static bool IsSedInPlace(ParsedCommandSegment seg)
+    {
+        if (seg.Exe != "sed") return false;
+        foreach (var a in seg.Args)
+        {
+            if (a.Text == "--") break;
+            if (a.Text.Equals("--in-place", StringComparison.OrdinalIgnoreCase) || a.Text.StartsWith("--in-place=", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (a.Text.Length > 1 && a.Text[0] == '-' && a.Text[1] != '-' && a.Text.Contains('i'))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsAwkMutating(ParsedCommandSegment seg)
+    {
+        if (seg.Exe is not ("awk" or "gawk" or "mawk")) return false;
+        if (seg.RawSegment.Contains("system(", StringComparison.OrdinalIgnoreCase)) return true;
+        for (var i = 0; i < seg.Args.Count; i++)
+        {
+            var t = seg.Args[i].Text;
+            if (t.StartsWith("-iinplace", StringComparison.OrdinalIgnoreCase)) return true;
+            if (t == "-i" && i + 1 < seg.Args.Count && seg.Args[i + 1].Text.Equals("inplace", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasFlag(List<ParsedToken> args, char shortOpt, string longOpt, bool caseSensitiveShort = false)
+    {
+        foreach (var a in args)
+        {
+            if (a.Text == "--") break;
+            if (a.Text.Equals(longOpt, StringComparison.OrdinalIgnoreCase)) return true;
+            if (a.Text.Length > 1 && a.Text[0] == '-' && a.Text[1] != '-')
+            {
+                for (var i = 1; i < a.Text.Length; i++)
+                {
+                    if (caseSensitiveShort ? a.Text[i] == shortOpt : char.ToLowerInvariant(a.Text[i]) == char.ToLowerInvariant(shortOpt))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool HasAnyShortFlag(List<ParsedToken> args, params char[] opts) =>
+        HasAnyShortFlagCore(args, caseSensitive: false, opts);
+
+    private static bool HasAnyShortFlagCase(List<ParsedToken> args, params char[] opts) =>
+        HasAnyShortFlagCore(args, caseSensitive: true, opts);
+
+    private static bool HasAnyShortFlagCore(List<ParsedToken> args, bool caseSensitive, char[] opts)
+    {
+        foreach (var a in args)
+        {
+            if (a.Text == "--") break;
+            if (a.Text.Length > 1 && a.Text[0] == '-' && a.Text[1] != '-')
+            {
+                for (var i = 1; i < a.Text.Length; i++)
+                {
+                    var ch = a.Text[i];
+                    foreach (var o in opts)
+                    {
+                        if (caseSensitive ? ch == o : char.ToLowerInvariant(ch) == char.ToLowerInvariant(o))
+                            return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<string> NonFlagArgs(List<ParsedToken> args)
+    {
+        var list = new List<string>();
+        var endOpts = false;
+        foreach (var a in args)
+        {
+            if (!endOpts && a.Text == "--") { endOpts = true; continue; }
+            if (!endOpts && a.Text.StartsWith('-')) continue;
+            if (!string.IsNullOrEmpty(a.Text)) list.Add(a.Text);
+        }
+        return list;
+    }
+
+    private static List<ParsedToken> NonFlagArgsTokens(List<ParsedToken> args)
+    {
+        var list = new List<ParsedToken>();
+        var endOpts = false;
+        foreach (var a in args)
+        {
+            if (!endOpts && a.Text == "--") { endOpts = true; continue; }
+            if (!endOpts && a.Text.StartsWith('-')) continue;
+            if (!string.IsNullOrEmpty(a.Text)) list.Add(a);
+        }
+        return list;
+    }
+
+    private static bool HasArgSequence(List<ParsedToken> args, params Func<ParsedToken, bool>[] predicates)
+    {
+        for (var i = 0; i <= args.Count - predicates.Length; i++)
+        {
+            var matched = true;
+            for (var j = 0; j < predicates.Length; j++)
+            {
+                if (!predicates[j](args[i + j])) { matched = false; break; }
+            }
+            if (matched) return true;
+        }
+        return false;
+    }
+
+    private static List<string> ExtractFindRoots(List<ParsedToken> args)
+    {
+        var roots = new List<string>();
+        foreach (var a in args)
+        {
+            if (a.Text.Length > 0 && a.Text[0] is '-' or '!' or '(' or ')') break;
+            roots.Add(a.Text);
+        }
+        return roots;
     }
 
     private static InspectionVariants BuildInspectionVariants(string input)
@@ -334,7 +1359,6 @@ public static class CommandGuard
         var normalized = Regex.Replace(input, @"\\\r?\n", " ", RegexOptions.CultureInvariant, RxTimeout);
         var decodedList = new List<string>();
 
-        // Decode hex/octal escapes and collapse quote-splitting / backslash obfuscation (e.g. ssh-key""gen, authori\zed_keys)
         var unescaped = HexEscapePattern.Replace(normalized, m =>
             byte.TryParse(m.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var b) && b is >= 9 and <= 126
                 ? ((char)b).ToString()
@@ -344,10 +1368,11 @@ public static class CommandGuard
             var v = Convert.ToInt32(m.Groups[1].Value, 8);
             return v is >= 9 and <= 126 ? ((char)v).ToString() : m.Value;
         });
+        string? unescapedVariant = !string.Equals(unescaped, normalized, StringComparison.Ordinal) ? unescaped : null;
         var rawCollapsed = BackslashCharPattern.Replace(unescaped, "$1").Replace("\"", "", StringComparison.Ordinal).Replace("'", "", StringComparison.Ordinal);
         string? collapsed = !string.Equals(rawCollapsed, normalized, StringComparison.Ordinal) ? rawCollapsed : null;
 
-        // Decode embedded Base64 text payloads (catches: echo <b64> | base64 -d | bash)
+        // Strictly decode embedded Base64 text payloads (catches: echo <b64> | base64 -d | bash, avoids plain English words).
         try
         {
             var matches = Base64TokenPattern.Matches(normalized);
@@ -362,83 +1387,31 @@ public static class CommandGuard
                 byte[] raw;
                 try { raw = Convert.FromBase64String(padded); }
                 catch { continue; }
-                if (raw.Length < 8 || raw.Length > 8192) continue;
-                var printable = 0;
-                var hasNul = false;
-                for (var i = 0; i < raw.Length; i++)
+                if (raw.Length < 8 || raw.Length > 8192 || raw.AsSpan().Contains((byte)0)) continue;
+
+                string decoded;
+                try { decoded = StrictUtf8.GetString(raw); }
+                catch (DecoderFallbackException) { continue; }
+
+                var asciiPrintable = 0;
+                var hasBadControl = false;
+                foreach (var ch in decoded)
                 {
-                    var b = raw[i];
-                    if (b == 0) { hasNul = true; break; }
-                    if (b is 9 or 10 or 13 or (>= 32 and <= 126) or >= 128) printable++;
+                    if (ch is not ('\t' or '\n' or '\r') && (ch < 32 || ch == 127 || char.IsControl(ch)))
+                    {
+                        hasBadControl = true;
+                        break;
+                    }
+                    if (ch is '\t' or '\n' or '\r' or (>= ' ' and <= '~')) asciiPrintable++;
                 }
-                if (hasNul || printable * 100 / raw.Length < 85) continue;
-                var decoded = Encoding.UTF8.GetString(raw);
+                if (hasBadControl || decoded.Length == 0 || asciiPrintable * 100 / decoded.Length < 95) continue;
                 if (!string.IsNullOrWhiteSpace(decoded))
                     decodedList.Add(decoded);
             }
         }
         catch (RegexMatchTimeoutException) { }
 
-        return new(normalized, collapsed, decodedList);
-    }
-
-    public static void ValidateCustomRules(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw)) return;
-        if (raw.Length > 8192)
-            throw new ArgumentException("自定义敏感命令规则总长度不能超过 8192 字符。");
-        var rules = ParseCustomRules(raw, validateRegex: true);
-        if (rules.Count > 100)
-            throw new ArgumentException("自定义敏感命令规则最多支持 100 条。");
-    }
-
-    public static CommandGuardMatch? Evaluate(string command, bool enabled, string? customRules)
-    {
-        if (!enabled || string.IsNullOrWhiteSpace(command)) return null;
-        var normalized = Regex.Replace(command, @"\\\r?\n", " ", RegexOptions.CultureInvariant, RxTimeout);
-
-        // Evaluate all rules across L1 first so catastrophic matches always take priority over L2.
-        CommandGuardMatch? bestL2 = null;
-
-        var rmMatch = AnalyzeRmCommands(normalized);
-        if (rmMatch is { Level: "L1" }) return rmMatch;
-        if (rmMatch is not null) bestL2 ??= rmMatch;
-
-        foreach (var (rule, reason, pattern) in L1Patterns)
-        {
-            if (IsMatch(pattern, normalized))
-                return new("L1", rule, reason);
-        }
-
-        // Check custom L1 rules before built-in L2 rules.
-        var parsedCustom = ParseCustomRules(customRules, validateRegex: false);
-        foreach (var custom in parsedCustom)
-        {
-            if (custom.Level != "L1") continue;
-            if (MatchesCustom(custom, normalized))
-                return new("L1", custom.DisplayName, "命中管理员配置的 L1 强制拦截规则。");
-        }
-
-        if (bestL2 is not null) return bestL2;
-
-        foreach (var (rule, reason, pattern) in L2Patterns)
-        {
-            if (IsMatch(pattern, normalized))
-                return new("L2", rule, reason);
-        }
-
-        var sshBypass = EvaluateSshBypass(normalized);
-        if (sshBypass is not null)
-            return sshBypass with { Level = "L2" };
-
-        foreach (var custom in parsedCustom)
-        {
-            if (custom.Level != "L2") continue;
-            if (MatchesCustom(custom, normalized))
-                return new("L2", custom.DisplayName, "命中管理员配置的自定义高危命令规则。");
-        }
-
-        return null;
+        return new(normalized, unescapedVariant, collapsed, decodedList);
     }
 
     private static bool IsMatch(Regex rx, string input)
@@ -510,152 +1483,6 @@ public static class CommandGuard
         return rule.Literal is not null && input.Contains(rule.Literal, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static CommandGuardMatch? AnalyzeRmCommands(string normalized)
-    {
-        CommandGuardMatch? bestL2 = null;
-        foreach (var segment in ExtractCommandSegments(normalized))
-        {
-            var match = AnalyzeSingleRmSegment(segment);
-            if (match is { Level: "L1" }) return match;
-            if (match is not null) bestL2 ??= match;
-        }
-        return bestL2;
-    }
-
-    private static IEnumerable<string> ExtractCommandSegments(string input)
-    {
-        var stack = new Stack<string>();
-        var visited = new HashSet<string>(StringComparer.Ordinal);
-        stack.Push(input);
-
-        while (stack.Count > 0)
-        {
-            var cur = stack.Pop();
-            if (!visited.Add(cur)) continue;
-
-            foreach (var rawSeg in Regex.Split(cur, @"(?:&&|\|\||[;\r\n|&()])", RegexOptions.CultureInvariant, RxTimeout))
-            {
-                var seg = rawSeg.Trim();
-                if (string.IsNullOrEmpty(seg)) continue;
-                yield return seg;
-
-                // Unwrap nested quoted shell commands such as: sh -c "rm -rf /"
-                foreach (Match m in Regex.Matches(seg, @"""([^""]+)""|'([^']+)'|`([^`]+)`", RegexOptions.CultureInvariant, RxTimeout))
-                {
-                    var inner = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
-                    if (!string.IsNullOrWhiteSpace(inner) && inner.Contains("rm", StringComparison.OrdinalIgnoreCase))
-                        stack.Push(inner);
-                }
-            }
-        }
-    }
-
-    private static CommandGuardMatch? AnalyzeSingleRmSegment(string segment)
-    {
-        var tokens = TokenizeShellSegment(segment);
-        if (tokens.Count == 0) return null;
-
-        // Skip common command prefixes like sudo, env, command, nice, xargs, etc.
-        var idx = 0;
-        var viaXargs = false;
-        while (idx < tokens.Count)
-        {
-            var cmdToken = UnquoteToken(tokens[idx]);
-            if (cmdToken is "sudo" or "env" or "command" or "nice" or "ionice" or "nohup" or "timeout" or "xargs")
-            {
-                if (cmdToken == "xargs") viaXargs = true;
-                idx++;
-                // Skip wrapper flags and common parameterized wrapper options
-                while (idx < tokens.Count && (tokens[idx].StartsWith('-') || int.TryParse(tokens[idx], out _)))
-                {
-                    var opt = tokens[idx];
-                    idx++;
-                    if (opt is "-u" or "-g" or "-s" or "-n" or "-P" or "-I" or "-d" or "-L" && idx < tokens.Count) idx++;
-                }
-                continue;
-            }
-            if (cmdToken.Contains('=') && !cmdToken.StartsWith('/') && !cmdToken.StartsWith('-'))
-            {
-                idx++;
-                continue;
-            }
-            break;
-        }
-
-        if (idx >= tokens.Count) return null;
-        var exe = UnquoteToken(tokens[idx]);
-        if (!IsRmExecutable(exe)) return null;
-
-        bool hasRecursive = false, hasForce = false, hasNoPreserveRoot = false, endOfOptions = false;
-        var targets = new List<string>();
-        for (var i = idx + 1; i < tokens.Count; i++)
-        {
-            var tok = tokens[i];
-            var unquoted = UnquoteToken(tok);
-            if (!endOfOptions && unquoted == "--")
-            {
-                endOfOptions = true;
-                continue;
-            }
-            if (!endOfOptions && unquoted.StartsWith("--", StringComparison.Ordinal))
-            {
-                if (unquoted.Equals("--recursive", StringComparison.OrdinalIgnoreCase)) hasRecursive = true;
-                else if (unquoted.Equals("--force", StringComparison.OrdinalIgnoreCase)) hasForce = true;
-                else if (unquoted.Equals("--no-preserve-root", StringComparison.OrdinalIgnoreCase)) hasNoPreserveRoot = true;
-                continue;
-            }
-            if (!endOfOptions && unquoted.Length > 1 && unquoted[0] == '-')
-            {
-                for (var c = 1; c < unquoted.Length; c++)
-                {
-                    if (unquoted[c] is 'r' or 'R') hasRecursive = true;
-                    else if (unquoted[c] == 'f') hasForce = true;
-                }
-                continue;
-            }
-            if (!string.IsNullOrEmpty(unquoted)) targets.Add(unquoted);
-        }
-
-        if (hasNoPreserveRoot)
-            return new("L1", "根目录强制删除选项", "检测到 rm --no-preserve-root 参数。");
-
-        if (!hasRecursive && !hasForce) return null;
-        if (viaXargs && targets.Count == 0)
-            return new("L2", "管道批量删除命令", "检测到通过 xargs 批量调用 rm -r/-f，可能触发范围外文件删除。");
-        if (targets.Count == 0) return null;
-
-        CommandGuardMatch? bestL2 = null;
-        foreach (var rawTarget in targets)
-        {
-            var resolved = NormalizePosixPath(rawTarget);
-            var baseTarget = StripGlobSuffix(resolved);
-
-            if (IsCatastrophicTarget(rawTarget, resolved, baseTarget))
-                return new("L1", "根目录或系统关键目录删除", $"禁止递归或强制删除关键系统路径：{rawTarget}");
-
-            if (IsSafeTempPath(rawTarget, resolved))
-                continue;
-
-            if (rawTarget.Contains('$'))
-                bestL2 ??= new("L2", "高危变量路径删除", $"删除路径「{rawTarget}」包含 Shell 变量，若变量为空或异常可能扩大删除范围。");
-            else if (hasRecursive)
-                bestL2 ??= new("L2", "非临时目录递归删除", $"正在对非 /tmp 路径「{rawTarget}」执行递归删除操作。");
-            else if (IsHighRiskForceTarget(rawTarget, baseTarget))
-                bestL2 ??= new("L2", "高危强制删除操作", $"正在对「{rawTarget}」执行强制删除操作。");
-        }
-
-        return bestL2;
-    }
-
-    private static bool IsRmExecutable(string token)
-    {
-        if (string.IsNullOrEmpty(token)) return false;
-        var clean = token.StartsWith('\\') ? token[1..] : token;
-        return clean.Equals("rm", StringComparison.Ordinal)
-            || clean.Equals("/bin/rm", StringComparison.Ordinal)
-            || clean.Equals("/usr/bin/rm", StringComparison.Ordinal);
-    }
-
     private static bool IsCatastrophicTarget(string raw, string resolved, string baseTarget)
     {
         if (raw is "/" or "/*" or "/.") return true;
@@ -713,55 +1540,5 @@ public static class CommandGuard
         if (s.EndsWith("/*", StringComparison.Ordinal)) s = s[..^2];
         if (s.EndsWith("/.", StringComparison.Ordinal)) s = s[..^2];
         return string.IsNullOrEmpty(s) ? "/" : s;
-    }
-
-    private static List<string> TokenizeShellSegment(string seg)
-    {
-        var tokens = new List<string>();
-        var sb = new System.Text.StringBuilder();
-        char quote = '\0';
-
-        for (var i = 0; i < seg.Length; i++)
-        {
-            var ch = seg[i];
-            if (quote != '\0')
-            {
-                if (ch == '\\' && quote == '"' && i + 1 < seg.Length)
-                {
-                    sb.Append(seg[++i]);
-                    continue;
-                }
-                if (ch == quote)
-                {
-                    quote = '\0';
-                    continue;
-                }
-                sb.Append(ch);
-            }
-            else
-            {
-                if (ch is '"' or '\'')
-                {
-                    quote = ch;
-                }
-                else if (char.IsWhiteSpace(ch))
-                {
-                    if (sb.Length > 0) { tokens.Add(sb.ToString()); sb.Clear(); }
-                }
-                else
-                {
-                    sb.Append(ch);
-                }
-            }
-        }
-        if (sb.Length > 0) tokens.Add(sb.ToString());
-        return tokens;
-    }
-
-    private static string UnquoteToken(string s)
-    {
-        if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
-            return s[1..^1];
-        return s;
     }
 }
