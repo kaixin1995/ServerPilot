@@ -2322,7 +2322,19 @@ public sealed class ServerStore(AppOptions options)
     public bool GetCommandGuardEnabled() => GetSetting("command_guard_enabled") != "0";
     public bool GetCommandGuardBlockMcpHighRisk() => GetSetting("command_guard_block_mcp") != "0";
     public string GetCommandGuardCustomRules() => GetSetting("command_guard_custom_rules") ?? "";
+    public const int DefaultStagingRetentionHours = 24;
+    public const int MinStagingRetentionHours = 1;
+    public const int MaxStagingRetentionHours = 168;
+
     public bool GetAllowDirectConnect() => GetSetting("allow_direct_connect") == "1";
+
+    public int GetStagingRetentionHours()
+    {
+        var raw = GetSetting("staging_retention_hours");
+        return int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var hours)
+            ? Math.Clamp(hours, MinStagingRetentionHours, MaxStagingRetentionHours)
+            : DefaultStagingRetentionHours;
+    }
 
     public string GetSessionEpoch()
     {
@@ -2403,19 +2415,27 @@ public sealed class ServerStore(AppOptions options)
             GetCommandGuardEnabled(),
             GetCommandGuardBlockMcpHighRisk(),
             GetCommandGuardCustomRules(),
-            GetAllowDirectConnect());
+            GetAllowDirectConnect(),
+            GetStagingRetentionHours());
     }
 
     public SystemSettingsView SaveSystemSettings(SystemSettingsInput input)
     {
         if (input.CommandGuardCustomRules is not null)
             CommandGuard.ValidateCustomRules(input.CommandGuardCustomRules);
+        if (input.StagingRetentionHours is { } retentionHours &&
+            (retentionHours < MinStagingRetentionHours || retentionHours > MaxStagingRetentionHours))
+        {
+            throw new ArgumentException($"暂存区保留时长必须在 {MinStagingRetentionHours} 至 {MaxStagingRetentionHours} 小时（最长 7 天）之间，且不允许关闭自动清理。");
+        }
         var prevAllowDirect = GetAllowDirectConnect();
         SetSetting("audit_record_details", input.AuditRecordDetails ? "1" : "0");
         SetSetting("allow_admin_password_mcp", input.AllowAdminPasswordForMcp ? "1" : "0");
         SetSetting("command_guard_enabled", input.CommandGuardEnabled ? "1" : "0");
         SetSetting("command_guard_block_mcp", input.CommandGuardBlockMcpHighRisk ? "1" : "0");
         SetSetting("allow_direct_connect", input.AllowDirectConnect ? "1" : "0");
+        if (input.StagingRetentionHours is { } validRetention)
+            SetSetting("staging_retention_hours", validRetention.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (input.CommandGuardCustomRules is not null)
             SetSetting("command_guard_custom_rules", input.CommandGuardCustomRules.Trim());
         if (input.Notifications is not null)
@@ -2560,7 +2580,8 @@ public sealed class ServerStore(AppOptions options)
             GetCommandGuardEnabled(),
             GetCommandGuardBlockMcpHighRisk(),
             GetCommandGuardCustomRules(),
-            GetAllowDirectConnect());
+            GetAllowDirectConnect(),
+            GetStagingRetentionHours());
         var plain = JsonSerializer.SerializeToUtf8Bytes(bundle, StorageJsonContext.Default.BackupBundle);
         var salt = RandomNumberGenerator.GetBytes(16);
         var nonce = RandomNumberGenerator.GetBytes(12);
@@ -2709,6 +2730,8 @@ public sealed class ServerStore(AppOptions options)
         SetSetting("command_guard_block_mcp", (bundle.CommandGuardBlockMcpHighRisk ?? true) ? "1" : "0");
         SetSetting("command_guard_custom_rules", bundle.CommandGuardCustomRules ?? "");
         SetSetting("allow_direct_connect", (bundle.AllowDirectConnect ?? false) ? "1" : "0");
+        var importedRetention = Math.Clamp(bundle.StagingRetentionHours ?? DefaultStagingRetentionHours, MinStagingRetentionHours, MaxStagingRetentionHours);
+        SetSetting("staging_retention_hours", importedRetention.ToString(System.Globalization.CultureInfo.InvariantCulture));
         foreach (var s in bundle.Servers) ServerChanged?.Invoke(s.View.Id);
         if (keysImported > 0) SafeWriteAutoKeyBackup();
         Audit("web", "-", "backup.import", "success", $"servers={serversImported},keys={keysImported},snippets={snippetsImported}");

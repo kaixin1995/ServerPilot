@@ -85,6 +85,7 @@ builder.Services.AddSingleton<SshOperations>();
 builder.Services.AddSingleton<TerminalSessionManager>();
 builder.Services.AddSingleton<JobService>();
 builder.Services.AddHostedService<DirectLeaseCleanupService>();
+builder.Services.AddHostedService<StagingCleanupService>();
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
     o.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -422,7 +423,12 @@ api.MapPost("/security/revoke-sessions", async (ServerStore store, NotificationS
 });
 
 api.MapGet("/settings", (ServerStore store) => TypedResults.Ok(store.GetSystemSettings()));
-api.MapPut("/settings", (SystemSettingsInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.SaveSystemSettings(input))));
+api.MapPut("/settings", (SystemSettingsInput input, ServerStore store, SshOperations ssh) => Safe(() =>
+{
+    var res = store.SaveSystemSettings(input);
+    ssh.CleanupExpiredStaging(deleteAll: false, actor: "system");
+    return TypedResults.Ok(res);
+}));
 api.MapPost("/notifications/test", async (NotificationService notifications, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await notifications.SendTestAsync(ct))));
 
 // --- Backup Export / Import ---
@@ -547,6 +553,7 @@ api.MapPost("/files", async (HttpRequest req, SshOperations ssh, CancellationTok
 })).DisableAntiforgery();
 api.MapGet("/files/{name}", (string name, SshOperations ssh) => Safe(() => TypedResults.File(ssh.OpenStaged(name), "application/octet-stream", name)));
 api.MapDelete("/files/{name}", (string name, SshOperations ssh) => Safe(() => { ssh.DeleteStaged(name); return TypedResults.Ok(); }));
+api.MapPost("/files/cleanup", (bool? all, SshOperations ssh) => Safe(() => TypedResults.Ok(ssh.CleanupExpiredStaging(deleteAll: all == true, actor: "web"))));
 api.MapPost("/servers/{id}/upload", async (string id, TransferInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Upload(id, input.StagingFile, input.RemotePath, "web"))));
 api.MapPost("/servers/{id}/download", async (string id, TransferInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Download(id, input.RemotePath, input.StagingFile, "web"))));
 api.MapPost("/servers/{id}/read-file", async (string id, ReadFileInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.ReadFile(id, input.RemotePath, input.Offset, input.Length, "web"))));
@@ -855,6 +862,22 @@ namespace ServerPilot
                 {
                     logger.LogError(ex, "巡检短时直连租约失败。");
                 }
+            }
+            while (await timer.WaitForNextTickAsync(stoppingToken));
+        }
+    }
+    public sealed class StagingCleanupService(SshOperations ssh, ILogger<StagingCleanupService> logger) : BackgroundService
+    {
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
+            catch (OperationCanceledException) { return; }
+
+            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(15));
+            do
+            {
+                try { ssh.CleanupExpiredStaging(deleteAll: false, actor: "system"); }
+                catch (Exception ex) { logger.LogError(ex, "清理过期暂存文件失败。"); }
             }
             while (await timer.WaitForNextTickAsync(stoppingToken));
         }

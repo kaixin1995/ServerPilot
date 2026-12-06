@@ -1659,7 +1659,72 @@ public sealed class SshOperations : IDisposable
         return "/" + string.Join('/', parts);
     }
 
-    public List<StagedFileInfo> ListStaging() => Directory.EnumerateFiles(options.StagingDirectory).Select(p => new FileInfo(p)).Where(f => !f.Attributes.HasFlag(FileAttributes.ReparsePoint)).OrderBy(f => f.Name).Select(f => new StagedFileInfo(f.Name, f.Length, f.LastWriteTimeUtc)).ToList();
+    private readonly object _stagingCleanupLock = new();
+
+    public StagingCleanupResult CleanupExpiredStaging(bool deleteAll = false, string actor = "system")
+    {
+        var retentionHours = store.GetStagingRetentionHours();
+        if (!Directory.Exists(options.StagingDirectory))
+            return new(0, 0, retentionHours);
+
+        var cutoffUtc = DateTime.UtcNow.AddHours(-retentionHours);
+        var removed = 0;
+        long freedBytes = 0;
+        var deletedNames = new List<string>();
+
+        lock (_stagingCleanupLock)
+        {
+            foreach (var path in Directory.EnumerateFiles(options.StagingDirectory))
+            {
+                try
+                {
+                    var fi = new FileInfo(path);
+                    if (!fi.Exists || fi.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                    if (!deleteAll && fi.LastWriteTimeUtc > cutoffUtc) continue;
+
+                    var size = fi.Length;
+                    File.Delete(fi.FullName);
+                    removed++;
+                    freedBytes += size;
+                    if (deletedNames.Count < 10) deletedNames.Add(fi.Name);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        if (removed > 0)
+        {
+            var action = deleteAll ? "staging.clear_all" : "staging.auto_cleanup";
+            var suffix = deletedNames.Count > 0 ? $"（{string.Join(", ", deletedNames)}{(removed > deletedNames.Count ? " 等" : "")}）" : "";
+            store.Audit(actor, "-", action, "success", $"清理 {removed} 个{(deleteAll ? "" : "过期")}暂存文件，释放 {freedBytes} B（保留时长：{retentionHours} 小时）{suffix}", alwaysRecordDetail: true);
+        }
+
+        return new(removed, freedBytes, retentionHours);
+    }
+
+    public List<StagedFileInfo> ListStaging()
+    {
+        CleanupExpiredStaging(deleteAll: false, actor: "system");
+        var retentionHours = store.GetStagingRetentionHours();
+        var result = new List<StagedFileInfo>();
+        if (!Directory.Exists(options.StagingDirectory)) return result;
+
+        foreach (var path in Directory.EnumerateFiles(options.StagingDirectory))
+        {
+            try
+            {
+                var f = new FileInfo(path);
+                if (!f.Exists || f.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                var updated = f.LastWriteTimeUtc;
+                result.Add(new StagedFileInfo(f.Name, f.Length, updated, updated.AddHours(retentionHours)));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        result.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+        return result;
+    }
 
     public async Task<StagedFileResult> StageFile(string name, Stream input, long length, CancellationToken ct)
     {

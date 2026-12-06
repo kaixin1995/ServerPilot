@@ -372,12 +372,16 @@
         <div class="panel-heading">
           <div>
             <h2>暂存文件列表</h2>
-            <p>单文件上限 512 MiB；同名文件默认不覆盖</p>
+            <p>单文件上限 512 MiB；同名文件默认不覆盖 · <span id="files-retention-label" class="badge">自动清理：24 小时（1 天）后过期（上限 7 天）</span></p>
+          </div>
+          <div class="toolbar">
+            <button id="cleanup-expired-files" class="button secondary sm" type="button">清理过期</button>
+            <button id="clear-all-files" class="button secondary sm danger" type="button">清空暂存区</button>
           </div>
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>文件名</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
+            <thead><tr><th>文件名</th><th>大小</th><th>修改时间</th><th>预计自动清理</th><th></th></tr></thead>
             <tbody id="file-rows"></tbody>
           </table>
           <div id="empty-files" class="empty hidden">
@@ -603,6 +607,17 @@
               允许使用「本机一次性直连」功能（默认关闭 · 高风险）
               <small>本机直连会向目标服务器临时写入公钥，并将一次性明文私钥下发到浏览器、绕过面板命令防护与审计；默认关闭并隐藏入口，服务端彻底禁止下发直连凭据。</small>
             </label>
+            <div class="field" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
+              <label for="set-staging-hours">暂存区文件自动清理时长（小时）</label>
+              <div class="toolbar" style="gap:8px;flex-wrap:wrap;align-items:center">
+                <input id="set-staging-hours" type="number" min="1" max="168" step="1" value="24" style="max-width:120px" required>
+                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="12">12 小时</button>
+                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="24">1 天 (默认)</button>
+                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="72">3 天</button>
+                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="168">7 天 (上限)</button>
+              </div>
+              <small style="display:block;margin-top:6px;color:var(--muted)">控制「文件暂存区」（/files）中的过期自动删除周期：默认 24 小时（1 天），可调范围 1 ~ 168 小时（最长 7 天），不允许关闭自动清理。后台每 15 分钟自动巡检，打开文件页及缩短配置时长时也会立即触发清理。</small>
+            </div>
           </div>
 
           <div class="panel padded">

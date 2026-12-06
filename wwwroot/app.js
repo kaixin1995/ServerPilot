@@ -72,6 +72,7 @@ let snippets = [];
 let tokens = [];
 let mcpClients = [];
 let allowDirectConnect = false;
+let stagingRetentionHours = 24;
 let directRiskConfirmedServerId = '';
 let selected = null;
 let lastCreatedKey = null;
@@ -448,7 +449,7 @@ async function showApp() {
   $('#app').classList.remove('hidden');
   renderMcpSnippets();
   const initialView = viewFromPath(location.pathname);
-  await api('/api/settings').then(s => { allowDirectConnect = s.allowDirectConnect ?? false; }).catch(() => {});
+  await api('/api/settings').then(s => { allowDirectConnect = s.allowDirectConnect ?? false; stagingRetentionHours = s.stagingRetentionHours ?? 24; }).catch(() => {});
   await Promise.all([
     loadSharedKeys(),
     loadServers(),
@@ -2933,14 +2934,28 @@ $('#run-batch').onclick = async e => {
 };
 
 // --- Staging Files ---
+function formatRetentionText(hours) {
+  const h = Math.max(1, Math.min(168, Number(hours) || 24));
+  return h % 24 === 0 ? `${h} 小时（${h / 24} 天）` : `${h} 小时`;
+}
+
 async function loadFiles() {
   try {
-    const rows = await api('/api/files');
+    const [rows, settings] = await Promise.all([
+      api('/api/files'),
+      api('/api/settings').catch(() => null)
+    ]);
+    if (settings && Number.isFinite(settings.stagingRetentionHours)) {
+      stagingRetentionHours = settings.stagingRetentionHours;
+    }
+    const retentionEl = $('#files-retention-label');
+    if (retentionEl) retentionEl.textContent = `自动清理：${formatRetentionText(stagingRetentionHours)}后过期（上限 7 天）`;
     $('#empty-files').classList.toggle('hidden', rows.length > 0);
     $('#file-rows').innerHTML = rows.map(f => `<tr>
       <td><strong>${escapeHtml(f.name)}</strong></td>
       <td>${fmtBytes(f.size)}</td>
       <td>${fmtDate(f.updatedAt)}</td>
+      <td>${f.expiresAt ? fmtDate(f.expiresAt) : '-'}</td>
       <td><div class="row-actions"><a class="link-button" href="/api/files/${encodeURIComponent(f.name)}">下载</a><button class="link-button danger" data-file="${escapeHtml(f.name)}">删除</button></div></td>
     </tr>`).join('');
   } catch (e) { toast(e.message); }
@@ -2966,6 +2981,23 @@ $('#file-rows').onclick = async e => {
     catch (err) { toast(err.message); }
   }
 };
+
+$('#cleanup-expired-files')?.addEventListener('click', async () => {
+  try {
+    const r = await api('/api/files/cleanup', { method: 'POST' });
+    toast(r.removed > 0 ? `已清理 ${r.removed} 个过期文件，释放 ${fmtBytes(r.freedBytes)}` : `暂无超过 ${r.retentionHours} 小时的过期暂存文件`);
+    await loadFiles();
+  } catch (err) { toast(err.message); }
+});
+
+$('#clear-all-files')?.addEventListener('click', async () => {
+  if (!confirm('确认立即清空暂存区中的全部文件？此操作不可恢复。')) return;
+  try {
+    const r = await api('/api/files/cleanup?all=true', { method: 'POST' });
+    toast(r.removed > 0 ? `已清空 ${r.removed} 个暂存文件，释放 ${fmtBytes(r.freedBytes)}` : '暂存区当前为空');
+    await loadFiles();
+  } catch (err) { toast(err.message); }
+});
 
 const MCP_TOOLS_CATALOG = [
   { name: 'list_servers', cat: 'probe', readOnly: true, desc: '列出当前令牌权限范围内可见的全部服务器（名称、地址、标签、资产元数据，绝不返回密码或私钥）。', params: '无' },
@@ -3340,6 +3372,8 @@ async function loadSettings() {
     allowDirectConnect = s.allowDirectConnect ?? false;
     if ($('#set-allow-direct')) $('#set-allow-direct').checked = allowDirectConnect;
     syncDirectUiState();
+    stagingRetentionHours = s.stagingRetentionHours ?? 24;
+    if ($('#set-staging-hours')) $('#set-staging-hours').value = stagingRetentionHours;
     $('#set-guard-enabled').checked = s.commandGuardEnabled ?? true;
     $('#set-guard-mcp-block').checked = s.commandGuardBlockMcpHighRisk ?? true;
     $('#set-guard-custom').value = s.commandGuardCustomRules || '';
@@ -3420,11 +3454,23 @@ $('#revoke-all-sessions-btn')?.addEventListener('click', async () => {
   } catch (err) { toast(err.message); }
 });
 
+document.querySelectorAll('.staging-preset-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const input = $('#set-staging-hours');
+    if (input) input.value = btn.dataset.stagingHours || '24';
+  });
+});
+
 $('#settings-form').onsubmit = async e => {
   e.preventDefault();
   const b = e.submitter;
   b.disabled = true;
   try {
+    const retentionRaw = Number($('#set-staging-hours')?.value ?? 24);
+    if (!Number.isInteger(retentionRaw) || retentionRaw < 1 || retentionRaw > 168) {
+      toast('暂存区保留时长必须为 1 至 168 之间的整数小时（最长 7 天）');
+      return;
+    }
     const gPrioRaw = Number($('#set-gotify-priority')?.value ?? 5);
     await api('/api/settings', {
       method: 'PUT',
@@ -3432,6 +3478,7 @@ $('#settings-form').onsubmit = async e => {
         auditRecordDetails: $('#set-audit-details').checked,
         allowAdminPasswordForMcp: $('#set-admin-mcp').checked,
         allowDirectConnect: $('#set-allow-direct')?.checked ?? false,
+        stagingRetentionHours: retentionRaw,
         commandGuardEnabled: $('#set-guard-enabled').checked,
         commandGuardBlockMcpHighRisk: $('#set-guard-mcp-block').checked,
         commandGuardCustomRules: $('#set-guard-custom').value,

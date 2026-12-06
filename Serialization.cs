@@ -32,8 +32,9 @@ public sealed record ServerToggleDisabledInput(bool Disabled);
 
 public sealed record ConnectionTestResult(bool Connected, string Server, long LatencyMs = 0);
 public sealed record ProbeResult(string Fingerprint, string Algorithm, string Warning);
-public sealed record StagedFileInfo(string Name, long Size, DateTime UpdatedAt);
+public sealed record StagedFileInfo(string Name, long Size, DateTime UpdatedAt, DateTime? ExpiresAt = null);
 public sealed record StagedFileResult(string Name, long Size);
+public sealed record StagingCleanupResult(int Removed, long FreedBytes, int RetentionHours);
 public sealed record UploadResult(bool Uploaded, string StagingFile, string RemotePath, long Bytes);
 public sealed record DownloadResult(bool Downloaded, string StagingFile, string RemotePath, long Bytes);
 public sealed record WriteFileResult(bool Written, string RemotePath, int Bytes, bool Appended, bool Created, string? Permissions);
@@ -221,7 +222,8 @@ public sealed record SystemSettingsView(
     bool CommandGuardEnabled = true,
     bool CommandGuardBlockMcpHighRisk = true,
     string CommandGuardCustomRules = "",
-    bool AllowDirectConnect = false);
+    bool AllowDirectConnect = false,
+    int StagingRetentionHours = 24);
 public sealed record SystemSettingsInput(
     bool AuditRecordDetails,
     bool AllowAdminPasswordForMcp,
@@ -229,7 +231,8 @@ public sealed record SystemSettingsInput(
     bool CommandGuardEnabled = true,
     bool CommandGuardBlockMcpHighRisk = true,
     string? CommandGuardCustomRules = null,
-    bool AllowDirectConnect = false);
+    bool AllowDirectConnect = false,
+    int? StagingRetentionHours = null);
 public sealed record NotificationConfigInput(
     bool Enabled,
     string? Channel,
@@ -266,7 +269,8 @@ public sealed record BackupBundle(
     bool? CommandGuardEnabled = null,
     bool? CommandGuardBlockMcpHighRisk = null,
     string? CommandGuardCustomRules = null,
-    bool? AllowDirectConnect = null);
+    bool? AllowDirectConnect = null,
+    int? StagingRetentionHours = null);
 public sealed record BackupImportResult(int ServersImported, int ServersSkipped, int SharedKeysImported, int SnippetsImported);
 
 // --- WebSSH Control & Workspace Session Models ---
@@ -373,6 +377,7 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(SnippetInput))]
 [JsonSerializable(typeof(McpTokenInput))]
 [JsonSerializable(typeof(SystemSettingsInput))]
+[JsonSerializable(typeof(StagingCleanupResult))]
 [JsonSerializable(typeof(NotificationConfigInput))]
 [JsonSerializable(typeof(BackupExportInput))]
 [JsonSerializable(typeof(BackupImportInput))]
