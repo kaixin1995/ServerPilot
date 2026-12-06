@@ -35,6 +35,18 @@ public sealed record ProbeResult(string Fingerprint, string Algorithm, string Wa
 public sealed record StagedFileInfo(string Name, long Size, DateTime UpdatedAt, DateTime? ExpiresAt = null);
 public sealed record StagedFileResult(string Name, long Size);
 public sealed record StagingCleanupResult(int Removed, long FreedBytes, int RetentionHours);
+public sealed record StagingDownloadLinkInput(int TtlSeconds = 300, bool SingleUse = true);
+public sealed record StagingDownloadLinkResult(
+    string FileName,
+    long Size,
+    string DownloadUrl,
+    string RelativePath,
+    DateTime ExpiresAt,
+    int TtlSeconds,
+    bool SingleUse,
+    int MaxDownloads,
+    string SuggestedCommand);
+public sealed record StagingFileMeta(string FileName, string OwnerActor, string SourceServerId, string CreatedAt);
 public sealed record UploadResult(bool Uploaded, string StagingFile, string RemotePath, long Bytes);
 public sealed record DownloadResult(bool Downloaded, string StagingFile, string RemotePath, long Bytes);
 public sealed record WriteFileResult(bool Written, string RemotePath, int Bytes, bool Appended, bool Created, string? Permissions);
@@ -424,6 +436,8 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(StagedFileInfo))]
 [JsonSerializable(typeof(List<StagedFileInfo>))]
 [JsonSerializable(typeof(StagedFileResult))]
+[JsonSerializable(typeof(StagingDownloadLinkInput))]
+[JsonSerializable(typeof(StagingDownloadLinkResult))]
 [JsonSerializable(typeof(UploadResult))]
 [JsonSerializable(typeof(DownloadResult))]
 [JsonSerializable(typeof(WriteFileResult))]

@@ -4,7 +4,7 @@ using ModelContextProtocol.Server;
 
 namespace ServerPilot;
 
-public sealed record AuditAmbient(string? ClientIp, string? ClientName = null);
+public sealed record AuditAmbient(string? ClientIp, string? ClientName = null, string? BaseUrl = null);
 
 public static class RequestAuditContext
 {
@@ -14,6 +14,8 @@ public static class RequestAuditContext
 public sealed record McpAuthContext(string Actor, bool ReadOnly, HashSet<string> AllowedTags, HashSet<string> AllowedServerIds)
 {
     public static readonly AsyncLocal<McpAuthContext?> Current = new();
+
+    public bool IsScoped => AllowedTags.Count > 0 || AllowedServerIds.Count > 0;
 
     public static McpAuthContext Admin => new("mcp:admin", false, new(StringComparer.OrdinalIgnoreCase), new(StringComparer.OrdinalIgnoreCase));
 
@@ -155,6 +157,14 @@ public sealed class SshTools
     [McpServerTool(Name = "download_file"), Description("Download a remote file into the MCP host's staging area. Existing staging files are never overwritten. Files up to 512 MiB.")]
     public static Task<DownloadResult> DownloadFile(ServerStore store, SshOperations ssh, string server, [Description("Absolute path on the SSH server")] string remotePath, [Description("New plain filename in staging")] string stagingFile)
         => Guard(() => { RequireWrite(); var s = RequireServer(store, server); return ssh.Download(s.Id, remotePath, stagingFile, Auth.Actor); });
+
+    [McpServerTool(Name = "create_staged_download_link", ReadOnly = true), Description("Create a short-lived HTTP download URL for a file in the ServerPilot staging area so the AI client can download it directly to the local machine (e.g. via curl) without logging into the Web UI or exposing the MCP token. Default TTL is 300s (max 900s), single-use by default.")]
+    public static StagingDownloadLinkResult CreateStagedDownloadLink(
+        SshOperations ssh,
+        [Description("Plain filename in staging (from list_staged_files or download_file)")] string stagingFile,
+        [Description("Link lifetime in seconds, 30 to 900 (default 300 = 5 minutes)")] int ttlSeconds = 300,
+        [Description("Invalidate link immediately after first successful download (default true; false allows up to 5 downloads within TTL)")] bool singleUse = true)
+        => GuardSync(() => ssh.CreateStagedDownloadLink(stagingFile, ttlSeconds, singleUse, Auth.Actor, RequestAuditContext.Current.Value?.BaseUrl, Auth));
 
     [McpServerTool(Name = "read_file", ReadOnly = true), Description("Read a UTF-8 text file over SFTP, paged by byte offset. Binary content is rejected; use download_file instead. Maximum 1 MiB per call.")]
     public static Task<TextReadResult> ReadFile(ServerStore store, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Absolute path on the SSH server")] string remotePath,

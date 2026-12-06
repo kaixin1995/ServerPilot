@@ -2956,7 +2956,7 @@ async function loadFiles() {
       <td>${fmtBytes(f.size)}</td>
       <td>${fmtDate(f.updatedAt)}</td>
       <td>${f.expiresAt ? fmtDate(f.expiresAt) : '-'}</td>
-      <td><div class="row-actions"><a class="link-button" href="/api/files/${encodeURIComponent(f.name)}">下载</a><button class="link-button danger" data-file="${escapeHtml(f.name)}">删除</button></div></td>
+      <td><div class="row-actions"><a class="link-button" href="/api/files/${encodeURIComponent(f.name)}">下载</a><button class="link-button" data-file-link="${escapeHtml(f.name)}">临时链接</button><button class="link-button danger" data-file="${escapeHtml(f.name)}">删除</button></div></td>
     </tr>`).join('');
   } catch (e) { toast(e.message); }
 }
@@ -2975,6 +2975,28 @@ $('#stage-file').onchange = async e => {
 };
 
 $('#file-rows').onclick = async e => {
+  const linkBtn = e.target.closest('[data-file-link]');
+  if (linkBtn) {
+    const file = linkBtn.dataset.fileLink;
+    linkBtn.disabled = true;
+    try {
+      const res = await api(`/api/files/${encodeURIComponent(file)}/download-link`, {
+        method: 'POST',
+        body: { ttlSeconds: 300, singleUse: true }
+      });
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try { await navigator.clipboard.writeText(res.downloadUrl); copied = true; } catch {}
+      }
+      if (copied) {
+        toast('已生成并复制单次临时下载链接（5 分钟内有效，用后即焚）');
+      } else {
+        window.prompt('单次临时下载链接（5 分钟内有效，下载 1 次后自动失效）：', res.downloadUrl);
+      }
+    } catch (err) { toast(err.message); }
+    finally { linkBtn.disabled = false; }
+    return;
+  }
   const name = e.target.dataset.file;
   if (name && confirm(`删除暂存文件「${name}」？`)) {
     try { await api('/api/files/' + encodeURIComponent(name), { method: 'DELETE' }); await loadFiles(); }
@@ -3021,7 +3043,8 @@ const MCP_TOOLS_CATALOG = [
   { name: 'patch_file', cat: 'file', readOnly: false, desc: '精确替换远端文本文件中的局部片段（支持传入 read_file 返回的 expectedSha256 进行乐观锁防覆盖）。', params: 'server, remotePath, oldText, newText, replaceAll?, expectedSha256?' },
   { name: 'list_staged_files', cat: 'file', readOnly: true, desc: '列出 ServerPilot 服务端暂存区（staging）中的文件（注意：位于管理机，而非 AI 客户端本机）。', params: '无' },
   { name: 'upload_file', cat: 'file', readOnly: false, desc: '将管理机暂存区文件上传到目标服务器绝对路径（最大 512 MiB，默认禁止静默覆盖）。', params: 'server, stagingFile, remotePath, overwrite?' },
-  { name: 'download_file', cat: 'file', readOnly: false, desc: '将目标服务器文件下载到管理机暂存区（最大 512 MiB，永不覆盖暂存区已有同名文件）。', params: 'server, remotePath, stagingFile' }
+  { name: 'download_file', cat: 'file', readOnly: false, desc: '将目标服务器文件下载到管理机暂存区（最大 512 MiB，永不覆盖暂存区已有同名文件）。', params: 'server, remotePath, stagingFile' },
+  { name: 'create_staged_download_link', cat: 'file', readOnly: true, desc: '为暂存区单个文件签发短时 HTTP 下载链接（默认 5 分钟、单次有效），供 AI 客户端直接 curl 拉取到本机，无需网页登录或暴露 MCP 令牌。', params: 'stagingFile, ttlSeconds?, singleUse?' }
 ];
 let currentMcpToolCat = 'all';
 

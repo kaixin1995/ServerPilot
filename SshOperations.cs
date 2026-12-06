@@ -59,6 +59,7 @@ public sealed class SshOperations : IDisposable
     private readonly AppOptions options;
     private readonly NotificationService notifications;
     private readonly CommandApprovalService approvals;
+    private readonly StagingDownloadTokenService downloadTokens;
     private readonly ILogger<SshOperations> logger;
 
     private sealed class ServerAlertState
@@ -75,12 +76,13 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, NotificationService notifications, CommandApprovalService approvals, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, NotificationService notifications, CommandApprovalService approvals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
         this.notifications = notifications;
         this.approvals = approvals;
+        this.downloadTokens = downloadTokens;
         this.logger = logger;
         var enabledIds = store.List().Where(s => !s.Disabled).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var snap in store.LoadSnapshots())
@@ -1684,12 +1686,19 @@ public sealed class SshOperations : IDisposable
 
                     var size = fi.Length;
                     File.Delete(fi.FullName);
+                    downloadTokens.RevokeForFile(fi.Name);
+                    store.DeleteStagingMeta(fi.Name);
                     removed++;
                     freedBytes += size;
                     if (deletedNames.Count < 10) deletedNames.Add(fi.Name);
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
+            }
+            if (deleteAll)
+            {
+                downloadTokens.RevokeAll();
+                store.ClearStagingMeta();
             }
         }
 
@@ -1738,6 +1747,7 @@ public sealed class SshOperations : IDisposable
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             await input.CopyToAsync(output, ct);
             if (output.Length > MaxFileBytes) throw new ArgumentException("文件不能超过 512 MiB。");
+            store.SetStagingMeta(name, "web", "");
             store.Audit("web", "-", "staging.upload", "success", name); return new(name, output.Length);
         }
         catch { if (created && File.Exists(path)) File.Delete(path); throw; }
@@ -1750,7 +1760,77 @@ public sealed class SshOperations : IDisposable
         return new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read);
     }
 
-    public void DeleteStaged(string name) { var path = StagingPath(name); if (!File.Exists(path)) throw new FileNotFoundException("文件不存在。"); File.Delete(path); store.Audit("web", "-", "staging.delete", "success", name); }
+    public void DeleteStaged(string name)
+    {
+        var path = StagingPath(name);
+        if (!File.Exists(path)) throw new FileNotFoundException("文件不存在。");
+        File.Delete(path);
+        downloadTokens.RevokeForFile(name);
+        store.DeleteStagingMeta(name);
+        store.Audit("web", "-", "staging.delete", "success", name);
+    }
+
+    public StagingDownloadLinkResult CreateStagedDownloadLink(string stagingFile, int ttlSeconds, bool singleUse, string actor, string? baseUrl, McpAuthContext? mcpAuth = null)
+    {
+        if (ttlSeconds < StagingDownloadTokenService.MinTtlSeconds || ttlSeconds > StagingDownloadTokenService.MaxTtlSeconds)
+            throw new ArgumentException($"下载链接有效期必须在 {StagingDownloadTokenService.MinTtlSeconds} 至 {StagingDownloadTokenService.MaxTtlSeconds} 秒（15 分钟）之间。");
+
+        CleanupExpiredStaging(deleteAll: false, actor: "system");
+        var path = StagingPath(stagingFile);
+        if (!File.Exists(path)) throw new FileNotFoundException("暂存文件不存在或已过期清理。");
+        var fi = new FileInfo(path);
+        if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint)) throw new ArgumentException("不支持符号链接。");
+
+        if (mcpAuth is { IsScoped: true })
+        {
+            var meta = store.GetStagingMeta(stagingFile);
+            var allowedByActor = meta is not null && string.Equals(meta.OwnerActor, mcpAuth.Actor, StringComparison.OrdinalIgnoreCase);
+            var allowedByServer = meta is not null && !string.IsNullOrEmpty(meta.SourceServerId)
+                && store.TryGetServerView(meta.SourceServerId) is { Disabled: false } srcSrv
+                && mcpAuth.CanAccessServer(srcSrv);
+            if (!allowedByActor && !allowedByServer)
+            {
+                store.Audit(actor, "-", "staging.link_create", "blocked", $"受限令牌尝试获取越权暂存文件下载链接：{stagingFile}", alwaysRecordDetail: true);
+                throw new InvalidOperationException("当前受限 MCP 令牌无权访问或下载该暂存文件。");
+            }
+        }
+
+        if (actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase) && fi.Length <= 2 * 1024 * 1024)
+        {
+            byte[] raw;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                raw = new byte[fi.Length];
+                var read = 0;
+                while (read < raw.Length)
+                {
+                    var n = fs.Read(raw, read, raw.Length - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                if (read != raw.Length) raw = raw[..read];
+            }
+            if (!raw.AsSpan().Contains((byte)0))
+            {
+                CommandGuard.RedactPrivateKeys(Encoding.UTF8.GetString(raw), out var hadKey);
+                if (hadKey)
+                {
+                    store.Audit(actor, "-", "security.anti_bypass", "blocked", $"[暂存直链防泄露] 检测到暂存文件包含私钥内容：{stagingFile}", alwaysRecordDetail: true);
+                    notifications.Fire("security", "🚨 安全拦截：已阻止 AI 创建含私钥暂存文件的下载链接",
+                        $"来源：{actor}\n暂存文件：{stagingFile}\n说明：检测到文件内容包含私钥，已阻止签发外部下载链接。", highPriority: true);
+                    throw new InvalidOperationException("[L1 安全强制拦截 - 禁止向 AI 暴露私钥内容] 检测到暂存文件包含私钥，禁止生成外部下载链接。");
+                }
+            }
+        }
+
+        var (token, expiresAt, maxDownloads) = downloadTokens.CreateTicket(stagingFile, actor, ttlSeconds, singleUse);
+        var relativePath = $"/staging-dl/{token}/{Uri.EscapeDataString(stagingFile)}";
+        var downloadUrl = string.IsNullOrWhiteSpace(baseUrl) ? relativePath : $"{baseUrl.TrimEnd('/')}{relativePath}";
+        var suggestedCommand = $"curl -fsSL -o \"{stagingFile.Replace("\"", "\\\"")}\" \"{downloadUrl}\"";
+
+        store.Audit(actor, "-", "staging.link_create", "success", $"签发暂存文件短时下载链接：{stagingFile}（{fi.Length} B，有效期 {ttlSeconds}s，{(singleUse ? "单次有效" : $"最多 {maxDownloads} 次")}）", alwaysRecordDetail: true);
+        return new StagingDownloadLinkResult(stagingFile, fi.Length, downloadUrl, relativePath, expiresAt, ttlSeconds, singleUse, maxDownloads, suggestedCommand);
+    }
 
     // --- SFTP File Browser Operations ---
     public Task<DirectoryListResult> ListDirectory(string id, string remotePath, string actor)
@@ -2075,6 +2155,7 @@ public sealed class SshOperations : IDisposable
                         }
                     }
                 }
+                store.SetStagingMeta(stagingFile, actor, s.View.Id);
                 return new DownloadResult(true, stagingFile, remotePath, downloadedBytes);
             }
             catch { if (created && File.Exists(local)) File.Delete(local); throw; }

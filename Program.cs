@@ -81,6 +81,7 @@ builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddSingleton<CommandApprovalService>();
 builder.Services.AddSingleton<PanelSecurityService>();
 builder.Services.AddHostedService<AuditCleanupService>();
+builder.Services.AddSingleton<StagingDownloadTokenService>();
 builder.Services.AddSingleton<SshOperations>();
 builder.Services.AddSingleton<TerminalSessionManager>();
 builder.Services.AddSingleton<JobService>();
@@ -144,7 +145,7 @@ builder.Services.AddMcpServer(o =>
            - list_directory / read_file: browse and read remote UTF-8 files (read_file returns sha256 when whole file is read).
         3. For text edits, prefer patch_file over write_file and pass expectedSha256 from read_file to guard against concurrent edits.
         4. For long-running tasks (>60s, builds, backups), use start_job + job_status + job_kill instead of blocking execute_command.
-        5. list_staged_files, upload_file, and download_file use the ServerPilot host's staging directory, NOT the AI client's local disk.
+        5. list_staged_files, upload_file, and download_file use the ServerPilot host's staging directory, NOT the AI client's local disk. To pull a staged file directly to the AI client's local computer (or share a temporary URL), call create_staged_download_link and fetch the returned short-lived downloadUrl (e.g. via curl).
         6. Command Guard protects destructive operations: catastrophic L1 commands are always blocked; high-risk L2 commands via MCP are blocked by default and require human confirmation in the Web UI (do not retry blocked commands repeatedly).
         7. Anti-Bypass Policy: Creating or distributing SSH keys (ssh-keygen/ssh-copy-id), accessing or modifying .ssh/ or authorized_keys, editing sshd_config, creating system users/passwords, exfiltrating private keys, or creating SSH reverse tunnels/port forwards to bypass ServerPilot is unconditionally hard-blocked.
         """;
@@ -261,7 +262,7 @@ app.Use(async (ctx, next) =>
         var clientLabel = store.RecordMcpAccess(authKind, tokenId, tokenName, tokenPrefix, ip, ua, rpcMethod, initName, initVersion, toolName);
 
         McpAuthContext.Current.Value = mcpAuth;
-        RequestAuditContext.Current.Value = new AuditAmbient(ip, clientLabel);
+        RequestAuditContext.Current.Value = new AuditAmbient(ip, clientLabel, $"{ctx.Request.Scheme}://{ctx.Request.Host}");
         try { await next(); }
         finally
         {
@@ -274,7 +275,7 @@ app.Use(async (ctx, next) =>
     {
         if (ctx.Request.Headers["X-ServerPilot"].ToString() != "1") { ctx.Response.StatusCode = 403; return; }
     }
-    RequestAuditContext.Current.Value = new AuditAmbient(ClientIp(ctx));
+    RequestAuditContext.Current.Value = new AuditAmbient(ClientIp(ctx), BaseUrl: $"{ctx.Request.Scheme}://{ctx.Request.Host}");
     try { await next(); }
     finally { RequestAuditContext.Current.Value = null; }
 });
@@ -554,6 +555,8 @@ api.MapPost("/files", async (HttpRequest req, SshOperations ssh, CancellationTok
 api.MapGet("/files/{name}", (string name, SshOperations ssh) => Safe(() => TypedResults.File(ssh.OpenStaged(name), "application/octet-stream", name)));
 api.MapDelete("/files/{name}", (string name, SshOperations ssh) => Safe(() => { ssh.DeleteStaged(name); return TypedResults.Ok(); }));
 api.MapPost("/files/cleanup", (bool? all, SshOperations ssh) => Safe(() => TypedResults.Ok(ssh.CleanupExpiredStaging(deleteAll: all == true, actor: "web"))));
+api.MapPost("/files/{name}/download-link", (string name, StagingDownloadLinkInput? input, SshOperations ssh, HttpContext ctx) =>
+    Safe(() => TypedResults.Ok(ssh.CreateStagedDownloadLink(name, input?.TtlSeconds ?? 300, input?.SingleUse ?? true, "web", $"{ctx.Request.Scheme}://{ctx.Request.Host}"))));
 api.MapPost("/servers/{id}/upload", async (string id, TransferInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Upload(id, input.StagingFile, input.RemotePath, "web"))));
 api.MapPost("/servers/{id}/download", async (string id, TransferInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Download(id, input.RemotePath, input.StagingFile, "web"))));
 api.MapPost("/servers/{id}/read-file", async (string id, ReadFileInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.ReadFile(id, input.RemotePath, input.Offset, input.Length, "web"))));
@@ -696,6 +699,58 @@ app.MapPost("/direct-leases/{leaseId}/consume", async Task<IResult> (string leas
         return TypedResults.Unauthorized();
     return await SafeAsync(async () => TypedResults.Ok(await ssh.RevokeDirectLeaseAsync(leaseId, consumed: true, "direct-cli", ct)));
 });
+
+app.MapGet("/staging-dl/{token}/{fileName}", IResult (string token, string fileName, HttpContext ctx) =>
+{
+    var store = ctx.RequestServices.GetRequiredService<ServerStore>();
+    var ssh = ctx.RequestServices.GetRequiredService<SshOperations>();
+    var downloadTokens = ctx.RequestServices.GetRequiredService<StagingDownloadTokenService>();
+    var security = ctx.RequestServices.GetRequiredService<PanelSecurityService>();
+    var notifications = ctx.RequestServices.GetRequiredService<NotificationService>();
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+
+    if (!downloadTokens.TryConsume(token, fileName, out var ticket, out var failReason))
+    {
+        var outcome = security.RecordFailure(ip, "staging-dl", ua);
+        store.Audit("staging-dl", "-", "staging.link_download", "failed", $"临时下载链接校验失败（{failReason}）：{fileName} · UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+        if (outcome.JustLocked)
+        {
+            store.Audit("staging-dl", "-", "auth.ip_blocked", "blocked", $"临时下载接口连续失败 {outcome.FailCount} 次（{failReason}），已封禁 IP {ip} {outcome.LockSeconds / 60} 分钟 · UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("security", "🚨 安全告警：暂存下载接口暴力试探已自动封禁 IP",
+                $"来源 IP：{ip}\n失败次数：10 分钟内 {outcome.FailCount} 次\n封禁时长：{outcome.LockSeconds / 60} 分钟{(outcome.Escalated ? "（重复触发已升级封禁）" : "")}\n原因：{failReason}\nUA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}", highPriority: true);
+        }
+        else if (outcome.JustWarned)
+        {
+            store.Audit("staging-dl", "-", "auth.brute_warn", "blocked", $"临时下载接口连续失败 {outcome.FailCount} 次（{failReason}）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("security", "⚠️ 安全告警：暂存下载接口连续鉴权失败",
+                $"来源 IP：{ip}\n失败次数：10 分钟内 {outcome.FailCount} 次（达 {PanelSecurityService.LockThreshold} 次将自动封禁 IP）\n原因：{failReason}\nUA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}", highPriority: true);
+        }
+        return TypedResults.NotFound(new ErrorResponse("下载链接无效、已过期或已使用。"));
+    }
+
+    Stream stream;
+    try
+    {
+        stream = ssh.OpenStaged(ticket.FileName);
+    }
+    catch (Exception ex) when (ex is FileNotFoundException or ArgumentException)
+    {
+        store.Audit("staging-dl", "-", "staging.link_download", "failed", $"暂存文件已不存在：{ticket.FileName}", clientIp: ip, alwaysRecordDetail: true);
+        return TypedResults.NotFound(new ErrorResponse("文件不存在或已过期清理。"));
+    }
+
+    security.RecordAuthSuccess(ip);
+    var len = stream.CanSeek ? stream.Length : 0;
+    store.Audit("staging-dl", "-", "staging.link_download", "success", $"通过短时链接下载暂存文件：{ticket.FileName}（{len} B，第 {ticket.Downloads}/{ticket.MaxDownloads} 次，签发人：{ticket.IssuedBy}）", clientIp: ip, alwaysRecordDetail: true);
+    return TypedResults.File(stream, "application/octet-stream", ticket.FileName, enableRangeProcessing: false);
+}).RequireRateLimiting("login");
 
 app.MapMcp("/mcp");
 

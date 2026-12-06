@@ -107,6 +107,11 @@ public sealed class ServerStore(AppOptions options)
                 created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
                 consumed_at TEXT, revoked_at TEXT, cleaned_at TEXT);
             CREATE INDEX IF NOT EXISTS direct_leases_cleanup_idx ON direct_leases(cleaned_at, expires_at);
+            CREATE TABLE IF NOT EXISTS staging_meta(
+                file_name TEXT PRIMARY KEY,
+                owner_actor TEXT NOT NULL DEFAULT '',
+                source_server_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL);
             """;
         cmd.ExecuteNonQuery();
         EnsureColumns(c);
@@ -2797,6 +2802,51 @@ public sealed class ServerStore(AppOptions options)
         if (string.IsNullOrEmpty(uri.UserInfo)) return $"{uri.Scheme}://{uri.Host}:{uri.Port}";
         var user = Uri.UnescapeDataString(uri.UserInfo.Split(':', 2)[0]);
         return $"{uri.Scheme}://{user}:***@{uri.Host}:{uri.Port}";
+    }
+
+    public ServerView? TryGetServerView(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled FROM servers WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? View(r) : null;
+    }
+
+    public void SetStagingMeta(string fileName, string ownerActor, string sourceServerId)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "INSERT OR REPLACE INTO staging_meta(file_name, owner_actor, source_server_id, created_at) VALUES($name, $actor, $sid, $at)";
+        cmd.Parameters.AddWithValue("$name", fileName);
+        cmd.Parameters.AddWithValue("$actor", ownerActor ?? "");
+        cmd.Parameters.AddWithValue("$sid", sourceServerId ?? "");
+        cmd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
+        cmd.ExecuteNonQuery();
+    }
+
+    public StagingFileMeta? GetStagingMeta(string fileName)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT file_name, owner_actor, source_server_id, created_at FROM staging_meta WHERE file_name=$name";
+        cmd.Parameters.AddWithValue("$name", fileName);
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3)) : null;
+    }
+
+    public void DeleteStagingMeta(string fileName)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "DELETE FROM staging_meta WHERE file_name=$name";
+        cmd.Parameters.AddWithValue("$name", fileName);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void ClearStagingMeta()
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "DELETE FROM staging_meta";
+        cmd.ExecuteNonQuery();
     }
 
     public static string NormalizeRemoteRoots(string? value)
