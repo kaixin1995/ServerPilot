@@ -600,14 +600,14 @@
             </label>
             <label class="check-line" style="margin-bottom:0">
               <input id="set-allow-direct" type="checkbox">
-              允许使用「本机一次性直连」功能（高风险 · 不用时建议关闭）
-              <small>本机直连会向目标服务器临时写入公钥，并将一次性明文私钥下发到浏览器、绕过面板命令防护与审计；关闭后将隐藏所有「直连」入口并在服务端彻底禁用。</small>
+              允许使用「本机一次性直连」功能（默认关闭 · 高风险）
+              <small>本机直连会向目标服务器临时写入公钥，并将一次性明文私钥下发到浏览器、绕过面板命令防护与审计；默认关闭并隐藏入口，服务端彻底禁止下发直连凭据。</small>
             </label>
           </div>
 
           <div class="panel padded">
             <h2>敏感命令安全防护 (Command Guard)</h2>
-            <p class="footnote" style="margin-bottom:14px">两级防误删 / 磁盘与断网防火墙；WebSSH 交互终端按键流不受影响。</p>
+            <p class="footnote" style="margin-bottom:14px">两级防误删 / 磁盘与断网防火墙；WebSSH 交互终端按键流不受影响。<br><strong style="color:var(--danger)">AI (MCP) 防绕过直连护盾始终强制生效：</strong>无论上方开关状态如何，均硬性禁止 AI 创建/分发 SSH 密钥、读写 <code>.ssh/</code> 或 <code>authorized_keys</code>、修改 <code>sshd_config</code>、创建系统账号/改密、读取私钥或建立 SSH 反向隧道。</p>
             <label class="check-line">
               <input id="set-guard-enabled" type="checkbox">
               启用敏感命令两级保护

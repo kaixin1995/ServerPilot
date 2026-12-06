@@ -221,7 +221,7 @@ public sealed record SystemSettingsView(
     bool CommandGuardEnabled = true,
     bool CommandGuardBlockMcpHighRisk = true,
     string CommandGuardCustomRules = "",
-    bool AllowDirectConnect = true);
+    bool AllowDirectConnect = false);
 public sealed record SystemSettingsInput(
     bool AuditRecordDetails,
     bool AllowAdminPasswordForMcp,
@@ -229,7 +229,7 @@ public sealed record SystemSettingsInput(
     bool CommandGuardEnabled = true,
     bool CommandGuardBlockMcpHighRisk = true,
     string? CommandGuardCustomRules = null,
-    bool AllowDirectConnect = true);
+    bool AllowDirectConnect = false);
 public sealed record NotificationConfigInput(
     bool Enabled,
     string? Channel,

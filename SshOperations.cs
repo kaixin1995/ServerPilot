@@ -628,24 +628,55 @@ public sealed class SshOperations : IDisposable
         return await ExecuteLoggedUnchecked(id, command, seconds, actor, ct);
     }
 
-    internal Task<CommandResult> ExecuteLoggedUnchecked(string id, string command, int seconds, string actor, CancellationToken ct)
+    internal async Task<CommandResult> ExecuteLoggedUnchecked(string id, string command, int seconds, string actor, CancellationToken ct)
     {
         var guardMatch = CommandGuard.Evaluate(command, store.GetCommandGuardEnabled(), store.GetCommandGuardCustomRules());
         var analysis = CommandExplainer.Explain(command, guardMatch);
         var detail = store.GetAuditRecordDetails()
             ? $"含义：{analysis.Summary} · 影响：{analysis.Impact} · 风险：{analysis.RiskLevel} | 命令：{command}"
             : $"含义：{analysis.Summary} · 影响：{analysis.Impact} · 风险：{analysis.RiskLevel}";
-        return Logged(id, actor, "ssh.execute", s => ExecuteCoreAsync(s, command, seconds, ct), detail, r => r.ExitCode, alwaysRecordDetail: true);
+        var res = await Logged(id, actor, "ssh.execute", s => ExecuteCoreAsync(s, command, seconds, ct), detail, r => r.ExitCode, alwaysRecordDetail: true);
+        if (actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase))
+        {
+            var outText = CommandGuard.RedactPrivateKeys(res.Stdout, out var r1);
+            var errText = CommandGuard.RedactPrivateKeys(res.Stderr, out var r2);
+            if (r1 || r2)
+            {
+                var srv = store.Get(id).View;
+                store.Audit(actor, srv.Name, "security.anti_bypass", "blocked", "命令输出包含私钥内容，已强制脱敏拦截", alwaysRecordDetail: true);
+                notifications.Fire("security", $"🚨 安全告警：命令输出疑似私钥已拦截脱敏（{srv.Name}）",
+                    $"来源：{actor}\n说明：检测到远程输出包含私钥块，已阻止原文返回给 MCP 客户端。", highPriority: true);
+                return res with { Stdout = outText, Stderr = errText };
+            }
+        }
+        return res;
     }
 
     internal async Task EnsureCommandAllowedAsync(string serverLabel, string command, string actor, bool confirmDangerous, CancellationToken ct = default)
     {
+        var isMcp = actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase);
+        if (isMcp)
+        {
+            var bypassMatch = CommandGuard.EvaluateSshBypass(command);
+            if (bypassMatch is not null)
+            {
+                var bypassAnalysis = CommandExplainer.Explain(command, bypassMatch);
+                var bypassDetail = store.GetAuditRecordDetails()
+                    ? $"[L1-防绕过] {bypassMatch.Rule} · 含义：{bypassAnalysis.Summary} · 影响：{bypassAnalysis.Impact} | 命令：{command}"
+                    : $"[L1-防绕过] {bypassMatch.Rule} · 含义：{bypassAnalysis.Summary} · 影响：{bypassAnalysis.Impact}";
+                store.Audit(actor, serverLabel, "security.anti_bypass", "blocked", bypassDetail, alwaysRecordDetail: true);
+                notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 绕过面板直连/操作 SSH 密钥（{serverLabel}）",
+                    $"来源：{actor}\n含义：{bypassAnalysis.Summary}\n影响：{bypassAnalysis.Impact}\n规则：{bypassMatch.Rule}\n原命令：{ServerStore.RedactDetail(command)}", highPriority: true);
+                throw new CommandGuardException(
+                    $"[L1 安全强制拦截 - {bypassMatch.Rule}] {bypassMatch.Reason}（禁止 AI 绕过 ServerPilot 创建密钥或建立直连，不可审批绕过。）",
+                    "L1", bypassMatch.Rule, bypassAnalysis.Summary, bypassAnalysis.Impact);
+            }
+        }
         if (!store.GetCommandGuardEnabled()) return;
         var match = CommandGuard.Evaluate(command, true, store.GetCommandGuardCustomRules());
         if (match is null) return;
 
         var analysis = CommandExplainer.Explain(command, match);
-        var isMcp = actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase);
         var auditDetail = store.GetAuditRecordDetails()
             ? $"[{match.Level}] {match.Rule} · 含义：{analysis.Summary} · 影响：{analysis.Impact} | 命令：{command}"
             : $"[{match.Level}] {match.Rule} · 含义：{analysis.Summary} · 影响：{analysis.Impact}";
@@ -1542,6 +1573,80 @@ public sealed class SshOperations : IDisposable
         if (!allowed) throw new ArgumentException("远端路径不在允许范围内。");
     }
 
+    private void EnforceMcpFileSecurity(SftpClient sftp, ServerView server, string remotePath, string actor, bool isWrite, string? textContent = null, bool isDirectoryCheck = false)
+    {
+        if (!actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase)) return;
+
+        void Block(string reason)
+        {
+            store.Audit(actor, server.Name, "security.anti_bypass", "blocked", $"[文件防绕过] {reason} · 路径：{remotePath}", alwaysRecordDetail: true);
+            notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 绕过面板访问/篡改敏感 SSH 文件（{server.Name}）",
+                $"来源：{actor}\n目标路径：{remotePath}\n原因：{reason}", highPriority: true);
+            throw new InvalidOperationException($"[L1 安全强制拦截 - 禁止绕过 ServerPilot] {reason}");
+        }
+
+        var normalized = NormalizeRemote(remotePath);
+        if (CommandGuard.IsProtectedSshOrAuthPath(normalized, isWrite, out var pathReason))
+            Block(pathReason);
+
+        if (isDirectoryCheck)
+        {
+            if (normalized != "/")
+            {
+                try
+                {
+                    if (sftp.Exists(normalized))
+                    {
+                        sftp.ChangeDirectory(normalized);
+                        var resolvedDir = sftp.WorkingDirectory.TrimEnd('/');
+                        if (resolvedDir.Length == 0) resolvedDir = "/";
+                        if (CommandGuard.IsProtectedSshOrAuthPath(resolvedDir, isWrite, out var dirReason))
+                            Block(dirReason);
+                    }
+                }
+                catch (InvalidOperationException) { throw; }
+                catch { }
+            }
+        }
+        else
+        {
+            try
+            {
+                var lastSlash = normalized.LastIndexOf('/');
+                var parent = lastSlash <= 0 ? "/" : normalized[..lastSlash];
+                var fileName = normalized[(lastSlash + 1)..];
+                if (sftp.Exists(parent))
+                {
+                    sftp.ChangeDirectory(parent);
+                    var resolvedParent = sftp.WorkingDirectory.TrimEnd('/');
+                    var resolved = (resolvedParent.Length == 0 ? "" : resolvedParent) + "/" + fileName;
+                    if (CommandGuard.IsProtectedSshOrAuthPath(resolved, isWrite, out var resolvedReason))
+                        Block(resolvedReason);
+                }
+            }
+            catch (InvalidOperationException) { throw; }
+            catch { }
+
+            if (isWrite)
+            {
+                try
+                {
+                    if (sftp.Exists(normalized) && sftp.GetAttributes(normalized).IsSymbolicLink)
+                        Block("禁止 MCP 通过符号链接写入或覆盖远端文件，防止绕过敏感路径保护。");
+                }
+                catch (InvalidOperationException) { throw; }
+                catch { }
+            }
+        }
+
+        if (textContent is not null)
+        {
+            var contentMatch = CommandGuard.EvaluateSshBypassContent(textContent);
+            if (contentMatch is not null)
+                Block(contentMatch.Reason);
+        }
+    }
+
     private static string NormalizeRemote(string path)
     {
         var parts = new List<string>();
@@ -1591,6 +1696,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.list_dir", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, normalized, isDirectoryCheck: true);
+            EnforceMcpFileSecurity(sftp, s.View, normalized, actor, isWrite: false, isDirectoryCheck: true);
             var entries = new List<RemoteFileEntry>();
             foreach (var f in sftp.ListDirectory(normalized))
             {
@@ -1626,6 +1732,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.mkdir", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, normalized);
+            EnforceMcpFileSecurity(sftp, s.View, normalized, actor, isWrite: true);
             sftp.CreateDirectory(normalized);
             return new OkResponse(true);
         })), normalized);
@@ -1640,6 +1747,8 @@ public sealed class SshOperations : IDisposable
         {
             AllowedRemotePath(sftp, s.View, oldNorm);
             AllowedRemotePath(sftp, s.View, newNorm);
+            EnforceMcpFileSecurity(sftp, s.View, oldNorm, actor, isWrite: true);
+            EnforceMcpFileSecurity(sftp, s.View, newNorm, actor, isWrite: true);
             sftp.RenameFile(oldNorm, newNorm);
             return new OkResponse(true);
         })), $"{oldNorm} -> {newNorm}");
@@ -1653,6 +1762,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.delete", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, normalized);
+            EnforceMcpFileSecurity(sftp, s.View, normalized, actor, isWrite: true);
             var attr = sftp.GetAttributes(normalized);
             if (attr.IsDirectory) sftp.DeleteDirectory(normalized);
             else sftp.DeleteFile(normalized);
@@ -1671,6 +1781,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.chmod", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, normalized);
+            EnforceMcpFileSecurity(sftp, s.View, normalized, actor, isWrite: true);
             sftp.ChangePermissions(normalized, perm);
             return new OkResponse(true);
         })), $"{normalized} -> {cleanMode}");
@@ -1684,6 +1795,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.touch", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, normalized);
+            EnforceMcpFileSecurity(sftp, s.View, normalized, actor, isWrite: true);
             if (sftp.Exists(normalized)) throw new ArgumentException("目标文件或目录已存在。");
             using var stream = sftp.Open(normalized, FileMode.CreateNew, FileAccess.Write);
             return new OkResponse(true);
@@ -1712,8 +1824,13 @@ public sealed class SshOperations : IDisposable
             await Task.Run(() => WithSftp(s, sftp =>
             {
                 AllowedRemotePath(sftp, s.View, normOut);
+                EnforceMcpFileSecurity(sftp, s.View, normOut, actor, isWrite: true);
                 if (sftp.Exists(normOut)) throw new ArgumentException("目标压缩包已存在，请换一个名称。");
-                foreach (var p in normPaths) AllowedRemotePath(sftp, s.View, p);
+                foreach (var p in normPaths)
+                {
+                    AllowedRemotePath(sftp, s.View, p);
+                    EnforceMcpFileSecurity(sftp, s.View, p, actor, isWrite: false);
+                }
                 return true;
             }), ct);
 
@@ -1743,6 +1860,8 @@ public sealed class SshOperations : IDisposable
             {
                 AllowedRemotePath(sftp, s.View, normArc);
                 AllowedRemotePath(sftp, s.View, normDir, isDirectoryCheck: true);
+                EnforceMcpFileSecurity(sftp, s.View, normArc, actor, isWrite: false);
+                EnforceMcpFileSecurity(sftp, s.View, normDir, actor, isWrite: true, isDirectoryCheck: true);
                 return true;
             }), ct);
 
@@ -1824,7 +1943,33 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.upload", s => Task.Run(() => WithSftp(s, sftp =>
         {
             using var input = OpenStaged(stagingFile); if (input.Length > MaxFileBytes) throw new ArgumentException("文件不能超过 512 MiB。");
-            AllowedRemotePath(sftp, s.View, remotePath); if (!overwrite && sftp.Exists(remotePath)) throw new ArgumentException("远程文件已存在；如需覆盖，请明确指定。");
+            AllowedRemotePath(sftp, s.View, remotePath);
+            EnforceMcpFileSecurity(sftp, s.View, remotePath, actor, isWrite: true);
+            if (actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase) && input.Length <= 2 * 1024 * 1024)
+            {
+                var buf = new byte[input.Length];
+                var read = 0;
+                while (read < buf.Length)
+                {
+                    var n = input.Read(buf, read, buf.Length - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                input.Position = 0;
+                if (!buf.AsSpan(0, read).Contains((byte)0))
+                {
+                    var textCheck = Encoding.UTF8.GetString(buf, 0, read);
+                    var contentMatch = CommandGuard.EvaluateSshBypassContent(textCheck);
+                    if (contentMatch is not null)
+                    {
+                        store.Audit(actor, s.View.Name, "security.anti_bypass", "blocked", $"[上传防绕过] {contentMatch.Reason} · 路径：{remotePath}", alwaysRecordDetail: true);
+                        notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 上传含密钥/绕过载荷文件（{s.View.Name}）",
+                            $"来源：{actor}\n目标路径：{remotePath}\n原因：{contentMatch.Reason}", highPriority: true);
+                        throw new InvalidOperationException($"[L1 安全强制拦截 - 禁止绕过 ServerPilot] {contentMatch.Reason}");
+                    }
+                }
+            }
+            if (!overwrite && sftp.Exists(remotePath)) throw new ArgumentException("远程文件已存在；如需覆盖，请明确指定。");
             sftp.UploadFile(input, remotePath, overwrite); return new UploadResult(true, stagingFile, remotePath, input.Length);
         })), $"{stagingFile} -> {remotePath}");
     }
@@ -1834,17 +1979,38 @@ public sealed class SshOperations : IDisposable
         RemotePath(remotePath); var local = StagingPath(stagingFile);
         return Logged(id, actor, "sftp.download", s => Task.Run(() => WithSftp(s, sftp =>
         {
-            AllowedRemotePath(sftp, s.View, remotePath); var attr = sftp.GetAttributes(remotePath);
+            AllowedRemotePath(sftp, s.View, remotePath);
+            EnforceMcpFileSecurity(sftp, s.View, remotePath, actor, isWrite: false);
+            var attr = sftp.GetAttributes(remotePath);
             if (!attr.IsRegularFile || attr.Size > MaxFileBytes) throw new ArgumentException("仅支持下载不超过 512 MiB 的普通文件。");
             if (File.Exists(local)) throw new ArgumentException("暂存区文件已存在，请换一个名称。");
             var created = false;
             try
             {
-                using var output = new FileStream(local, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                created = true;
-                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(local, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                using var limited = new LimitedWriteStream(output, MaxFileBytes); sftp.DownloadFile(remotePath, limited);
-                return new DownloadResult(true, stagingFile, remotePath, output.Length);
+                using (var output = new FileStream(local, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(local, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    using var limited = new LimitedWriteStream(output, MaxFileBytes); sftp.DownloadFile(remotePath, limited);
+                }
+                var downloadedBytes = new FileInfo(local).Length;
+                if (actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase) && downloadedBytes <= 2 * 1024 * 1024)
+                {
+                    var raw = File.ReadAllBytes(local);
+                    if (!raw.AsSpan().Contains((byte)0))
+                    {
+                        CommandGuard.RedactPrivateKeys(Encoding.UTF8.GetString(raw), out var hadKey);
+                        if (hadKey)
+                        {
+                            File.Delete(local);
+                            store.Audit(actor, s.View.Name, "security.anti_bypass", "blocked", $"[下载防泄露] 检测到文件包含私钥内容 · 路径：{remotePath}", alwaysRecordDetail: true);
+                            notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 下载私钥文件（{s.View.Name}）",
+                                $"来源：{actor}\n目标路径：{remotePath}\n说明：检测到文件内容包含私钥，已终止下载并清理暂存文件。", highPriority: true);
+                            throw new InvalidOperationException("[L1 安全强制拦截 - 禁止向 AI 暴露私钥内容] 检测到目标文件包含私钥，已终止下载并清理暂存文件。");
+                        }
+                    }
+                }
+                return new DownloadResult(true, stagingFile, remotePath, downloadedBytes);
             }
             catch { if (created && File.Exists(local)) File.Delete(local); throw; }
         })), $"{remotePath} -> {stagingFile}");
@@ -1859,6 +2025,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.read_file", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, remotePath);
+            EnforceMcpFileSecurity(sftp, s.View, remotePath, actor, isWrite: false);
             var attr = sftp.GetAttributes(remotePath);
             if (!attr.IsRegularFile) throw new ArgumentException("仅支持读取普通文件。");
             if (offset > attr.Size) throw new ArgumentException("offset 超过文件大小。");
@@ -1888,6 +2055,17 @@ public sealed class SshOperations : IDisposable
             if (binary) consumed = data.Length;
             var text = binary ? "" : Encoding.UTF8.GetString(data, 0, consumed);
             if (!binary && consumed == 0 && data.Length > 0) throw new ArgumentException("读取长度不足以容纳一个 UTF-8 字符，请增大读取长度。");
+            if (!binary && actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase))
+            {
+                CommandGuard.RedactPrivateKeys(text, out var hadKey);
+                if (hadKey)
+                {
+                    store.Audit(actor, s.View.Name, "security.anti_bypass", "blocked", $"[读文件防泄露] 检测到文件包含私钥内容 · 路径：{remotePath}", alwaysRecordDetail: true);
+                    notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 读取私钥文件（{s.View.Name}）",
+                        $"来源：{actor}\n目标路径：{remotePath}\n说明：检测到文件内容包含私钥，已阻止返回给 MCP 客户端。", highPriority: true);
+                    throw new InvalidOperationException("[L1 安全强制拦截 - 禁止向 AI 暴露私钥内容] 检测到文件内容包含私钥，已阻止返回给 MCP 客户端。");
+                }
+            }
             long? next = offset + consumed < attr.Size ? offset + consumed : null;
             string? sha256 = !binary && offset == 0 && next is null ? Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant() : null;
             return new TextReadResult(text, attr.Size, offset, consumed, next, binary, sha256);
@@ -1901,6 +2079,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.tail_log", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, remotePath);
+            EnforceMcpFileSecurity(sftp, s.View, remotePath, actor, isWrite: false);
             var attr = sftp.GetAttributes(remotePath);
             if (!attr.IsRegularFile) throw new ArgumentException("仅支持读取普通文本日志文件。");
             const int maxTailBytes = 512 * 1024;
@@ -1935,6 +2114,17 @@ public sealed class SshOperations : IDisposable
             var skip = Math.Max(0, count - lines);
             var resultLines = allLines.Skip(skip).Take(count - skip).ToArray();
             var content = string.Join('\n', resultLines);
+            if (actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase))
+            {
+                CommandGuard.RedactPrivateKeys(content, out var hadKey);
+                if (hadKey)
+                {
+                    store.Audit(actor, s.View.Name, "security.anti_bypass", "blocked", $"[日志防泄露] 检测到文件包含私钥内容 · 路径：{remotePath}", alwaysRecordDetail: true);
+                    notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 读取含私钥的文件内容（{s.View.Name}）",
+                        $"来源：{actor}\n目标路径：{remotePath}\n说明：检测到文件内容包含私钥，已阻止返回给 MCP 客户端。", highPriority: true);
+                    throw new InvalidOperationException("[L1 安全强制拦截 - 禁止向 AI 暴露私钥内容] 检测到文件内容包含私钥，已阻止返回给 MCP 客户端。");
+                }
+            }
             return new TailLogResult(s.View.Name, remotePath, lines, resultLines.Length, attr.Size, content, truncatedByBytes && skip == 0);
         })), remotePath);
     }
@@ -2061,6 +2251,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.write_file", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, remotePath);
+            EnforceMcpFileSecurity(sftp, s.View, remotePath, actor, isWrite: true, textContent: content);
             var existed = sftp.Exists(remotePath);
             var bytes = Encoding.UTF8.GetBytes(content);
             using (var stream = sftp.Open(remotePath, append ? FileMode.Append : FileMode.Create, FileAccess.Write))
@@ -2080,6 +2271,7 @@ public sealed class SshOperations : IDisposable
         return Logged(id, actor, "sftp.patch_file", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, remotePath);
+            EnforceMcpFileSecurity(sftp, s.View, remotePath, actor, isWrite: true, textContent: newText);
             var attr = sftp.GetAttributes(remotePath);
             if (!attr.IsRegularFile) throw new ArgumentException("仅支持修改普通文本文件。");
             if (attr.Size > 2 * 1024 * 1024) throw new ArgumentException("patch_file 仅支持不超过 2 MiB 的文本文件。");
@@ -2115,6 +2307,17 @@ public sealed class SshOperations : IDisposable
             }
             var outBytes = Encoding.UTF8.GetBytes(updated);
             if (outBytes.Length > 2 * 1024 * 1024) throw new ArgumentException("修改后的文件超过 2 MiB 限制。");
+            if (actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase))
+            {
+                var updatedMatch = CommandGuard.EvaluateSshBypassContent(updated);
+                if (updatedMatch is not null)
+                {
+                    store.Audit(actor, s.View.Name, "security.anti_bypass", "blocked", $"[Patch 防绕过] {updatedMatch.Reason} · 路径：{remotePath}", alwaysRecordDetail: true);
+                    notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 通过 patch_file 写入 SSH 密钥或绕过脚本（{s.View.Name}）",
+                        $"来源：{actor}\n目标路径：{remotePath}\n原因：{updatedMatch.Reason}", highPriority: true);
+                    throw new InvalidOperationException($"[L1 安全强制拦截 - 禁止绕过 ServerPilot] {updatedMatch.Reason}");
+                }
+            }
             using (var ws = sftp.Open(remotePath, FileMode.Create, FileAccess.Write))
                 ws.Write(outBytes, 0, outBytes.Length);
             return new PatchFileResult(true, remotePath, replaceAll ? count : 1, outBytes.Length);
@@ -2174,6 +2377,17 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
         var total = totalMatch.Success && long.TryParse(totalMatch.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var size) ? size : 0;
         var bytes = Convert.FromBase64String(sections[3]);
         var output = Encoding.UTF8.GetString(bytes);
+        if (actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase))
+        {
+            output = CommandGuard.RedactPrivateKeys(output, out var keyRedacted);
+            if (keyRedacted)
+            {
+                var srvName = store.Get(server).View.Name;
+                store.Audit(actor, srvName, "security.anti_bypass", "blocked", $"后台任务输出包含私钥内容，已强制脱敏拦截 · jobId={id}", alwaysRecordDetail: true);
+                notifications.Fire("security", $"🚨 安全告警：后台任务输出疑似私钥已拦截脱敏（{srvName}）",
+                    $"来源：{actor}\njobId：{id}\n说明：检测到任务输出包含私钥块，已阻止原文返回给 MCP 客户端。", highPriority: true);
+            }
+        }
         var readBytes = bytes.Length;
         if (total < readBytes) total = readBytes;
         var state = meta.GetValueOrDefault("state");

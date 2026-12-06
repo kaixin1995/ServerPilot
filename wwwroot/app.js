@@ -71,7 +71,7 @@ let probeTimer = null;
 let snippets = [];
 let tokens = [];
 let mcpClients = [];
-let allowDirectConnect = true;
+let allowDirectConnect = false;
 let directRiskConfirmedServerId = '';
 let selected = null;
 let lastCreatedKey = null;
@@ -448,7 +448,7 @@ async function showApp() {
   $('#app').classList.remove('hidden');
   renderMcpSnippets();
   const initialView = viewFromPath(location.pathname);
-  await api('/api/settings').then(s => { allowDirectConnect = s.allowDirectConnect ?? true; }).catch(() => {});
+  await api('/api/settings').then(s => { allowDirectConnect = s.allowDirectConnect ?? false; }).catch(() => {});
   await Promise.all([
     loadSharedKeys(),
     loadServers(),
@@ -3337,7 +3337,7 @@ async function loadSettings() {
     const s = await api('/api/settings');
     $('#set-audit-details').checked = s.auditRecordDetails;
     $('#set-admin-mcp').checked = s.allowAdminPasswordForMcp;
-    allowDirectConnect = s.allowDirectConnect ?? true;
+    allowDirectConnect = s.allowDirectConnect ?? false;
     if ($('#set-allow-direct')) $('#set-allow-direct').checked = allowDirectConnect;
     syncDirectUiState();
     $('#set-guard-enabled').checked = s.commandGuardEnabled ?? true;
@@ -3431,7 +3431,7 @@ $('#settings-form').onsubmit = async e => {
       body: {
         auditRecordDetails: $('#set-audit-details').checked,
         allowAdminPasswordForMcp: $('#set-admin-mcp').checked,
-        allowDirectConnect: $('#set-allow-direct')?.checked ?? true,
+        allowDirectConnect: $('#set-allow-direct')?.checked ?? false,
         commandGuardEnabled: $('#set-guard-enabled').checked,
         commandGuardBlockMcpHighRisk: $('#set-guard-mcp-block').checked,
         commandGuardCustomRules: $('#set-guard-custom').value,

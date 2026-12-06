@@ -348,6 +348,17 @@ public static class CommandExplainer
                 return new($"请求/探测网络地址 {(string.IsNullOrEmpty(url) ? "" : url)}", "一般用于检查接口连通性或读取网页响应。", 0, url);
             }
 
+            case "ssh-keygen" or "ssh-copy-id" or "dropbearkey" or "puttygen":
+                return new($"生成或分发 SSH 密钥 ({exe}){sudoTag}", "⚠️ 极高风险：会生成新 SSH 密钥或向目标主机写入登录公钥，可能绕过 ServerPilot 权限边界建立直连！", 3, exe);
+
+            case "useradd" or "adduser" or "usermod" or "passwd" or "chpasswd" or "visudo":
+                return new($"管理系统账号或登录凭据 ({exe}){sudoTag}", "⚠️ 极高风险：会新建账号、修改登录密码或变更 sudo 提权配置，可能留下绕过面板的登录入口！", 3, nonFlags.FirstOrDefault() ?? exe);
+
+            case "ssh" or "autossh":
+                if (args.Any(a => a.StartsWith("-R", StringComparison.Ordinal) || a.StartsWith("-L", StringComparison.Ordinal) || a.StartsWith("-D", StringComparison.Ordinal)))
+                    return new($"建立 SSH 端口转发或反向隧道 ({exe})", "⚠️ 极高风险：会在服务器与外部主机之间打通隧道或端口转发，绕过面板网络与审计控制！", 3, exe);
+                return new($"发起外部 SSH 连接 ({exe})", "将从该服务器发起出站 SSH 连接。", 1, nonFlags.FirstOrDefault());
+
             case "sed":
                 if (args.Any(a => a == "-i" || a.StartsWith("-i", StringComparison.Ordinal)))
                     return new($"原地修改文本文件 {nonFlags.LastOrDefault() ?? ""}", $"将直接改写文件 {nonFlags.LastOrDefault() ?? ""} 的内容。", 1, nonFlags.LastOrDefault());
@@ -370,6 +381,10 @@ public static class CommandExplainer
             case "ps" or "top" or "htop" or "free" or "uptime" or "uname" or "hostname" or "whoami" or "id" or "ss" or "netstat" or "ip" or "ifconfig" or "journalctl" or "dmesg" or "lsblk" or "lscpu" or "ping" or "dig" or "nslookup" or "w" or "last":
                 return new($"查询系统/网络状态 ({exe})", "纯只读状态巡检命令，不会对服务器产生写入或中断影响。", 0, nonFlags.FirstOrDefault());
         }
+
+        // SSH authorized_keys / .ssh / sshd_config fallback
+        if (Regex.IsMatch(seg, @"authorized_keys2?|authorized_principals|/\.ssh\b|sshd_config", RxOpts, RxTimeout))
+            return new($"操作 SSH 密钥或登录配置 ({exe})", "⚠️ 极高风险：涉及 SSH 授权公钥、私钥目录或 sshd 登录配置，可能绕过 ServerPilot 建立未受控直连！", 3, exe);
 
         // Database DROP / TRUNCATE fallback
         if (Regex.IsMatch(seg, @"\b(DROP\s+(DATABASE|TABLE|SCHEMA)|TRUNCATE\s+TABLE|FLUSHALL|FLUSHDB)\b", RxOpts, RxTimeout))

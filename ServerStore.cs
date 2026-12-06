@@ -663,7 +663,7 @@ public sealed class ServerStore(AppOptions options)
                     clauses.Add("(action LIKE 'ssh.%' OR action LIKE 'sftp.%' OR action LIKE 'docker.%' OR action LIKE 'service.%')");
                     break;
                 case "security":
-                    clauses.Add("(action LIKE 'command.guard%' OR action LIKE 'auth.%' OR action = 'mcp.auth_failed')");
+                    clauses.Add("(action LIKE 'command.guard%' OR action LIKE 'security.%' OR action LIKE 'auth.%' OR action = 'mcp.auth_failed')");
                     break;
             }
         }
@@ -2322,7 +2322,7 @@ public sealed class ServerStore(AppOptions options)
     public bool GetCommandGuardEnabled() => GetSetting("command_guard_enabled") != "0";
     public bool GetCommandGuardBlockMcpHighRisk() => GetSetting("command_guard_block_mcp") != "0";
     public string GetCommandGuardCustomRules() => GetSetting("command_guard_custom_rules") ?? "";
-    public bool GetAllowDirectConnect() => GetSetting("allow_direct_connect") != "0";
+    public bool GetAllowDirectConnect() => GetSetting("allow_direct_connect") == "1";
 
     public string GetSessionEpoch()
     {
@@ -2708,7 +2708,7 @@ public sealed class ServerStore(AppOptions options)
         SetSetting("command_guard_enabled", (bundle.CommandGuardEnabled ?? true) ? "1" : "0");
         SetSetting("command_guard_block_mcp", (bundle.CommandGuardBlockMcpHighRisk ?? true) ? "1" : "0");
         SetSetting("command_guard_custom_rules", bundle.CommandGuardCustomRules ?? "");
-        SetSetting("allow_direct_connect", (bundle.AllowDirectConnect ?? true) ? "1" : "0");
+        SetSetting("allow_direct_connect", (bundle.AllowDirectConnect ?? false) ? "1" : "0");
         foreach (var s in bundle.Servers) ServerChanged?.Invoke(s.View.Id);
         if (keysImported > 0) SafeWriteAutoKeyBackup();
         Audit("web", "-", "backup.import", "success", $"servers={serversImported},keys={keysImported},snippets={snippetsImported}");
