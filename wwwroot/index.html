@@ -2339,8 +2339,8 @@
 <dialog id="vault-recovery-dialog" style="width:min(540px,calc(100vw - 28px))">
   <div class="dialog-header">
     <div>
-      <h2>🗝️ 请立即离线保存 Vault 恢复密钥</h2>
-      <p>此恢复密钥仅在本次显示一次，ServerPilot 不会以明文保存在任何位置。若遗忘 Vault 主口令，这是解封数据库的唯一备用凭证。</p>
+      <h2 id="vault-recovery-title">🗝️ 请立即离线保存 Vault 恢复密钥</h2>
+      <p id="vault-recovery-desc">此恢复密钥仅在本次显示一次，ServerPilot 不会以明文保存在任何位置。若遗忘 Vault 主口令，这是解封数据库的唯一备用凭证。</p>
     </div>
   </div>
   <div style="margin:12px 0;padding:12px;border-radius:8px;border:1px solid var(--line);background:var(--bg-soft,#f8fafc)">
@@ -2468,6 +2468,27 @@
     <div class="dialog-footer">
       <button type="button" class="button secondary" data-close="tier-unlock-dialog">取消</button>
       <button type="submit" class="button primary">🔓 临时解锁</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tier-change-pass-dialog" style="width:min(480px,calc(100vw - 28px))">
+  <form id="tier-change-pass-form">
+    <div class="dialog-header">
+      <div>
+        <h2 id="tier-cp-title">🔑 修改安全域解锁口令</h2>
+        <p>新口令须与管理员登录密码不同（10–1024 位）；原一次性恢复密钥（SPVT-...）继续有效。</p>
+      </div>
+      <button type="button" class="close" data-close="tier-change-pass-dialog"></button>
+    </div>
+    <input type="hidden" id="tier-cp-tier">
+    <label>当前安全域口令<input id="tier-cp-cur" type="password" required autocomplete="off"></label>
+    <label>新安全域口令（10–1024 位）<input id="tier-cp-new" type="password" minlength="10" maxlength="1024" required autocomplete="new-password"></label>
+    <label>确认新安全域口令<input id="tier-cp-confirm" type="password" minlength="10" maxlength="1024" required autocomplete="new-password"></label>
+    <p id="tier-cp-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="tier-change-pass-dialog">取消</button>
+      <button type="submit" class="button primary">保存新口令</button>
     </div>
   </form>
 </dialog>

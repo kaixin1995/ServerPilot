@@ -171,11 +171,13 @@ public sealed class MfaSecurityService
         if (string.IsNullOrWhiteSpace(input)) return false;
         var clean = input.Trim();
 
+        bool totpEnabled;
         string? encSecret;
         long lastStep;
         List<string> recHashes;
         lock (_gate)
         {
+            totpEnabled = _config.TotpEnabled;
             encSecret = _config.TotpSecretEnc;
             lastStep = _lastAcceptedTotpStep;
             recHashes = _config.RecoveryCodeHashes.ToList();
@@ -183,7 +185,7 @@ public sealed class MfaSecurityService
 
         // Try 6-digit TOTP first
         var digitsOnly = new string(clean.Where(char.IsDigit).ToArray());
-        if (_config.TotpEnabled && !string.IsNullOrEmpty(encSecret) && digitsOnly.Length == TotpDigits)
+        if (totpEnabled && !string.IsNullOrEmpty(encSecret) && digitsOnly.Length == TotpDigits)
         {
             var secret = DecryptSecret(encSecret);
             try

@@ -140,6 +140,13 @@ builder.Services.AddMcpServer(o =>
 
 var app = builder.Build();
 app.Services.GetRequiredService<ServerStore>().Initialize();
+var startupTierVault = app.Services.GetRequiredService<TierVaultManager>();
+var startupStore = app.Services.GetRequiredService<ServerStore>();
+var startupTermMgr = app.Services.GetRequiredService<TerminalSessionManager>();
+startupTierVault.TierSealed += tier =>
+{
+    try { startupTermMgr.CloseSessionsForServers(startupStore.ListServerIdsByTier(tier)); } catch { }
+};
 var startupPasswords = app.Services.GetRequiredService<AdminPasswordStore>();
 if (vaultKeyManager.IsSealed)
     app.Logger.LogInformation("保险库处于密封锁定状态 (vault_sealed)：主加密密钥尚未加载进内存，请登录 Web 面板使用 Vault 主口令或恢复密钥解锁。");
@@ -406,8 +413,8 @@ app.MapPost("/api/login/mfa", async Task<IResult> (MfaLoginVerifyInput input, Mf
 
 app.MapPost("/api/mfa/webauthn/login/options", IResult (WebAuthnLoginOptionsInput input, MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
 {
-    if (string.IsNullOrWhiteSpace(input.MfaToken))
-        throw new ArgumentException("缺少 MFA 登录令牌。");
+    if (string.IsNullOrWhiteSpace(input.MfaToken) || mfa.PeekPendingLogin(input.MfaToken, ClientIp(ctx)) is null)
+        throw new UnauthorizedAccessException("MFA 登录会话已过期或无效，请返回重新输入管理员密码。");
     var rpId = ctx.Request.Host.Host;
     return TypedResults.Ok(mfa.BeginPasskeyAssertion(rpId));
 })).RequireRateLimiting("login");
@@ -494,15 +501,17 @@ api.MapPost("/vault/unseal", IResult (VaultUnsealInput input, VaultKeyManager va
     }
 }).RequireRateLimiting("login");
 
-api.MapPost("/vault/seal", (VaultKeyManager vault, ServerStore store, SshOperations ssh, TerminalSessionManager termMgr, StagingDownloadTokenService downloadTokens, NotificationService notifications, HttpContext ctx) => Safe(() =>
+api.MapPost("/vault/seal", (VaultKeyManager vault, TierVaultManager tierVault, ServerStore store, SshOperations ssh, TerminalSessionManager termMgr, StagingDownloadTokenService downloadTokens, NotificationService notifications, HttpContext ctx) => Safe(() =>
 {
     var closedTerms = termMgr.CloseAll();
     downloadTokens.RevokeAll();
     ssh.CloseAllConnectionsForSeal();
+    var sealedTiers = tierVault.SealAllTiers();
+    var tierSuffix = sealedTiers.Count > 0 ? $"，并同步密封擦除隔离安全域（{string.Join("/", sealedTiers)}）内存 DEK" : "";
     notifications.Fire("sensitive", "🔒 安全通知：ServerPilot 保险库已进入密封锁定状态",
-        $"触发 IP：{ClientIp(ctx)}\n操作：内存 DEK 已清零擦除，全部远程连接及 MCP 已停止\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}", highPriority: true);
+        $"触发 IP：{ClientIp(ctx)}\n操作：主库与全部隔离安全域内存 DEK 已清零擦除{tierSuffix}，全部远程连接及 MCP 已停止\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}", highPriority: true);
     vault.Seal();
-    store.Audit("web", "-", "vault.seal", "success", $"手动锁定保险库：已擦除内存 DEK，断开全部 SSH/SFTP 连接与 {closedTerms} 个 WebSSH 会话", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    store.Audit("web", "-", "vault.seal", "success", $"手动锁定保险库：已擦除主库内存 DEK{tierSuffix}，断开全部 SSH/SFTP 连接与 {closedTerms} 个 WebSSH 会话", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
     return TypedResults.Ok(store.GetVaultStatus());
 }));
 
@@ -697,8 +706,9 @@ api.MapPost("/mfa/webauthn/register/verify", (WebAuthnRegisterFinishInput input,
     notifications.Fire("sensitive", "👆 安全升级：已绑定新的 Passkey 指纹/硬件设备", $"设备名：{input.Name}\n来源 IP：{ClientIp(ctx)}", highPriority: true);
     return TypedResults.Ok(status);
 }));
-api.MapDelete("/mfa/webauthn/{id}", (string id, MfaSecurityService mfa, ServerStore store, HttpContext ctx) => Safe(() =>
+api.MapDelete("/mfa/webauthn/{id}", (string id, string? stepUpToken, MfaSecurityService mfa, ServerStore store, HttpContext ctx) => Safe(() =>
 {
+    mfa.EnsureStepUpIfMfaEnabled(stepUpToken, ClientIp(ctx), "移除 Passkey 设备");
     if (!mfa.RemovePasskey(id)) throw new ArgumentException("未找到该 Passkey 设备。");
     store.Audit("web", "-", "mfa.passkey_remove", "success", $"已移除 Passkey 设备 ({id})", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
     return TypedResults.Ok(mfa.GetStatus());

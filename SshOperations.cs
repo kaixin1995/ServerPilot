@@ -98,7 +98,7 @@ public sealed class SshOperations : IDisposable
     public void ReloadSnapshotsFromStore(HashSet<string>? onlyServerIds = null)
     {
         if (vault.IsSealed) return;
-        var enabledIds = store.List().Where(s => !s.Disabled && !s.TierLocked).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var enabledIds = store.List().Where(s => !s.Disabled && !s.TierLocked && !s.IsCanary).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var snap in store.LoadSnapshots(onlyServerIds))
         {
             if (!enabledIds.Contains(snap.ServerId)) continue;
@@ -141,7 +141,7 @@ public sealed class SshOperations : IDisposable
         lock (_alertStateLock) { _alertStates.Clear(); }
     }
 
-    private void GuardServerAccess(StoredServer server, string actor)
+    private void GuardServerAccess(StoredServer server, string actor, bool countTowardBurst = true)
     {
         if (server.View.IsCanary)
         {
@@ -158,7 +158,7 @@ public sealed class SshOperations : IDisposable
             throw new InvalidOperationException("触发安全蜜罐告警：操作已拦截并已上报安全审计。");
         }
 
-        if (!ServerStore.BatchDecryptScope.Value)
+        if (countTowardBurst && !ServerStore.BatchDecryptScope.Value)
         {
             var burst = security.RecordCredentialAccess(actor, server.View.Id, store.GetAnomalyThresholdPerMin());
             if (burst.Triggered)
@@ -881,6 +881,7 @@ public sealed class SshOperations : IDisposable
     public TerminalSession OpenTerminal(string id, int cols, int rows, string actor)
     {
         var server = store.Get(id);
+        GuardServerAccess(server, actor, countTowardBurst: true);
         var c = (uint)Math.Clamp(cols, 20, 400);
         var r = (uint)Math.Clamp(rows, 5, 200);
         var tunnel = BuildJumpTunnel(server);
@@ -907,7 +908,7 @@ public sealed class SshOperations : IDisposable
     // --- Server Snapshot / Health Monitoring ---
     public List<ServerSnapshot> GetCachedSnapshots()
     {
-        var enabledIds = store.List().Where(s => !s.Disabled).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var enabledIds = store.List().Where(s => !s.Disabled && !s.TierLocked && !s.IsCanary).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         return _snapshots.Values.Where(s => enabledIds.Contains(s.ServerId)).OrderBy(s => s.ServerName, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
@@ -923,6 +924,7 @@ public sealed class SshOperations : IDisposable
                 server.View.Id, server.View.Name, false, 0, DateTimeOffset.UtcNow.ToString("O"),
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "服务器已禁用，跳过扫描");
         }
+        GuardServerAccess(server, actor, countTowardBurst: actor.StartsWith("mcp", StringComparison.OrdinalIgnoreCase));
         _snapshots.TryGetValue(server.View.Id, out var prev);
         var hasRecentNetBaseline = lite && prev is { Online: true, NetRxTotalBytes: not null, NetTxTotalBytes: not null }
             && DateTimeOffset.TryParse(prev.CheckedAt, out var prevCheckedAt)

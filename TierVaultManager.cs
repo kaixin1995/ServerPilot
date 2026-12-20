@@ -30,6 +30,7 @@ public sealed class TierVaultManager : IDisposable
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
     public static readonly string[] IsolatedTiers = ["production", "core"];
+    public event Action<string>? TierSealed;
 
     private sealed class TierState
     {
@@ -256,7 +257,10 @@ public sealed class TierVaultManager : IDisposable
     public bool SealTier(string tier)
     {
         var st = GetState(tier);
-        lock (st.Gate) return SealLocked(st);
+        bool hadDek;
+        lock (st.Gate) hadDek = SealLocked(st);
+        if (hadDek) try { TierSealed?.Invoke(st.Tier); } catch { }
+        return hadDek;
     }
 
     public List<string> SealAllTiers()
@@ -269,6 +273,8 @@ public sealed class TierVaultManager : IDisposable
                 if (SealLocked(st)) sealedNow.Add(st.Tier);
             }
         }
+        foreach (var t in sealedNow)
+            try { TierSealed?.Invoke(t); } catch { }
         return sealedNow;
     }
 

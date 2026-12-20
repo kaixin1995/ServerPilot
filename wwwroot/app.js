@@ -845,7 +845,7 @@ function applyProbeInterval() {
   if (sec > 0) {
     probeTimer = setInterval(() => {
       if (document.visibilityState === 'visible' && currentView === 'servers' && servers.length && collectingSnapshots.size === 0) {
-        const enabledIds = servers.filter(s => !s.disabled).map(s => s.id);
+        const enabledIds = servers.filter(s => !s.disabled && !s.tierLocked && !s.isCanary).map(s => s.id);
         if (enabledIds.length) collectSnapshots(enabledIds, { silent: true, lite: true });
       }
     }, sec * 1000);
@@ -862,7 +862,7 @@ function applyViewMode(mode) {
 }
 
 async function collectSnapshots(ids, { silent = false, lite = false } = {}) {
-  const enabledSet = new Set(servers.filter(s => !s.disabled).map(s => s.id));
+  const enabledSet = new Set(servers.filter(s => !s.disabled && !s.tierLocked && !s.isCanary).map(s => s.id));
   const queue = [...new Set(ids)].filter(id => id && enabledSet.has(id) && !collectingSnapshots.has(id));
   if (!queue.length) return;
   queue.forEach(id => collectingSnapshots.add(id));
@@ -889,7 +889,7 @@ async function collectSnapshots(ids, { silent = false, lite = false } = {}) {
 }
 
 function collectMissingSnapshots() {
-  const missing = servers.filter(s => !s.disabled && !snapshots.has(s.id)).map(s => s.id);
+  const missing = servers.filter(s => !s.disabled && !s.tierLocked && !s.isCanary && !snapshots.has(s.id)).map(s => s.id);
   if (missing.length) collectSnapshots(missing, { silent: true });
 }
 
@@ -968,23 +968,27 @@ function renderServers() {
 
   $('#server-cards').innerHTML = filtered.map(s => {
     const isDisabled = !!s.disabled;
-    const snap = isDisabled ? null : snapshots.get(s.id);
-    const isCollecting = !isDisabled && collectingSnapshots.has(s.id);
+    const isTierLocked = !!s.tierLocked;
+    const isCanary = !!s.isCanary;
+    const snap = (isDisabled || isTierLocked) ? null : snapshots.get(s.id);
+    const isCollecting = !isDisabled && !isTierLocked && !isCanary && collectingSnapshots.has(s.id);
     const dotCls = isDisabled ? 'disabled' : (snap ? (snap.online ? 'online' : 'offline') : '');
     const jumpName = s.jumpServerId ? byId.get(s.jumpServerId) : null;
     const sharedKeyName = s.sharedKeyId ? keyById.get(s.sharedKeyId) : null;
     const latCls = snap?.latencyMs >= 180 ? 'warn' : (snap?.latencyMs <= 50 ? 'ok' : 'blue');
     const latencyBadge = isDisabled
       ? '<span class="badge">已禁用</span>'
-      : (isCollecting && !snap?.online
-        ? '<span class="badge blue">采集中…</span>'
-        : (snap?.online
-          ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
-          : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : '')));
+      : (isTierLocked
+        ? '<span class="badge warn">🔒 已锁定</span>'
+        : (isCollecting && !snap?.online
+          ? '<span class="badge blue">采集中…</span>'
+          : (snap?.online
+            ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
+            : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : ''))));
 
     const osLine = snap?.online
       ? [snap.osName, snap.uptime ? `运行 ${snap.uptime}` : ''].filter(Boolean).join(' · ')
-      : (s.notes || (isDisabled ? '已禁用停用（暂不扫描）' : 'SSH 主机'));
+      : (s.notes || (isDisabled ? '已禁用停用（暂不扫描）' : (isTierLocked ? '安全域已锁定，请先临时解锁后查看与操作' : 'SSH 主机')));
 
     // Clean low-noise asset metadata line (separated from alert/tag badges)
     const metaParts = [];
@@ -1009,17 +1013,21 @@ function renderServers() {
       : '';
     const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
     const cardCls = isDisabled ? ' disabled' : (snap && !snap.online ? ' offline' : '');
-    const rightAction = isDisabled
+    const rightAction = (isDisabled || isTierLocked || isCanary)
       ? ''
       : `<button type="button" class="link-button secondary-action" style="padding:2px 6px;font-size:11px" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>`;
     const footActions = isDisabled
       ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>
          <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（测试 / 启用 / 删除）">···</button>`
-      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
-         <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
-         ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
-         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`;
+      : (isTierLocked
+        ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">🔓 解锁</button>
+           <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
+           <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（解锁 / 禁用 / 删除）">···</button>`
+        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
+           <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
+           ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
+           <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`);
 
     return `<article class="probe-card${cardCls}">
       <div class="probe-head">
@@ -1049,14 +1057,23 @@ function renderServers() {
 
   $('#server-rows').innerHTML = filtered.map(s => {
     const isDisabled = !!s.disabled;
-    const snap = isDisabled ? null : snapshots.get(s.id);
+    const isTierLocked = !!s.tierLocked;
+    const snap = (isDisabled || isTierLocked) ? null : snapshots.get(s.id);
     const dotCls = isDisabled ? 'disabled' : (snap ? (snap.online ? 'online' : 'offline') : '');
     const jumpName = s.jumpServerId ? byId.get(s.jumpServerId) : null;
     const sharedKeyName = s.sharedKeyId ? keyById.get(s.sharedKeyId) : null;
     const latency = isDisabled
       ? '<span class="badge">已禁用</span>'
-      : (snap?.online ? `<span class="badge blue" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>` : '');
-    const tableFail = !isDisabled && snap?.online && snap.failedServices > 0
+      : (isTierLocked
+        ? '<span class="badge warn">🔒 已锁定</span>'
+        : (snap?.online ? `<span class="badge blue" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>` : ''));
+    const tierBadge = s.securityTier === 'production'
+      ? `<span class="badge ${isTierLocked ? 'warn' : 'ok'}">${isTierLocked ? '生产域 🔒' : '生产域 🔓'}</span>`
+      : (s.securityTier === 'core'
+        ? `<span class="badge ${isTierLocked ? 'danger' : 'warn'}">${isTierLocked ? '核心域 🔒禁MCP' : '核心域 🔓禁MCP'}</span>`
+        : '');
+    const canaryBadge = s.isCanary ? '<span class="badge warn">🪤 诱饵</span>' : '';
+    const tableFail = !isDisabled && !isTierLocked && snap?.online && snap.failedServices > 0
       ? `<button type="button" class="badge danger" data-action="failed-services" data-id="${s.id}" title="点击查看异常服务列表与日志">异常服务 ${snap.failedServices} ▾</button>`
       : '';
     const netText = snap?.online && snap.netRxBytesPerSec != null
@@ -1066,17 +1083,21 @@ function renderServers() {
       ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>
          <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
-      : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
-         <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
-         ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
-         <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`;
+      : (isTierLocked
+        ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">🔓 解锁</button>
+           <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
+           <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
+        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
+           <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
+           ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
+           <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`);
     return `<tr class="${isDisabled ? 'row-disabled' : ''}">
       <td>
         <div class="server-cell">
           <div class="server-icon">${lineIcon('server')}<span class="status-dot ${dotCls}"></span></div>
           <div>
             <div class="server-name">${escapeHtml(s.name)}${jumpName ? `<span class="badge blue">跳板: ${escapeHtml(jumpName)}</span>` : ''}</div>
-            <div class="server-sub">${escapeHtml(s.notes || (snap?.osName || (isDisabled ? '已禁用' : 'SSH 主机')))}</div>
+            <div class="server-sub">${escapeHtml(s.notes || (snap?.osName || (isDisabled ? '已禁用' : (isTierLocked ? '安全域已锁定' : 'SSH 主机'))))}</div>
           </div>
         </div>
       </td>
@@ -1084,6 +1105,8 @@ function renderServers() {
         <div class="mono" style="font-size:12.5px">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
         <div class="server-sub">
           ${sharedKeyName ? `<span class="badge blue">密钥: ${escapeHtml(sharedKeyName)}</span>` : `<span class="badge key">${s.authType === 'password' ? '密码' : '独立私钥'}</span>`}
+          ${tierBadge}
+          ${canaryBadge}
           ${s.useServiceKey ? '<span class="badge">服务端密钥</span>' : ''}
           ${s.proxy ? '<span class="badge">代理</span>' : ''}
           ${latency}
@@ -1987,6 +2010,10 @@ function showRowActionMenu(btn, serverId) {
 async function runServerAction(s, action, btn = null) {
   if (!s || !action) return;
   try {
+    if (action === 'unlock-tier' || (s.tierLocked && ['snapshot', 'edit', 'terminal', 'sftp', 'operate', 'test', 'direct', 'failed-services'].includes(action))) {
+      openTierUnlockDialog(s.securityTier);
+      return;
+    }
     if (action === 'snapshot') await collectSnapshots([s.id]);
     if (action === 'failed-services') openFailedServicesDialog(s);
     if (action === 'direct') openDirectDialog(s);
@@ -2012,7 +2039,7 @@ async function runServerAction(s, action, btn = null) {
       const updated = await api(`/api/servers/${s.id}/disabled`, { method: 'POST', body: { disabled: nextDisabled } });
       if (nextDisabled) snapshots.delete(s.id);
       await loadServers();
-      if (!nextDisabled && updated?.id) collectSnapshots([updated.id], { silent: true });
+      if (!nextDisabled && updated?.id && !updated.tierLocked && !updated.isCanary) collectSnapshots([updated.id], { silent: true });
       toast(nextDisabled ? `已禁用「${s.name}」，MCP 已隐藏且不再扫描` : `已启用「${s.name}」，恢复 MCP 访问与探针扫描`);
     }
     if (action === 'delete' && confirm(`确认删除服务器「${s.name}」？此操作不会影响远端主机。`)) {
@@ -3653,8 +3680,23 @@ $('#vault-unseal-form')?.addEventListener('submit', async e => {
   }
 });
 
-function showRecoveryKeyModal(recoveryKey) {
+let lastRecoveryKeyMeta = {
+  title: '🗝️ 请立即离线保存 Vault 恢复密钥',
+  desc: '此恢复密钥仅在本次显示一次，ServerPilot 不会以明文保存在任何位置。若遗忘 Vault 主口令，这是解封数据库的唯一备用凭证。',
+  filePrefix: 'serverpilot-vault-recovery',
+  headerLabel: 'ServerPilot Vault 一次性离线恢复密钥'
+};
+
+function showRecoveryKeyModal(recoveryKey, meta = null) {
   lastRecoveryKeyShown = recoveryKey || '';
+  lastRecoveryKeyMeta = {
+    title: meta?.title || '🗝️ 请立即离线保存 Vault 恢复密钥',
+    desc: meta?.desc || '此恢复密钥仅在本次显示一次，ServerPilot 不会以明文保存在任何位置。若遗忘 Vault 主口令，这是解封数据库的唯一备用凭证。',
+    filePrefix: meta?.filePrefix || 'serverpilot-vault-recovery',
+    headerLabel: meta?.headerLabel || 'ServerPilot Vault 一次性离线恢复密钥'
+  };
+  if ($('#vault-recovery-title')) $('#vault-recovery-title').textContent = lastRecoveryKeyMeta.title;
+  if ($('#vault-recovery-desc')) $('#vault-recovery-desc').textContent = lastRecoveryKeyMeta.desc;
   if ($('#vault-recovery-key-text')) $('#vault-recovery-key-text').textContent = lastRecoveryKeyShown;
   if ($('#vault-recovery-ack')) $('#vault-recovery-ack').checked = false;
   if ($('#vault-recovery-done')) $('#vault-recovery-done').disabled = true;
@@ -3666,11 +3708,11 @@ $('#vault-recovery-ack')?.addEventListener('change', e => {
 });
 $('#vault-recovery-copy')?.addEventListener('click', () => copyText(lastRecoveryKeyShown, '已复制恢复密钥，请立即保存至离线安全位置'));
 $('#vault-recovery-download')?.addEventListener('click', () => {
-  const content = `ServerPilot Vault 一次性离线恢复密钥\n签发时间：${new Date().toISOString()}\n恢复密钥：${lastRecoveryKeyShown}\n\n警告：请将该文件保存到离线加密盘或密码管理器，不要存放在与 ServerPilot 同一台服务器的数据目录内。\n`;
+  const content = `${lastRecoveryKeyMeta.headerLabel}\n签发时间：${new Date().toISOString()}\n恢复密钥：${lastRecoveryKeyShown}\n\n警告：请将该文件保存到离线加密盘或密码管理器，不要存放在与 ServerPilot 同一台服务器的数据目录内。\n`;
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `serverpilot-vault-recovery-${new Date().toISOString().slice(0, 10)}.txt`;
+  a.download = `${lastRecoveryKeyMeta.filePrefix}-${new Date().toISOString().slice(0, 10)}.txt`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 });
@@ -3992,10 +4034,11 @@ function renderZeroTrustCards() {
       const statusText = !t.initialized ? '未启用' : (t.isLocked ? '🔒 已密封锁定' : `🔓 已临时解锁 · 剩余 ${fmtRemain(t.remainingSeconds)}`);
       const actions = !t.initialized
         ? `<button type="button" class="button primary sm" data-tier-init="${t.tier}">初始化 ${isCore ? 'Tier 2' : 'Tier 1'} 安全域</button>`
-        : t.isLocked
+        : (t.isLocked
           ? `<button type="button" class="button primary sm" data-tier-unlock="${t.tier}">🔓 临时解锁 ${t.defaultTtlMinutes} 分钟</button>`
           : `<button type="button" class="button secondary sm" data-tier-extend="${t.tier}">⏱ 续期 ${t.defaultTtlMinutes} 分钟</button>
-             <button type="button" class="button danger-btn sm" data-tier-seal="${t.tier}">🔒 立即锁定</button>`;
+             <button type="button" class="button danger-btn sm" data-tier-seal="${t.tier}">🔒 立即锁定</button>`)
+          + `<button type="button" class="button secondary sm" data-tier-change-pass="${t.tier}">🔑 改口令</button>`;
       const mcpToggle = (!isCore && t.initialized)
         ? `<label class="check-line" style="margin:8px 0 0;font-size:12px"><input type="checkbox" data-tier-mcp-toggle="${t.tier}" ${t.allowMcpWhenUnlocked ? 'checked' : ''}> 解锁窗口内允许 AI (MCP) 访问</label>`
         : (isCore ? '<div class="footnote" style="margin:8px 0 0">策略硬限制：核心域 (Tier 2) 永久禁止任何 MCP 访问。</div>' : '');
@@ -4136,6 +4179,16 @@ $('#zt-tier-cards')?.addEventListener('click', async e => {
       toast('已锁定安全域并擦除内存 DEK（不影响日常域 MCP）');
       await Promise.all([loadZeroTrustStatus(), loadServers()]);
     } catch (err) { toast(err.message); }
+    return;
+  }
+  const cpBtn = e.target.closest('[data-tier-change-pass]');
+  if (cpBtn) {
+    const tier = cpBtn.dataset.tierChangePass;
+    $('#tier-change-pass-form')?.reset();
+    if ($('#tier-cp-tier')) $('#tier-cp-tier').value = tier;
+    if ($('#tier-cp-title')) $('#tier-cp-title').textContent = `🔑 修改 ${tier === 'core' ? '核心资产域 (Tier 2)' : '生产安全域 (Tier 1)'} 解锁口令`;
+    if ($('#tier-cp-error')) $('#tier-cp-error').textContent = '';
+    $('#tier-change-pass-dialog')?.showModal();
   }
 });
 
@@ -4177,7 +4230,13 @@ $('#tier-init-form')?.addEventListener('submit', async e => {
       }
     });
     $('#tier-init-dialog')?.close();
-    showRecoveryKeyModal(res.recoveryKey);
+    const tierLabel = tier === 'core' ? '核心资产域 (Tier 2)' : '生产安全域 (Tier 1)';
+    showRecoveryKeyModal(res.recoveryKey, {
+      title: `🗝️ 请立即离线保存 ${tierLabel} 恢复密钥`,
+      desc: `此恢复密钥仅在本次显示一次（前缀 SPVT-），用于紧急解锁「${tierLabel}」，与主 Vault 恢复密钥（SPVR-）相互独立，请务必分开命名保存。`,
+      filePrefix: `serverpilot-tier-${tier}-recovery`,
+      headerLabel: `ServerPilot ${tierLabel} 一次性离线恢复密钥`
+    });
     await Promise.all([loadZeroTrustStatus(), loadServers()]);
   } catch (err) {
     $('#tier-init-error').textContent = err.message;
@@ -4206,6 +4265,31 @@ $('#tier-unlock-form')?.addEventListener('submit', async e => {
     await Promise.all([loadZeroTrustStatus(), loadServers(), loadCachedSnapshots()]);
   } catch (err) {
     $('#tier-unlock-error').textContent = err.message;
+  } finally { if (b) b.disabled = false; }
+});
+
+$('#tier-change-pass-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  if ($('#tier-cp-error')) $('#tier-cp-error').textContent = '';
+  try {
+    const tier = $('#tier-cp-tier').value;
+    const stepUpToken = await requestStepUpTokenIfNeeded('修改安全域解锁口令');
+    await api(`/api/vault/tiers/${tier}/change-passphrase`, {
+      method: 'POST',
+      body: {
+        currentPassphrase: $('#tier-cp-cur').value,
+        newPassphrase: $('#tier-cp-new').value,
+        confirmPassphrase: $('#tier-cp-confirm').value,
+        stepUpToken
+      }
+    });
+    $('#tier-change-pass-dialog')?.close();
+    toast('安全域解锁口令已更新（原 SPVT 恢复密钥继续有效）');
+    await loadZeroTrustStatus();
+  } catch (err) {
+    if ($('#tier-cp-error')) $('#tier-cp-error').textContent = err.message;
   } finally { if (b) b.disabled = false; }
 });
 
@@ -4297,7 +4381,9 @@ $('#mfa-passkey-list')?.addEventListener('click', async e => {
   if (!btn) return;
   if (!confirm('确认移除此 Passkey 设备？')) return;
   try {
-    await api(`/api/mfa/webauthn/${encodeURIComponent(btn.dataset.removePasskey)}`, { method: 'DELETE' });
+    const stepUpToken = await requestStepUpTokenIfNeeded('移除 Passkey 设备');
+    const qs = stepUpToken ? `?stepUpToken=${encodeURIComponent(stepUpToken)}` : '';
+    await api(`/api/mfa/webauthn/${encodeURIComponent(btn.dataset.removePasskey)}${qs}`, { method: 'DELETE' });
     toast('已移除 Passkey 设备');
     await loadZeroTrustStatus();
   } catch (err) { toast(err.message); }

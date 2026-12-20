@@ -2807,6 +2807,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             snippetsImported += cmd.ExecuteNonQuery();
         }
 
+        var importedKeysById = bundle.SharedKeys.ToDictionary(k => k.Id, k => k.Credential, StringComparer.OrdinalIgnoreCase);
         foreach (var s in bundle.Servers)
         {
             var exists = false;
@@ -2819,10 +2820,48 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
                 exists = (long)chk.ExecuteScalar()! > 0;
             }
             if (exists && !overwriteExisting) { serversSkipped++; continue; }
+
+            var desiredTier = TierVaultManager.NormalizeTier(s.View.SecurityTier);
+            string effectiveTier;
+            if (desiredTier != "standard")
+            {
+                if (tierVault.IsInitialized(desiredTier) && tierVault.IsLocked(desiredTier))
+                    throw new TierVaultSealedException(desiredTier, $"备份包含「{TierVaultManager.GetTierLabel(desiredTier)}」主机，请先临时解锁该安全域后再导入备份。");
+                effectiveTier = tierVault.IsInitialized(desiredTier) ? desiredTier : "standard";
+            }
+            else
+            {
+                effectiveTier = "standard";
+            }
+
+            string effectiveSharedKeyId;
+            Credential effectiveCred;
+            string notesCipher, credCipher;
+            if (effectiveTier != "standard")
+            {
+                effectiveSharedKeyId = "";
+                effectiveCred = (!string.IsNullOrEmpty(s.View.SharedKeyId)
+                    && string.IsNullOrEmpty(s.Credential.PrivateKey)
+                    && importedKeysById.TryGetValue(s.View.SharedKeyId, out var skCred))
+                    ? new Credential(null, skCred.PrivateKey, skCred.Passphrase, s.Credential.ProxyUrl)
+                    : s.Credential;
+                notesCipher = EncryptTextForTier(s.View.Notes ?? "", $"servers.notes:{s.View.Id}", effectiveTier);
+                credCipher = EncryptCredentialForTier(effectiveCred, $"servers.cred:{s.View.Id}", effectiveTier);
+            }
+            else
+            {
+                effectiveSharedKeyId = s.View.SharedKeyId ?? "";
+                effectiveCred = string.IsNullOrEmpty(effectiveSharedKeyId)
+                    ? s.Credential
+                    : new Credential(null, null, null, s.Credential.ProxyUrl);
+                notesCipher = EncryptText(s.View.Notes ?? "", $"servers.notes:{s.View.Id}");
+                credCipher = Encrypt(effectiveCred, $"servers.cred:{s.View.Id}");
+            }
+
             using var cmd = c.CreateCommand(); cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT OR REPLACE INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled)
-                VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$cred,$at,$sk,$kb,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled)
+                INSERT OR REPLACE INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary)
+                VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$cred,$at,$sk,$kb,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled,$tier,$canary)
                 """;
             cmd.Parameters.AddWithValue("$id", s.View.Id);
             cmd.Parameters.AddWithValue("$name", s.View.Name);
@@ -2832,15 +2871,15 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             cmd.Parameters.AddWithValue("$auth", s.View.AuthType);
             cmd.Parameters.AddWithValue("$fp", s.View.HostFingerprint);
             cmd.Parameters.AddWithValue("$tags", s.View.Tags);
-            cmd.Parameters.AddWithValue("$notes", EncryptText(s.View.Notes ?? "", $"servers.notes:{s.View.Id}"));
-            cmd.Parameters.AddWithValue("$cred", Encrypt(string.IsNullOrEmpty(s.View.SharedKeyId) ? s.Credential : new Credential(null, null, null, s.Credential.ProxyUrl), $"servers.cred:{s.View.Id}"));
+            cmd.Parameters.AddWithValue("$notes", notesCipher);
+            cmd.Parameters.AddWithValue("$cred", credCipher);
             cmd.Parameters.AddWithValue("$at", s.View.UpdatedAt);
             cmd.Parameters.AddWithValue("$sk", s.View.UseServiceKey ? 1 : 0);
             cmd.Parameters.AddWithValue("$kb", s.View.TryKeyboard ? 1 : 0);
-            cmd.Parameters.AddWithValue("$proxy", string.IsNullOrWhiteSpace(s.Credential.ProxyUrl) ? s.View.Proxy : MaskProxy(s.Credential.ProxyUrl));
+            cmd.Parameters.AddWithValue("$proxy", string.IsNullOrWhiteSpace(effectiveCred.ProxyUrl) ? s.View.Proxy : MaskProxy(effectiveCred.ProxyUrl));
             cmd.Parameters.AddWithValue("$allowed", s.View.AllowedRemotePaths);
             cmd.Parameters.AddWithValue("$jump", s.View.JumpServerId ?? "");
-            cmd.Parameters.AddWithValue("$sharedKey", s.View.SharedKeyId ?? "");
+            cmd.Parameters.AddWithValue("$sharedKey", effectiveSharedKeyId);
             cmd.Parameters.AddWithValue("$provider", s.View.Provider ?? "");
             cmd.Parameters.AddWithValue("$region", s.View.Region ?? "");
             cmd.Parameters.AddWithValue("$expiresAt", s.View.ExpiresAt ?? "");
@@ -2849,6 +2888,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             cmd.Parameters.AddWithValue("$trafficLimit", (object?)s.View.TrafficLimitGb ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$trafficReset", (object?)s.View.TrafficResetDay ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$disabled", s.View.Disabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("$tier", effectiveTier);
+            cmd.Parameters.AddWithValue("$canary", s.View.IsCanary ? 1 : 0);
             cmd.ExecuteNonQuery();
             serversImported++;
         }
@@ -2968,7 +3009,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         }
 
         // 1. servers (notes + credential) — skip isolated Tier 1/2 rows encrypted under separate DEKs
-        foreach (var (id, notesRaw, credRaw) in ReadRows(c, tx, "SELECT id, notes, credential FROM servers", twoCols: true))
+        foreach (var (id, notesRaw, credRaw) in ReadRows(c, tx, "SELECT id, notes, credential FROM servers WHERE security_tier='standard'", twoCols: true))
         {
             if (TierVaultManager.TryGetCipherTier(notesRaw) is not null || TierVaultManager.TryGetCipherTier(credRaw) is not null)
                 continue;
