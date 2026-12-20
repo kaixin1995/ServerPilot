@@ -11,9 +11,10 @@ public sealed record LoginInput(string? Password);
 public sealed record PasswordSetupInput(string? NewPassword, string? ConfirmPassword);
 public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPassword, string? ConfirmPassword);
 public sealed record OkResponse(bool Ok);
-public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false);
+public sealed record LoginResponse(bool Ok, bool MfaRequired = false, string? MfaToken = null, bool TotpEnabled = false, bool PasskeyEnabled = false);
+public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0);
 public sealed record PasswordChangedResponse(bool Changed);
-public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null, bool VaultSealed = false);
+public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null, bool VaultSealed = false, string? LockedTier = null, bool MfaRequired = false);
 
 // --- Server & SSH Inputs/Outputs ---
 public sealed record CommandInput(string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
@@ -155,7 +156,7 @@ public sealed record AuditPageResult(List<AuditItem> Items, int Page, int PageSi
 public sealed record SharedKeySummary(string Id, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, string CreatedAt, string UpdatedAt, List<string> ServerNames);
 public sealed record SharedKeyUpdateInput(string? Name, string? PrivateKey, string? Passphrase, string? Notes);
 public sealed record GenerateKeyInput(string? Name, string? Algorithm = "ed25519", string? Notes = null, string? Passphrase = null);
-public sealed record DeployKeyInput(List<string> ServerIds, bool BindAfterDeploy = false);
+public sealed record DeployKeyInput(List<string>? ServerIds, bool BindAfterDeploy = false, string? RestrictFromIp = null, bool DisableForwarding = false);
 public sealed record DeployKeyItemResult(string ServerId, string ServerName, bool Success, bool AlreadyInstalled, bool Bound, string Message, bool Verified = false);
 public sealed record DeployKeyResult(string KeyId, string KeyName, int Total, int Succeeded, int Failed, List<DeployKeyItemResult> Results);
 public sealed record SharedKeyHistoryView(string Id, string OriginalKeyId, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, string Reason, string ArchivedAt);
@@ -235,7 +236,10 @@ public sealed record SystemSettingsView(
     bool CommandGuardBlockMcpHighRisk = true,
     string CommandGuardCustomRules = "",
     bool AllowDirectConnect = false,
-    int StagingRetentionHours = 24);
+    int StagingRetentionHours = 24,
+    bool AnomalyAutoSealTiers = true,
+    int AnomalyThresholdPerMin = 15,
+    bool CanaryAutoSealTiers = true);
 public sealed record SystemSettingsInput(
     bool AuditRecordDetails,
     bool AllowAdminPasswordForMcp,
@@ -244,7 +248,10 @@ public sealed record SystemSettingsInput(
     bool CommandGuardBlockMcpHighRisk = true,
     string? CommandGuardCustomRules = null,
     bool AllowDirectConnect = false,
-    int? StagingRetentionHours = null);
+    int? StagingRetentionHours = null,
+    bool? AnomalyAutoSealTiers = null,
+    int? AnomalyThresholdPerMin = null,
+    bool? CanaryAutoSealTiers = null);
 public sealed record NotificationConfigInput(
     bool Enabled,
     string? Channel,
@@ -349,6 +356,37 @@ public sealed record VaultUnsealInput(string? Secret, bool UseRecoveryKey = fals
 public sealed record VaultChangePassphraseInput(string? CurrentPassphrase, string? NewPassphrase, string? ConfirmPassphrase);
 public sealed record VaultRekeyResult(int UpgradedOrRekeyedRows, VaultStatusView Status, string? NewRecoveryKey = null);
 public sealed record VaultDisableSealInput(string? MasterPassphrase);
+
+// --- Zero-Trust Multi-Tier Vault, MFA (TOTP + WebAuthn Passkey) & Per-Server Unique Key ---
+public sealed record MfaLoginVerifyInput(string? MfaToken, string? Code);
+internal sealed record StoredPasskeyCredential(string Id, string Name, string CredentialIdB64Url, string PublicKeySpkiB64, int Algorithm, uint SignCount, string CreatedAt, string? LastUsedAt);
+internal sealed record MfaConfigFile(int Version, bool TotpEnabled, string? TotpSecretEnc, string? TotpEnabledAt, List<string> RecoveryCodeHashes, List<StoredPasskeyCredential> Passkeys);
+public sealed record PasskeyView(string Id, string Name, int Algorithm, string CreatedAt, string? LastUsedAt);
+public sealed record MfaStatusView(bool MfaEnabled, bool TotpEnabled, string? TotpEnabledAt, int RecoveryCodesRemaining, List<PasskeyView> Passkeys);
+public sealed record MfaTotpSetupResult(string SecretBase32, string OtpAuthUri);
+public sealed record MfaTotpEnableInput(string? Code, string? AdminPassword);
+public sealed record MfaTotpEnableResult(List<string> RecoveryCodes, MfaStatusView Status);
+public sealed record MfaDisableInput(string? AdminPassword, string? Code);
+public sealed record WebAuthnBeginResult(string ChallengeId, string Challenge, string RpId, string RpName, List<string> AllowCredentialIds);
+public sealed record WebAuthnLoginOptionsInput(string? MfaToken);
+public sealed record WebAuthnRegisterFinishInput(string? ChallengeId, string? Name, string? ClientDataJson, string? AttestationObject, string? AdminPassword);
+public sealed record WebAuthnAssertFinishInput(string? ChallengeId, string? CredentialId, string? ClientDataJson, string? AuthenticatorData, string? Signature, string? MfaToken = null);
+public sealed record MfaStepUpInput(string? Code);
+public sealed record MfaStepUpResult(string StepUpToken, int ExpiresInSeconds);
+
+internal sealed record SealedTierVaultFile(int Version, string Tier, string CreatedAt, string UpdatedAt, string KeyId, int KdfIterations, int DefaultTtlMinutes, bool AllowMcpWhenUnlocked, string KeyCheckMac, SealedKeySlot PrimarySlot, SealedKeySlot RecoverySlot);
+public sealed record TierVaultStatusView(string Tier, string Label, bool Initialized, bool IsLocked, string KeyId, int DefaultTtlMinutes, bool AllowMcpWhenUnlocked, bool McpEffectiveAllowed, int ServerCount, string? UnlockedAt, string? ExpiresAt, int RemainingSeconds, string? UpdatedAt);
+public sealed record TierInitInput(string? Passphrase, string? ConfirmPassphrase, int DefaultTtlMinutes = 60, bool AllowMcpWhenUnlocked = false, string? StepUpToken = null);
+public sealed record TierInitResult(string RecoveryKey, TierVaultStatusView Status);
+public sealed record TierUnlockInput(string? Secret, bool UseRecoveryKey = false, int? TtlMinutes = null, string? StepUpToken = null);
+public sealed record TierExtendInput(int? TtlMinutes = null, string? StepUpToken = null);
+public sealed record TierChangePassphraseInput(string? CurrentPassphrase, string? NewPassphrase, string? ConfirmPassphrase, string? StepUpToken = null);
+public sealed record TierSettingsInput(int DefaultTtlMinutes, bool AllowMcpWhenUnlocked, string? StepUpToken = null);
+public sealed record ZeroTrustPostureView(int Score, string Level, VaultStatusView MainVault, List<TierVaultStatusView> Tiers, MfaStatusView Mfa, int TotalServers, int StandardServerCount, int ProductionServerCount, int CoreServerCount, int CanaryServerCount, int SharedKeyServerCount, int UniqueKeyServerCount, int PasswordServerCount, bool AnomalyAutoSealTiers, int AnomalyThresholdPerMin, bool CanaryAutoSealTiers, List<string> Recommendations);
+
+public sealed record RotateUniqueKeyInput(string? Passphrase = null, bool AutoGeneratePassphrase = false, string? RestrictFromIp = null, bool DisableForwarding = false, bool RemovePreviousKey = false, string? StepUpToken = null);
+public sealed record RotateUniqueKeyResult(bool Success, string ServerId, string ServerName, string Fingerprint, bool HasPassphrase, bool RestrictedFromIp, bool RemovedPreviousKey, string Message);
+
 public sealed record BackupKeyHistoryRecord(string Id, string OriginalKeyId, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, Credential Credential, string Reason, string ArchivedAt);
 public sealed record KeyVaultBackupBundle(int Version, string ExportedAt, List<BackupSharedKeyRecord> Keys, List<BackupKeyHistoryRecord> History);
 public sealed record KeyVaultManifestItem(string Name, string Algorithm, string Fingerprint, string PublicKeyFile, string EncryptedPrivateKeyFile, bool HasPassphrase, bool IsHistory, string ArchivedAt, List<string> BoundServers);
@@ -358,6 +396,9 @@ public sealed record KeyVaultManifest(int Version, string ExportedAt, string Cip
 [JsonSerializable(typeof(PasswordFile))]
 [JsonSerializable(typeof(SealedKeySlot))]
 [JsonSerializable(typeof(SealedVaultFile))]
+[JsonSerializable(typeof(SealedTierVaultFile))]
+[JsonSerializable(typeof(StoredPasskeyCredential))]
+[JsonSerializable(typeof(MfaConfigFile))]
 [JsonSerializable(typeof(Credential))]
 [JsonSerializable(typeof(NotificationConfig))]
 [JsonSerializable(typeof(BackupBundle))]
@@ -510,6 +551,32 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(VaultChangePassphraseInput))]
 [JsonSerializable(typeof(VaultRekeyResult))]
 [JsonSerializable(typeof(VaultDisableSealInput))]
+[JsonSerializable(typeof(LoginResponse))]
+[JsonSerializable(typeof(MfaLoginVerifyInput))]
+[JsonSerializable(typeof(PasskeyView))]
+[JsonSerializable(typeof(List<PasskeyView>))]
+[JsonSerializable(typeof(MfaStatusView))]
+[JsonSerializable(typeof(MfaTotpSetupResult))]
+[JsonSerializable(typeof(MfaTotpEnableInput))]
+[JsonSerializable(typeof(MfaTotpEnableResult))]
+[JsonSerializable(typeof(MfaDisableInput))]
+[JsonSerializable(typeof(WebAuthnBeginResult))]
+[JsonSerializable(typeof(WebAuthnLoginOptionsInput))]
+[JsonSerializable(typeof(WebAuthnRegisterFinishInput))]
+[JsonSerializable(typeof(WebAuthnAssertFinishInput))]
+[JsonSerializable(typeof(MfaStepUpInput))]
+[JsonSerializable(typeof(MfaStepUpResult))]
+[JsonSerializable(typeof(TierVaultStatusView))]
+[JsonSerializable(typeof(List<TierVaultStatusView>))]
+[JsonSerializable(typeof(TierInitInput))]
+[JsonSerializable(typeof(TierInitResult))]
+[JsonSerializable(typeof(TierUnlockInput))]
+[JsonSerializable(typeof(TierExtendInput))]
+[JsonSerializable(typeof(TierChangePassphraseInput))]
+[JsonSerializable(typeof(TierSettingsInput))]
+[JsonSerializable(typeof(ZeroTrustPostureView))]
+[JsonSerializable(typeof(RotateUniqueKeyInput))]
+[JsonSerializable(typeof(RotateUniqueKeyResult))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]

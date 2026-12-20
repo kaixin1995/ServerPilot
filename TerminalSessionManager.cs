@@ -75,6 +75,22 @@ public sealed class TerminalSessionManager : IDisposable
         return count;
     }
 
+    public int CloseSessionsForServers(HashSet<string> serverIds)
+    {
+        if (serverIds.Count == 0) return 0;
+        var count = 0;
+        foreach (var kv in _sessions.ToList())
+        {
+            if (!serverIds.Contains(kv.Value.ServerId)) continue;
+            if (_sessions.TryRemove(kv.Key, out var session))
+            {
+                try { session.Dispose(); } catch { }
+                count++;
+            }
+        }
+        return count;
+    }
+
     public void PruneExpired()
     {
         var now = DateTimeOffset.UtcNow;

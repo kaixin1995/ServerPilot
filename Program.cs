@@ -54,9 +54,13 @@ if (!OperatingSystem.IsWindows())
     File.SetUnixFileMode(options.StagingDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 }
 var vaultKeyManager = new VaultKeyManager(options);
+var tierVaultManager = new TierVaultManager(options);
+var mfaSecurityService = new MfaSecurityService(options);
 var cookieSigningKey = RandomNumberGenerator.GetBytes(32);
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton(vaultKeyManager);
+builder.Services.AddSingleton(tierVaultManager);
+builder.Services.AddSingleton(mfaSecurityService);
 builder.Services.AddSingleton<AdminPasswordStore>();
 builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<NotificationService>();
@@ -69,6 +73,7 @@ builder.Services.AddSingleton<TerminalSessionManager>();
 builder.Services.AddSingleton<JobService>();
 builder.Services.AddHostedService<DirectLeaseCleanupService>();
 builder.Services.AddHostedService<StagingCleanupService>();
+builder.Services.AddHostedService<TierAutoSealService>();
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
     o.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -282,6 +287,8 @@ app.Use(async (ctx, next) =>
     {
         var allowWhenSealed = ctx.Request.Path.Equals("/api/session", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/login", StringComparison.OrdinalIgnoreCase)
+            || ctx.Request.Path.Equals("/api/login/mfa", StringComparison.OrdinalIgnoreCase)
+            || ctx.Request.Path.StartsWithSegments("/api/mfa/webauthn/login", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/logout", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/setup", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/vault/status", StringComparison.OrdinalIgnoreCase)
@@ -325,7 +332,7 @@ app.MapPost("/api/setup", async Task<IResult> (PasswordSetupInput input, AdminPa
     return TypedResults.Ok(new OkResponse(true));
 }).RequireRateLimiting("login");
 
-app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, MfaSecurityService mfa, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
 {
     if (!passwords.IsConfigured) return TypedResults.BadRequest(new ErrorResponse("尚未设置管理员密码，请先完成首次设置。"));
     var ip = ClientIp(ctx);
@@ -359,34 +366,86 @@ app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordSt
         return TypedResults.Unauthorized();
     }
 
-    var epoch = store.GetSessionEpoch();
-    var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version), new Claim("session-epoch", epoch)], CookieAuthenticationDefaults.AuthenticationScheme);
-    await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity));
-    var loginOutcome = security.RecordWebLoginSuccess(ip, store);
-    var loginDetail = loginOutcome.HadRecentFailures
-        ? $"登录成功（注意：近 10 分钟内存在连续错误密码记录）· UA: {ua}"
-        : (loginOutcome.IsNewIp ? $"新 IP 首次登录面板 · UA: {ua}" : $"登录成功 · UA: {ua}");
-    store.Audit("web", "-", "auth.login", "success", loginDetail, clientIp: ip, alwaysRecordDetail: true);
+    if (mfa.IsEnabled)
+    {
+        var mfaToken = mfa.CreatePendingLogin(ip, version);
+        return TypedResults.Ok(new LoginResponse(false, MfaRequired: true, MfaToken: mfaToken, TotpEnabled: mfa.IsTotpEnabled, PasskeyEnabled: mfa.PasskeyCount > 0));
+    }
 
-    if (loginOutcome.HadRecentFailures)
-    {
-        notifications.Fire("security", "🚨 严重安全告警：连续输错密码后面板登录成功",
-            $"来源 IP：{ip}{(loginOutcome.IsNewIp ? "（新 IP！）" : "")}\n近期失败：本 IP {loginOutcome.RecentFailuresFromIp} 次 / 全局 {loginOutcome.RecentGlobalFailures} 次\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}\n⚠️ 若非本人操作，请立即进入「安全与设置」点击「强制所有会话下线」并修改管理员密码！", highPriority: true);
-    }
-    else if (loginOutcome.IsNewIp)
-    {
-        notifications.Fire("security", "⚠️ 安全提醒：新 IP 登录管理面板",
-            $"来源 IP：{ip}（首次出现）\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}\n若非本人操作，请立即在「安全与设置」点击「强制所有会话下线」并修改密码。", highPriority: true);
-    }
-    else
-    {
-        notifications.Fire("login", "ServerPilot 管理员登录", $"来源 IP：{ip}\n设备：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}");
-    }
-    return TypedResults.Ok(new OkResponse(true));
+    await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, "密码");
+    return TypedResults.Ok(new LoginResponse(true));
 }).RequireRateLimiting("login");
 
-app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, HttpContext ctx) =>
-    TypedResults.Ok(new SessionResponse(ctx.User.Identity?.IsAuthenticated == true, !passwords.IsConfigured, vault.IsSealed, vault.KeyMode, vault.SealEnabled)));
+app.MapPost("/api/login/mfa", async Task<IResult> (MfaLoginVerifyInput input, MfaSecurityService mfa, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+{
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+    var version = mfa.PeekPendingLogin(input.MfaToken, ip);
+    if (version is null)
+        return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
+    if (!mfa.VerifyTotpOrRecoveryCode(input.Code))
+    {
+        var fail = security.RecordFailure(ip, "web-mfa", ua);
+        store.Audit("web", "-", "auth.mfa", "failed", $"MFA 动态口令错误（10 分钟内第 {fail.FailCount} 次）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+        if (fail.JustLocked)
+            notifications.Fire("security", "🚨 安全告警：MFA 连续验证失败已封禁 IP", $"来源 IP：{ip}\n失败次数：{fail.FailCount}", highPriority: true);
+        return TypedResults.BadRequest(new ErrorResponse("6 位动态验证码或恢复码不正确。"));
+    }
+    version = mfa.ConsumePendingLogin(input.MfaToken, ip);
+    if (version is null)
+        return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
+    await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, "密码 + TOTP/恢复码");
+    return TypedResults.Ok(new LoginResponse(true));
+}).RequireRateLimiting("login");
+
+app.MapPost("/api/mfa/webauthn/login/options", IResult (WebAuthnLoginOptionsInput input, MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
+{
+    if (string.IsNullOrWhiteSpace(input.MfaToken))
+        throw new ArgumentException("缺少 MFA 登录令牌。");
+    var rpId = ctx.Request.Host.Host;
+    return TypedResults.Ok(mfa.BeginPasskeyAssertion(rpId));
+})).RequireRateLimiting("login");
+
+app.MapPost("/api/mfa/webauthn/login/verify", async Task<IResult> (WebAuthnAssertFinishInput input, MfaSecurityService mfa, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+{
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+    var version = mfa.PeekPendingLogin(input.MfaToken, ip);
+    if (version is null)
+        return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
+    try
+    {
+        var origin = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+        var rpId = ctx.Request.Host.Host;
+        mfa.FinishPasskeyAssertion(input.ChallengeId ?? "", input.CredentialId ?? "", input.ClientDataJson ?? "", input.AuthenticatorData ?? "", input.Signature ?? "", origin, rpId);
+    }
+    catch (Exception ex)
+    {
+        security.RecordFailure(ip, "web-passkey", ua);
+        store.Audit("web", "-", "auth.passkey", "failed", $"Passkey 验证失败：{Errors.Public(ex)} · UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+        return TypedResults.BadRequest(new ErrorResponse(Errors.Public(ex)));
+    }
+    version = mfa.ConsumePendingLogin(input.MfaToken, ip);
+    if (version is null)
+        return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
+    await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, "密码 + Passkey 指纹确认");
+    return TypedResults.Ok(new LoginResponse(true));
+}).RequireRateLimiting("login");
+
+app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, MfaSecurityService mfa, HttpContext ctx) =>
+    TypedResults.Ok(new SessionResponse(ctx.User.Identity?.IsAuthenticated == true, !passwords.IsConfigured, vault.IsSealed, vault.KeyMode, vault.SealEnabled, mfa.IsEnabled, mfa.IsTotpEnabled, mfa.PasskeyCount)));
 app.MapPost("/api/logout", async (HttpContext ctx) => { await ctx.SignOutAsync(); return TypedResults.Ok(); }).RequireAuthorization();
 
 var api = app.MapGroup("/api").RequireAuthorization();
@@ -492,6 +551,173 @@ api.MapPost("/vault/disable-seal", (VaultDisableSealInput input, VaultKeyManager
     notifications.Fire("security", "⚠️ 安全警告：已关闭保险库密封保护",
         $"来源 IP：{ClientIp(ctx)}\n当前密钥模式已退回本地明文密钥文件 (data/.encryption-key)，防扒库隔离保护已降级。", highPriority: true);
     return TypedResults.Ok(store.GetVaultStatus());
+})).RequireRateLimiting("login");
+
+// --- Zero-Trust Multi-Tier Vaults (Tier 1: production, Tier 2: core) ---
+api.MapGet("/vault/zero-trust", (ServerStore store, MfaSecurityService mfa) => Safe(() => TypedResults.Ok(store.GetZeroTrustPosture(mfa))));
+
+api.MapPost("/vault/tiers/{tier}/init", (string tier, TierInitInput input, TierVaultManager tierVault, AdminPasswordStore passwords, MfaSecurityService mfa, ServerStore store, NotificationService notifications, HttpContext ctx) => Safe(() =>
+{
+    var normTier = TierVaultManager.NormalizeIsolatedTier(tier);
+    var ip = ClientIp(ctx);
+    mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ip, $"初始化{TierVaultManager.GetTierLabel(normTier)}");
+    var pass = input.Passphrase ?? "";
+    if (!Secrets.Equal(pass, input.ConfirmPassphrase ?? ""))
+        throw new ArgumentException("两次输入的安全域口令不一致。");
+    if (passwords.Verify(pass))
+        throw new ArgumentException("安全域解锁口令不能与管理员登录密码相同，必须独立设置。");
+    var serverCount = store.ListServerIdsByTier(normTier).Count;
+    var (recoveryKey, status) = tierVault.InitializeTier(normTier, pass, input.DefaultTtlMinutes, input.AllowMcpWhenUnlocked, serverCount);
+    store.Audit("web", "-", "vault.tier_init", "success", $"已初始化隔离安全域：{status.Label}（默认临时解锁 {status.DefaultTtlMinutes} 分钟 · DEK ID: {status.KeyId}）", clientIp: ip, alwaysRecordDetail: true);
+    notifications.Fire("sensitive", $"🛡️ 安全升级：已初始化 {status.Label}", $"DEK 指纹：{status.KeyId}\n默认解锁窗口：{status.DefaultTtlMinutes} 分钟\n来源 IP：{ip}", highPriority: true);
+    return TypedResults.Ok(new TierInitResult(recoveryKey, status));
+})).RequireRateLimiting("login");
+
+api.MapPost("/vault/tiers/{tier}/unlock", IResult (string tier, TierUnlockInput input, TierVaultManager tierVault, MfaSecurityService mfa, ServerStore store, SshOperations ssh, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+{
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+    try
+    {
+        var normTier = TierVaultManager.NormalizeIsolatedTier(tier);
+        mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ip, $"临时解锁{TierVaultManager.GetTierLabel(normTier)}");
+        var ids = store.ListServerIdsByTier(normTier);
+        var status = tierVault.UnlockTier(normTier, input.Secret ?? "", input.UseRecoveryKey, input.TtlMinutes, ids.Count);
+        security.RecordAuthSuccess(ip);
+        ssh.ReloadSnapshotsFromStore(ids);
+        var method = input.UseRecoveryKey ? "离线恢复密钥" : "独立口令";
+        store.Audit("web", "-", "vault.tier_unlock", "success", $"已使用{method}临时解锁 {status.Label}（{Math.Ceiling(status.RemainingSeconds / 60.0)} 分钟后自动重锁）", clientIp: ip, alwaysRecordDetail: true);
+        notifications.Fire("sensitive", $"🔓 安全通知：{status.Label} 已临时解锁", $"方式：{method}\n有效期：{Math.Ceiling(status.RemainingSeconds / 60.0)} 分钟\n来源 IP：{ip}", highPriority: true);
+        return TypedResults.Ok(status);
+    }
+    catch (MfaStepUpRequiredException ex)
+    {
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(ex.Message, MfaRequired: true), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 403);
+    }
+    catch (UnauthorizedAccessException ex)
+    {
+        var fail = security.RecordFailure(ip, $"tier-unlock-{tier}", ua);
+        store.Audit("web", "-", "vault.tier_unlock", "failed", $"安全域 {tier} 解锁口令错误（第 {fail.FailCount} 次）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+        if (fail.JustLocked)
+        {
+            notifications.Fire("security", "🚨 安全告警：有人连续尝试暴力解锁高安全域，已封禁 IP", $"来源 IP：{ip}\n目标域：{tier}\n错误次数：{fail.FailCount}", highPriority: true);
+            return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse($"连续错误过多，IP ({ip}) 已被临时封禁 {fail.LockSeconds / 60} 分钟。"), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+        }
+        return TypedResults.BadRequest(new ErrorResponse(ex.Message));
+    }
+    catch (Exception ex) { return TypedResults.BadRequest(new ErrorResponse(Errors.Public(ex))); }
+}).RequireRateLimiting("login");
+
+api.MapPost("/vault/tiers/{tier}/extend", (string tier, TierExtendInput input, TierVaultManager tierVault, MfaSecurityService mfa, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    var normTier = TierVaultManager.NormalizeIsolatedTier(tier);
+    mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ClientIp(ctx), $"续期解锁{TierVaultManager.GetTierLabel(normTier)}");
+    var ids = store.ListServerIdsByTier(normTier);
+    var status = tierVault.ExtendUnlock(normTier, input.TtlMinutes, ids.Count);
+    store.Audit("web", "-", "vault.tier_extend", "success", $"已续期 {status.Label} 临时解锁至 {Math.Ceiling(status.RemainingSeconds / 60.0)} 分钟后自动锁定", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(status);
+}));
+
+api.MapPost("/vault/tiers/{tier}/seal", (string tier, TierVaultManager tierVault, ServerStore store, SshOperations ssh, TerminalSessionManager termMgr, NotificationService notifications, HttpContext ctx) => Safe(() =>
+{
+    var normTier = TierVaultManager.NormalizeIsolatedTier(tier);
+    var ids = store.ListServerIdsByTier(normTier);
+    var closedTerms = termMgr.CloseSessionsForServers(ids);
+    ssh.CloseConnectionsForServers(ids);
+    tierVault.SealTier(normTier);
+    var status = tierVault.GetTierStatus(normTier, ids.Count);
+    store.Audit("web", "-", "vault.tier_seal", "success", $"已手动锁定 {status.Label}：擦除内存 DEK，断开 {closedTerms} 个相关终端会话", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    notifications.Fire("sensitive", $"🔒 安全通知：{status.Label} 已锁定", $"触发 IP：{ClientIp(ctx)}\n已断开会话数：{closedTerms}", highPriority: false);
+    return TypedResults.Ok(status);
+}));
+
+api.MapPost("/vault/tiers/{tier}/change-passphrase", (string tier, TierChangePassphraseInput input, TierVaultManager tierVault, AdminPasswordStore passwords, MfaSecurityService mfa, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    var normTier = TierVaultManager.NormalizeIsolatedTier(tier);
+    mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ClientIp(ctx), $"修改{TierVaultManager.GetTierLabel(normTier)}口令");
+    var next = input.NewPassphrase ?? "";
+    if (!Secrets.Equal(next, input.ConfirmPassphrase ?? ""))
+        throw new ArgumentException("两次输入的新安全域口令不一致。");
+    if (passwords.Verify(next))
+        throw new ArgumentException("安全域解锁口令不能与管理员登录密码相同。");
+    tierVault.ChangePassphrase(normTier, input.CurrentPassphrase ?? "", next);
+    store.Audit("web", "-", "vault.tier_change_pass", "success", $"已修改 {TierVaultManager.GetTierLabel(normTier)} 解锁口令", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(tierVault.GetTierStatus(normTier, store.ListServerIdsByTier(normTier).Count));
+})).RequireRateLimiting("login");
+
+api.MapPut("/vault/tiers/{tier}/settings", (string tier, TierSettingsInput input, TierVaultManager tierVault, MfaSecurityService mfa, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    var normTier = TierVaultManager.NormalizeIsolatedTier(tier);
+    mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ClientIp(ctx), $"修改{TierVaultManager.GetTierLabel(normTier)}策略");
+    var status = tierVault.UpdateSettings(normTier, input.DefaultTtlMinutes, input.AllowMcpWhenUnlocked, store.ListServerIdsByTier(normTier).Count);
+    store.Audit("web", "-", "vault.tier_settings", "success", $"已更新 {status.Label} 策略：默认解锁 {status.DefaultTtlMinutes} 分钟，解锁期间 MCP={(status.AllowMcpWhenUnlocked ? "允许" : "禁止")}", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(status);
+}));
+
+// --- MFA Management (TOTP + WebAuthn Passkey) & Step-Up Confirmation ---
+api.MapGet("/mfa/status", (MfaSecurityService mfa) => TypedResults.Ok(mfa.GetStatus()));
+api.MapPost("/mfa/totp/setup", (MfaSecurityService mfa) => Safe(() => TypedResults.Ok(mfa.BeginTotpSetup("ServerPilot", "admin"))));
+api.MapPost("/mfa/totp/enable", (MfaTotpEnableInput input, MfaSecurityService mfa, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, HttpContext ctx) => Safe(() =>
+{
+    if (!passwords.Verify(input.AdminPassword ?? ""))
+        throw new ArgumentException("管理员密码校验失败，请重新输入当前管理员密码。");
+    var res = mfa.EnableTotp(input.Code ?? "");
+    store.Audit("web", "-", "mfa.totp_enable", "success", "已启用手机验证器 TOTP 动态口令（生成 8 个一次性应急恢复码）", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    notifications.Fire("sensitive", "🔐 安全升级：已启用 TOTP 动态口令二次认证", $"来源 IP：{ClientIp(ctx)}", highPriority: true);
+    return TypedResults.Ok(res);
+})).RequireRateLimiting("login");
+api.MapPost("/mfa/totp/disable", (MfaDisableInput input, MfaSecurityService mfa, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, HttpContext ctx) => Safe(() =>
+{
+    if (!passwords.Verify(input.AdminPassword ?? ""))
+        throw new ArgumentException("管理员密码不正确。");
+    if (mfa.IsTotpEnabled && !mfa.VerifyTotpOrRecoveryCode(input.Code))
+        throw new ArgumentException("请输入有效的 6 位 TOTP 动态口令或恢复码以确认关闭。");
+    mfa.DisableTotp();
+    store.Audit("web", "-", "mfa.totp_disable", "success", "已关闭 TOTP 动态口令", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    notifications.Fire("security", "⚠️ 安全警告：已关闭 TOTP 动态口令", $"来源 IP：{ClientIp(ctx)}", highPriority: true);
+    return TypedResults.Ok(mfa.GetStatus());
+})).RequireRateLimiting("login");
+
+api.MapPost("/mfa/webauthn/register/options", (MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
+    TypedResults.Ok(mfa.BeginPasskeyRegistration(ctx.Request.Host.Host))));
+api.MapPost("/mfa/webauthn/register/verify", (WebAuthnRegisterFinishInput input, MfaSecurityService mfa, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, HttpContext ctx) => Safe(() =>
+{
+    if (!passwords.Verify(input.AdminPassword ?? ""))
+        throw new ArgumentException("管理员密码不正确，请确认后重试。");
+    var origin = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+    var rpId = ctx.Request.Host.Host;
+    var status = mfa.FinishPasskeyRegistration(input.ChallengeId ?? "", input.Name ?? "", input.ClientDataJson ?? "", input.AttestationObject ?? "", origin, rpId);
+    store.Audit("web", "-", "mfa.passkey_add", "success", $"已注册 Passkey 指纹/硬件设备：{input.Name}", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    notifications.Fire("sensitive", "👆 安全升级：已绑定新的 Passkey 指纹/硬件设备", $"设备名：{input.Name}\n来源 IP：{ClientIp(ctx)}", highPriority: true);
+    return TypedResults.Ok(status);
+}));
+api.MapDelete("/mfa/webauthn/{id}", (string id, MfaSecurityService mfa, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    if (!mfa.RemovePasskey(id)) throw new ArgumentException("未找到该 Passkey 设备。");
+    store.Audit("web", "-", "mfa.passkey_remove", "success", $"已移除 Passkey 设备 ({id})", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(mfa.GetStatus());
+}));
+
+api.MapPost("/mfa/step-up/totp", (MfaStepUpInput input, MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
+{
+    if (!mfa.VerifyTotpOrRecoveryCode(input.Code))
+        throw new UnauthorizedAccessException("6 位动态验证码或恢复码不正确。");
+    return TypedResults.Ok(new MfaStepUpResult(mfa.IssueStepUpToken(ClientIp(ctx)), 120));
+})).RequireRateLimiting("login");
+api.MapPost("/mfa/step-up/webauthn/options", (MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
+    TypedResults.Ok(mfa.BeginPasskeyAssertion(ctx.Request.Host.Host))));
+api.MapPost("/mfa/step-up/webauthn/verify", (WebAuthnAssertFinishInput input, MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
+{
+    var origin = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+    var rpId = ctx.Request.Host.Host;
+    mfa.FinishPasskeyAssertion(input.ChallengeId ?? "", input.CredentialId ?? "", input.ClientDataJson ?? "", input.AuthenticatorData ?? "", input.Signature ?? "", origin, rpId);
+    return TypedResults.Ok(new MfaStepUpResult(mfa.IssueStepUpToken(ClientIp(ctx)), 120));
 })).RequireRateLimiting("login");
 
 // --- Account & Settings ---
@@ -757,8 +983,14 @@ api.MapPost("/keys", (SharedKeyInput input, ServerStore store) => Safe(() => Typ
 api.MapPost("/keys/generate", (GenerateKeyInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.GenerateSharedKey(input))));
 api.MapPut("/keys/{id}", (string id, SharedKeyUpdateInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.UpdateSharedKey(id, input))));
 api.MapDelete("/keys/{id}", (string id, ServerStore store) => Safe(() => { store.DeleteSharedKey(id); return TypedResults.Ok(); }));
+api.MapPost("/servers/{id}/rotate-unique-key", async (string id, RotateUniqueKeyInput input, SshOperations ssh, MfaSecurityService mfa, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () =>
+    {
+        mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ClientIp(ctx), "转为一机一密");
+        return TypedResults.Ok(await ssh.RotateServerToUniqueKeyAsync(id, input, "web", ct));
+    }));
 api.MapPost("/keys/{id}/deploy", async (string id, DeployKeyInput input, SshOperations ssh, CancellationToken ct) =>
-    await SafeAsync(async () => TypedResults.Ok(await ssh.DeploySharedKey(id, input.ServerIds, input.BindAfterDeploy, "web", ct))));
+    await SafeAsync(async () => TypedResults.Ok(await ssh.DeploySharedKey(id, input.ServerIds, input.BindAfterDeploy, "web", ct, input.RestrictFromIp, input.DisableForwarding))));
 
 api.MapGet("/snippets", (ServerStore store) => TypedResults.Ok(store.ListSnippets()));
 api.MapPost("/snippets", (SnippetInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.SaveSnippet(null, input))));
@@ -885,9 +1117,37 @@ foreach (var spaRoute in new[] { "/servers", "/workspace", "/keys", "/batch", "/
 app.Lifetime.ApplicationStopping.Register(() =>
 {
     app.Services.GetRequiredService<TerminalSessionManager>().Dispose();
+    app.Services.GetRequiredService<TierVaultManager>().Dispose();
     app.Services.GetRequiredService<VaultKeyManager>().Dispose();
 });
 app.Run();
+
+static async Task CompleteWebLoginAsync(HttpContext ctx, ServerStore store, PanelSecurityService security, NotificationService notifications, string version, string ip, string ua, string methodLabel)
+{
+    var epoch = store.GetSessionEpoch();
+    var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version), new Claim("session-epoch", epoch)], CookieAuthenticationDefaults.AuthenticationScheme);
+    await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity));
+    var loginOutcome = security.RecordWebLoginSuccess(ip, store);
+    var loginDetail = loginOutcome.HadRecentFailures
+        ? $"登录成功（{methodLabel}，注意：近 10 分钟内存在连续错误记录）· UA: {ua}"
+        : (loginOutcome.IsNewIp ? $"新 IP 首次登录面板（{methodLabel}）· UA: {ua}" : $"登录成功（{methodLabel}）· UA: {ua}");
+    store.Audit("web", "-", "auth.login", "success", loginDetail, clientIp: ip, alwaysRecordDetail: true);
+
+    if (loginOutcome.HadRecentFailures)
+    {
+        notifications.Fire("security", "🚨 严重安全告警：连续输错密码后面板登录成功",
+            $"方式：{methodLabel}\n来源 IP：{ip}{(loginOutcome.IsNewIp ? "（新 IP！）" : "")}\n近期失败：本 IP {loginOutcome.RecentFailuresFromIp} 次 / 全局 {loginOutcome.RecentGlobalFailures} 次\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}\n⚠️ 若非本人操作，请立即进入「安全与设置」点击「强制所有会话下线」并修改管理员密码！", highPriority: true);
+    }
+    else if (loginOutcome.IsNewIp)
+    {
+        notifications.Fire("security", "⚠️ 安全提醒：新 IP 登录管理面板",
+            $"方式：{methodLabel}\n来源 IP：{ip}（首次出现）\n浏览器/UA：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}\n若非本人操作，请立即在「安全与设置」点击「强制所有会话下线」并修改密码。", highPriority: true);
+    }
+    else
+    {
+        notifications.Fire("login", "ServerPilot 管理员登录", $"方式：{methodLabel}\n来源 IP：{ip}\n设备：{(string.IsNullOrEmpty(ua) ? "-" : ua)}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}");
+    }
+}
 
 static string ClientIp(HttpContext ctx)
 {
@@ -980,6 +1240,8 @@ static IResult Safe(Func<IResult> action)
 {
     try { return action(); }
     catch (VaultSealedException ex) { return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(ex.Message, VaultSealed: true), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 423); }
+    catch (TierVaultSealedException ex) { return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(ex.Message, LockedTier: ex.Tier), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 423); }
+    catch (MfaStepUpRequiredException ex) { return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(ex.Message, MfaRequired: true), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 403); }
     catch (UnauthorizedAccessException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message)); }
     catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule, ex.Summary, ex.Impact)); }
     catch (Exception e) { return TypedResults.BadRequest(new ErrorResponse(Errors.Public(e))); }
@@ -988,6 +1250,8 @@ static async Task<IResult> SafeAsync(Func<Task<IResult>> action)
 {
     try { return await action(); }
     catch (VaultSealedException ex) { return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(ex.Message, VaultSealed: true), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 423); }
+    catch (TierVaultSealedException ex) { return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(ex.Message, LockedTier: ex.Tier), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 423); }
+    catch (MfaStepUpRequiredException ex) { return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(ex.Message, MfaRequired: true), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 403); }
     catch (UnauthorizedAccessException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message)); }
     catch (CommandGuardException ex) { return TypedResults.BadRequest(new ErrorResponse(ex.Message, ex.Level == "L2", ex.Level, ex.Rule, ex.Summary, ex.Impact)); }
     catch (Exception e) { return TypedResults.BadRequest(new ErrorResponse(Errors.Public(e))); }
@@ -1068,6 +1332,33 @@ namespace ServerPilot
                 catch (Exception ex) { logger.LogError(ex, "清理过期暂存文件失败。"); }
             }
             while (await timer.WaitForNextTickAsync(stoppingToken));
+        }
+    }
+    public sealed class TierAutoSealService(TierVaultManager tierVault, ServerStore store, SshOperations ssh, TerminalSessionManager termMgr, NotificationService notifications, ILogger<TierAutoSealService> logger) : BackgroundService
+    {
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                try
+                {
+                    var expiredTiers = tierVault.CheckAndSealExpired();
+                    foreach (var tier in expiredTiers)
+                    {
+                        var ids = store.ListServerIdsByTier(tier);
+                        var closed = termMgr.CloseSessionsForServers(ids);
+                        ssh.CloseConnectionsForServers(ids);
+                        var label = TierVaultManager.GetTierLabel(tier);
+                        store.Audit("system", "-", "vault.tier_auto_seal", "success", $"{label} 临时解锁到期，已自动重锁擦除内存 DEK 并断开 {closed} 个终端会话", alwaysRecordDetail: true);
+                        notifications.Fire("sensitive", $"🔒 {label} 已到期自动重新锁定", $"内存 DEK 已清零擦除，已断开 {closed} 个相关终端会话。");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(ex, "检查安全域自动重锁时发生异常。");
+                }
+            }
         }
     }
     public sealed class AdminPasswordStore

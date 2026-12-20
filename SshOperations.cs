@@ -58,6 +58,8 @@ public sealed class SshOperations : IDisposable
     private readonly ServerStore store;
     private readonly AppOptions options;
     private readonly VaultKeyManager vault;
+    private readonly TierVaultManager tierVault;
+    private readonly PanelSecurityService security;
     private readonly NotificationService notifications;
     private readonly CommandApprovalService approvals;
     private readonly StagingDownloadTokenService downloadTokens;
@@ -77,11 +79,13 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, NotificationService notifications, CommandApprovalService approvals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
         this.vault = vault;
+        this.tierVault = tierVault;
+        this.security = security;
         this.notifications = notifications;
         this.approvals = approvals;
         this.downloadTokens = downloadTokens;
@@ -91,11 +95,11 @@ public sealed class SshOperations : IDisposable
         _evictionTimer = new Timer(_ => EvictIdle(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
     }
 
-    public void ReloadSnapshotsFromStore()
+    public void ReloadSnapshotsFromStore(HashSet<string>? onlyServerIds = null)
     {
         if (vault.IsSealed) return;
-        var enabledIds = store.List().Where(s => !s.Disabled).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var snap in store.LoadSnapshots())
+        var enabledIds = store.List().Where(s => !s.Disabled && !s.TierLocked).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var snap in store.LoadSnapshots(onlyServerIds))
         {
             if (!enabledIds.Contains(snap.ServerId)) continue;
             _snapshots[snap.ServerId] = snap;
@@ -107,6 +111,26 @@ public sealed class SshOperations : IDisposable
         }
     }
 
+    public void CloseConnectionsForServers(HashSet<string> serverIds)
+    {
+        if (serverIds.Count == 0) return;
+        foreach (var k in _sshSlots.Keys.ToList())
+        {
+            if (serverIds.Any(id => k.Contains(id, StringComparison.OrdinalIgnoreCase)))
+                if (_sshSlots.TryRemove(k, out var slot)) try { slot.Dispose(); } catch { }
+        }
+        foreach (var k in _sftpPool.Keys.ToList())
+        {
+            if (serverIds.Any(id => k.Contains(id, StringComparison.OrdinalIgnoreCase)))
+                if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) try { item.Dispose(); } catch { }
+        }
+        foreach (var sid in serverIds)
+        {
+            _snapshots.TryRemove(sid, out _);
+            lock (_alertStateLock) { _alertStates.TryRemove(sid, out _); }
+        }
+    }
+
     public void CloseAllConnectionsForSeal()
     {
         foreach (var k in _sshSlots.Keys.ToList())
@@ -115,6 +139,43 @@ public sealed class SshOperations : IDisposable
             if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) try { item.Dispose(); } catch { }
         _snapshots.Clear();
         lock (_alertStateLock) { _alertStates.Clear(); }
+    }
+
+    private void GuardServerAccess(StoredServer server, string actor)
+    {
+        if (server.View.IsCanary)
+        {
+            store.Audit(actor, server.View.Name, "security.canary_triggered", "blocked",
+                $"触发安全蜜罐诱饵主机访问！来源：{actor}（已立即拦截）", alwaysRecordDetail: true);
+            notifications.Fire("security", "🚨 最高危告警：触发安全蜜罐诱饵 (Canary)",
+                $"来源：{actor}\n诱饵主机：{server.View.Name} ({server.View.Host})\n处置：已拦截该请求{(store.GetCanaryAutoSealTiers() ? "，并已自动锁定 Tier 1/2 高安全域！" : "")}", highPriority: true);
+            if (store.GetCanaryAutoSealTiers())
+            {
+                var sealedTiers = tierVault.SealAllTiers();
+                foreach (var t in sealedTiers)
+                    CloseConnectionsForServers(store.ListServerIdsByTier(t));
+            }
+            throw new InvalidOperationException("触发安全蜜罐告警：操作已拦截并已上报安全审计。");
+        }
+
+        if (!ServerStore.BatchDecryptScope.Value)
+        {
+            var burst = security.RecordCredentialAccess(actor, server.View.Id, store.GetAnomalyThresholdPerMin());
+            if (burst.Triggered)
+            {
+                var autoSeal = store.GetAnomalyAutoSealTiers();
+                store.Audit(actor, "-", "security.harvest_anomaly", "blocked",
+                    $"检测到异常高频跨主机凭据提取：60 秒内访问 {burst.DistinctServersInMinute} 台不同主机（阈值 {burst.Threshold}）{(autoSeal ? "，已自动密封锁定 Tier 1/2 高安全域" : "")}", alwaysRecordDetail: true);
+                notifications.Fire("security", "🚨 安全告警：检测到异常批量凭据提取行为",
+                    $"触发来源：{actor}\n频次：60 秒内访问 {burst.DistinctServersInMinute} 台不同服务器（阈值 {burst.Threshold}）\n处置：{(autoSeal ? "已自动锁定 Tier 1 (生产域) 与 Tier 2 (核心域) 并擦除内存密钥" : "仅告警记录")}", highPriority: true);
+                if (autoSeal)
+                {
+                    var sealedTiers = tierVault.SealAllTiers();
+                    foreach (var t in sealedTiers)
+                        CloseConnectionsForServers(store.ListServerIdsByTier(t));
+                }
+            }
+        }
     }
 
     private sealed class JumpTunnel : IDisposable
@@ -367,9 +428,17 @@ public sealed class SshOperations : IDisposable
         var keys = new List<IPrivateKeySource>();
         if (view.AuthType == "privateKey" && !string.IsNullOrEmpty(server.Credential.PrivateKey))
         {
-            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(server.Credential.PrivateKey));
-            var key = string.IsNullOrEmpty(server.Credential.Passphrase) ? new PrivateKeyFile(stream) : new PrivateKeyFile(stream, server.Credential.Passphrase);
-            keys.Add(key);
+            var keyBytes = Encoding.UTF8.GetBytes(server.Credential.PrivateKey);
+            try
+            {
+                using var stream = new MemoryStream(keyBytes, writable: false);
+                var key = string.IsNullOrEmpty(server.Credential.Passphrase) ? new PrivateKeyFile(stream) : new PrivateKeyFile(stream, server.Credential.Passphrase);
+                keys.Add(key);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(keyBytes);
+            }
         }
         if (view.UseServiceKey)
         {
@@ -597,6 +666,7 @@ public sealed class SshOperations : IDisposable
     private async Task<T> Logged<T>(string serverId, string actor, string action, Func<StoredServer, Task<T>> perform, string? detail = null, Func<T, int?>? exitCodeSelector = null, bool alwaysRecordDetail = false)
     {
         var server = store.Get(serverId);
+        GuardServerAccess(server, actor);
         var sw = Stopwatch.StartNew();
         try
         {
@@ -1180,13 +1250,15 @@ public sealed class SshOperations : IDisposable
 
     public async Task<List<ServerSnapshot>> RefreshAllSnapshots(string actor, CancellationToken ct = default)
     {
-        var servers = store.List().Where(s => !s.Disabled).ToList();
+        var servers = store.List().Where(s => !s.Disabled && !s.TierLocked && !s.IsCanary).ToList();
         using var sem = new SemaphoreSlim(6);
         var tasks = servers.Select(async s =>
         {
             await sem.WaitAsync(ct);
+            var prevBatch = ServerStore.BatchDecryptScope.Value;
+            ServerStore.BatchDecryptScope.Value = true;
             try { return await GetSnapshot(s.Id, actor, ct); }
-            finally { sem.Release(); }
+            finally { ServerStore.BatchDecryptScope.Value = prevBatch; sem.Release(); }
         });
         return (await Task.WhenAll(tasks)).OrderBy(s => s.ServerName, StringComparer.OrdinalIgnoreCase).ToList();
     }
@@ -1259,11 +1331,10 @@ public sealed class SshOperations : IDisposable
         return new BatchExecuteResult(command, results.Count, succeeded, results.Count - succeeded, results);
     }
 
-    private void VerifySharedKeyLogin(StoredServer server, string keyId)
+    private void VerifyInlineKeyLogin(StoredServer server, string privateKeyPem, string? passphrase)
     {
-        var keyCred = store.GetSharedKeyCredential(keyId);
-        if (string.IsNullOrWhiteSpace(keyCred.PrivateKey))
-            throw new InvalidOperationException("共享私钥内容为空。");
+        if (string.IsNullOrWhiteSpace(privateKeyPem))
+            throw new InvalidOperationException("私钥内容为空。");
 
         var verifyView = server.View with
         {
@@ -1273,7 +1344,7 @@ public sealed class SshOperations : IDisposable
         };
         var verifyServer = new StoredServer(
             verifyView,
-            new Credential(null, keyCred.PrivateKey, keyCred.Passphrase, server.Credential.ProxyUrl));
+            new Credential(null, privateKeyPem, passphrase, server.Credential.ProxyUrl));
 
         var tunnel = BuildJumpTunnel(server);
         SshClient? client = null;
@@ -1297,20 +1368,64 @@ public sealed class SshOperations : IDisposable
         }
     }
 
+    private void VerifySharedKeyLogin(StoredServer server, string keyId)
+    {
+        var keyCred = store.GetSharedKeyCredential(keyId);
+        VerifyInlineKeyLogin(server, keyCred.PrivateKey ?? "", keyCred.Passphrase);
+    }
+
+    private static string BuildAuthorizedKeysLine(string rawPublicKey, string? restrictFromIp, bool disableForwarding)
+    {
+        var cleanPub = rawPublicKey.Trim();
+        var opts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(restrictFromIp))
+        {
+            var ip = restrictFromIp.Trim();
+            if (ip.Length > 200 || !Regex.IsMatch(ip, @"^[0-9a-fA-F.:/,*]+$"))
+                throw new ArgumentException("来源 IP 限制格式无效（仅支持 IPv4/IPv6、CIDR、通配符与英文逗号分隔）。");
+            opts.Add($"from=\"{ip}\"");
+        }
+        if (disableForwarding)
+        {
+            opts.Add("no-port-forwarding");
+            opts.Add("no-X11-forwarding");
+            opts.Add("no-agent-forwarding");
+        }
+        return opts.Count > 0 ? $"{string.Join(',', opts)} {cleanPub}" : cleanPub;
+    }
+
+    private static string BuildRollbackAuthKeyScript(string matchToken)
+    {
+        var tokB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(matchToken));
+        return $$"""
+            set -e
+            auth="$HOME/.ssh/authorized_keys"
+            [ -f "$auth" ] || exit 0
+            tok=$(printf '%s' '{{tokB64}}' | base64 -d)
+            [ -n "$tok" ] || exit 0
+            tmp=$(mktemp)
+            grep -Fv "$tok" "$auth" > "$tmp" || true
+            chmod 600 "$tmp"
+            mv "$tmp" "$auth"
+            command -v restorecon >/dev/null 2>&1 && restorecon -F "$auth" 2>/dev/null || true
+            """;
+    }
+
     // --- Deploy Public Key to Remote ~/.ssh/authorized_keys ---
-    public async Task<DeployKeyResult> DeploySharedKey(string keyId, List<string>? serverIds, bool bindAfterDeploy, string actor, CancellationToken ct)
+    public async Task<DeployKeyResult> DeploySharedKey(string keyId, List<string>? serverIds, bool bindAfterDeploy, string actor, CancellationToken ct, string? restrictFromIp = null, bool disableForwarding = false)
     {
         var key = store.GetSharedKeySummary(keyId);
         if (string.IsNullOrWhiteSpace(key.PublicKey))
             throw new InvalidOperationException("该密钥缺少可用公钥。");
         var idSet = (serverIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (idSet.Count == 0) throw new ArgumentException("请至少选择一台目标服务器。");
-        var targets = store.List().Where(s => !s.Disabled && (idSet.Contains(s.Id) || idSet.Contains(s.Name))).ToList();
-        if (targets.Count == 0) throw new ArgumentException("未找到启用的目标服务器（已禁用的服务器不会下发公钥）。");
+        var targets = store.List().Where(s => !s.Disabled && !s.TierLocked && (idSet.Contains(s.Id) || idSet.Contains(s.Name))).ToList();
+        if (targets.Count == 0) throw new ArgumentException("未找到启用且已解锁的目标服务器（已禁用或锁定安全域的服务器不会下发公钥）。");
 
         var parts = key.PublicKey.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var matchToken = parts.Length >= 2 ? parts[0] + " " + parts[1] : key.PublicKey;
-        var pubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(key.PublicKey));
+        var lineToWrite = BuildAuthorizedKeysLine(key.PublicKey, restrictFromIp, disableForwarding);
+        var pubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(lineToWrite));
         var tokB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(matchToken));
         var script = $$"""
             set -e
@@ -1348,7 +1463,7 @@ public sealed class SshOperations : IDisposable
                 CommandResult r;
                 try
                 {
-                    r = await Logged(srv.Id, actor, "key.deploy", s => ExecuteCoreAsync(s, script, 30, ct), $"下发公钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})", x => x.ExitCode, alwaysRecordDetail: true);
+                    r = await Logged(srv.Id, actor, "key.deploy", s => ExecuteCoreAsync(s, script, 30, ct), $"下发公钥：{key.Name} ({key.Algorithm} · {key.Fingerprint}){(string.IsNullOrWhiteSpace(restrictFromIp) ? "" : $" · from={restrictFromIp.Trim()}")}{(disableForwarding ? " · 禁转发" : "")}", x => x.ExitCode, alwaysRecordDetail: true);
                 }
                 finally { gate.Release(); }
                 if (r.ExitCode != 0 || r.Stdout.Contains("__SP_WRITE_FAILED__", StringComparison.Ordinal) || r.Stdout.Contains("__SP_DECODE_FAILED__", StringComparison.Ordinal))
@@ -1367,21 +1482,37 @@ public sealed class SshOperations : IDisposable
                 catch (Exception vex)
                 {
                     sw.Stop();
+                    // Anti-lockout rollback: remove the newly appended line if we just added it
+                    if (!already)
+                    {
+                        try
+                        {
+                            await gate.WaitAsync(ct);
+                            try { await ExecuteCoreAsync(stored, BuildRollbackAuthKeyScript(matchToken), 15, ct); }
+                            finally { gate.Release(); }
+                        }
+                        catch { }
+                    }
                     var reason = Errors.Public(vex);
-                    store.Audit(actor, srv.Name, "key.deploy_verify", "failed", $"新私钥实测登录失败：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 原因：{reason} · 已中止自动绑定并保留原凭证", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true);
+                    store.Audit(actor, srv.Name, "key.deploy_verify", "failed", $"新私钥实测登录失败：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 原因：{reason} · 已自动回滚写入并保留原凭证", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true);
                     return new DeployKeyItemResult(
                         srv.Id,
                         srv.Name,
                         false,
                         already,
                         false,
-                        $"公钥已写入，但使用新私钥实测 SSH 登录失败（{reason}）。为防止失联，已中止自动绑定并保留原认证方式。请检查远端 sshd_config 的 PubkeyAuthentication、AuthorizedKeysFile、$HOME 权限(StrictModes) 或 SELinux。",
+                        $"新私钥实测 SSH 登录失败（{reason}）。为防止失联，已自动回滚本次写入并保留原认证方式。请检查远端 sshd_config 的 PubkeyAuthentication、AuthorizedKeysFile、来源 IP 限制或 SELinux。",
                         Verified: false);
                 }
 
                 var bound = false;
                 if (bindAfterDeploy)
                 {
+                    if (stored.View.SecurityTier != "standard")
+                    {
+                        var msgTier = (already ? "公钥已存在" : "公钥已写入 ~/.ssh/authorized_keys") + "，并已用新私钥实测登录通过（生产/核心域主机不会绑定日常域共享密钥，请改用「一键转为一机一密」）";
+                        return new DeployKeyItemResult(srv.Id, srv.Name, true, already, false, msgTier, Verified: true);
+                    }
                     store.BindServerToSharedKey(srv.Id, key.Id);
                     bound = true;
                 }
@@ -1398,6 +1529,121 @@ public sealed class SshOperations : IDisposable
         var items = (await Task.WhenAll(tasks)).ToList();
         var ok = items.Count(x => x.Success);
         return new DeployKeyResult(key.Id, key.Name, items.Count, ok, items.Count - ok, items);
+    }
+
+    // --- Anti-Lockout Per-Server Unique Key Rotation ---
+    public async Task<RotateUniqueKeyResult> RotateServerToUniqueKeyAsync(string serverId, RotateUniqueKeyInput input, string actor, CancellationToken ct)
+    {
+        var server = store.Get(serverId);
+        GuardServerAccess(server, actor);
+        if (server.View.Disabled)
+            throw new InvalidOperationException("已禁用的服务器无法执行密钥轮换。");
+
+        string? passphrase = null;
+        if (input.AutoGeneratePassphrase)
+        {
+            const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
+            var rnd = RandomNumberGenerator.GetBytes(24);
+            var buf = new char[24];
+            for (var i = 0; i < 24; i++) buf[i] = chars[rnd[i] % chars.Length];
+            passphrase = new string(buf);
+            CryptographicOperations.ZeroMemory(rnd);
+        }
+        else if (!string.IsNullOrEmpty(input.Passphrase))
+        {
+            if (input.Passphrase.Length is < 4 or > 1024)
+                throw new ArgumentException("私钥保护口令长度应在 4–1024 个字符之间（留空或开启自动生成）。");
+            passphrase = input.Passphrase;
+        }
+
+        // Capture old public key match token (if any) before mutating DB so we can optionally remove it AFTER new login passes
+        string? oldMatchToken = null;
+        if (input.RemovePreviousKey && server.View.AuthType == "privateKey" && !string.IsNullOrWhiteSpace(server.Credential.PrivateKey))
+        {
+            try
+            {
+                var oldMeta = ServerStore.InspectPrivateKey(server.Credential.PrivateKey, server.Credential.Passphrase, "old");
+                var oparts = oldMeta.PublicKey.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (oparts.Length >= 2) oldMatchToken = oparts[0] + " " + oparts[1];
+            }
+            catch { oldMatchToken = null; }
+        }
+
+        var comment = $"sp-unique-{server.View.Id[..Math.Min(8, server.View.Id.Length)]}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+        var newPem = ServerStore.GeneratePrivateKeyPem("ed25519", comment, passphrase);
+        var newMeta = ServerStore.InspectPrivateKey(newPem, passphrase, comment);
+        var parts = newMeta.PublicKey.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var newMatchToken = parts.Length >= 2 ? parts[0] + " " + parts[1] : newMeta.PublicKey;
+        var restrictedFromIp = !string.IsNullOrWhiteSpace(input.RestrictFromIp);
+        var lineToWrite = BuildAuthorizedKeysLine(newMeta.PublicKey, input.RestrictFromIp, input.DisableForwarding);
+
+        var pubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(lineToWrite));
+        var tokB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(newMatchToken));
+        var addScript = $$"""
+            set -e
+            mkdir -p "$HOME/.ssh"
+            chmod 700 "$HOME/.ssh"
+            auth="$HOME/.ssh/authorized_keys"
+            touch "$auth"
+            chmod 600 "$auth"
+            pub=$(printf '%s' '{{pubB64}}' | base64 -d)
+            tok=$(printf '%s' '{{tokB64}}' | base64 -d)
+            [ -n "$pub" ] && [ -n "$tok" ] || exit 1
+            if ! grep -Fq "$tok" "$auth" 2>/dev/null; then
+              if [ -s "$auth" ] && [ -n "$(tail -c 1 "$auth" 2>/dev/null)" ]; then printf '\n' >> "$auth"; fi
+              printf '%s\n' "$pub" >> "$auth"
+            fi
+            command -v restorecon >/dev/null 2>&1 && restorecon -F "$HOME/.ssh" "$auth" 2>/dev/null || true
+            grep -Fq "$tok" "$auth" 2>/dev/null || exit 1
+            echo '__SP_ADDED__'
+            """;
+
+        var gate = _authKeyLocks.GetOrAdd(server.View.Id, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var writeRes = await ExecuteCoreAsync(server, addScript, 30, ct);
+            if (writeRes.ExitCode != 0 || !writeRes.Stdout.Contains("__SP_ADDED__", StringComparison.Ordinal))
+                throw new InvalidOperationException($"写入新独立公钥失败：{writeRes.Stderr.Trim()}");
+
+            // Phase 2: MUST pass fresh SSH login with ONLY the new unique key!
+            try
+            {
+                await Task.Run(() => VerifyInlineKeyLogin(server, newPem, passphrase), ct);
+            }
+            catch (Exception vex)
+            {
+                // Phase 3: Roll back appended line immediately — zero lockout!
+                try { await ExecuteCoreAsync(server, BuildRollbackAuthKeyScript(newMatchToken), 15, ct); } catch { }
+                var reason = Errors.Public(vex);
+                store.Audit(actor, server.View.Name, "server.rotate_unique_key", "failed", $"一机一密实测登录失败（{reason}），已自动回滚 authorized_keys 并保留原凭证", alwaysRecordDetail: true);
+                throw new InvalidOperationException($"新独立私钥实测 SSH 登录失败（{reason}）。为防止服务器失联，已自动撤销远端新增公钥并保留原登录方式。");
+            }
+
+            // Phase 4: Optionally remove ONLY the exact previous public key token (after new key already verified!)
+            var removedOld = false;
+            if (!string.IsNullOrEmpty(oldMatchToken) && !string.Equals(oldMatchToken, newMatchToken, StringComparison.Ordinal))
+            {
+                try
+                {
+                    var remRes = await ExecuteCoreAsync(server, BuildRollbackAuthKeyScript(oldMatchToken), 15, ct);
+                    removedOld = remRes.ExitCode == 0;
+                }
+                catch { removedOld = false; }
+            }
+
+            // Phase 5: Persist new inline unique key encrypted under the server's SecurityTier DEK
+            store.ApplyUniqueKeyRotation(server.View.Id, newPem, passphrase, newMeta.Fingerprint, restrictedFromIp, removedOld, actor);
+
+            var msg = $"已安全切换为一机一密（{newMeta.Fingerprint}），并通过全新 SSH 实测登录验证"
+                + (restrictedFromIp ? $"，已绑定来源 IP（{input.RestrictFromIp!.Trim()}）" : "")
+                + (removedOld ? "，已移除旧公钥。" : "（旧凭证已保留在服务器并归档至历史记录，确认无误后可手动清理）。");
+            return new RotateUniqueKeyResult(true, server.View.Id, server.View.Name, newMeta.Fingerprint, !string.IsNullOrEmpty(passphrase), restrictedFromIp, removedOld, msg);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     // --- Ephemeral One-Time Direct Connection Leases (Burn-after-connect) ---

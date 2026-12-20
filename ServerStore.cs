@@ -12,17 +12,18 @@ namespace ServerPilot;
 public sealed record ServerInput(string? Name, string? Host, int Port, string? Username, string? AuthType, string? Password, string? PrivateKey, string? Passphrase, string? HostFingerprint, string? Tags, string? Notes,
     bool UseServiceKey = false, bool TryKeyboard = false, string? Proxy = null, string? AllowedRemotePaths = null, string? SharedKeyId = null, string? JumpServerId = null,
     string? Provider = null, string? Region = null, string? ExpiresAt = null, string? BillingCycle = null, string? RenewalPrice = null,
-    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false);
+    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false, string? SecurityTier = null, bool IsCanary = false);
 public sealed record SharedKeyInput(string? Name, string? PrivateKey, string? Passphrase, string? Notes = null);
 public sealed record ServerView(string Id, string Name, string Host, int Port, string Username, string AuthType, string HostFingerprint, string Tags, string Notes, string UpdatedAt,
     bool UseServiceKey, bool TryKeyboard, string Proxy, string AllowedRemotePaths, string JumpServerId = "", string SharedKeyId = "",
     string Provider = "", string Region = "", string ExpiresAt = "", string BillingCycle = "", string RenewalPrice = "",
-    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false);
+    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false, string SecurityTier = "standard", bool TierLocked = false, bool IsCanary = false);
 public sealed record Credential(string? Password, string? PrivateKey, string? Passphrase, string? ProxyUrl = null);
 public sealed record StoredServer(ServerView View, Credential Credential);
 
-public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
+public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierVaultManager tierVault)
 {
+    public static readonly AsyncLocal<bool> BatchDecryptScope = new();
     private readonly string _connectionString = new SqliteConnectionStringBuilder { DataSource = Path.Combine(options.DataDirectory, "serverpilot.db"), Mode = SqliteOpenMode.ReadWriteCreate }.ToString();
     private readonly ConcurrentDictionary<string, (string Name, string Version, DateTimeOffset At)> _mcpIdentityCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _authFailAuditCooldown = new(StringComparer.Ordinal);
@@ -151,7 +152,9 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             ("renewal_price", "ALTER TABLE servers ADD COLUMN renewal_price TEXT NOT NULL DEFAULT ''"),
             ("traffic_limit_gb", "ALTER TABLE servers ADD COLUMN traffic_limit_gb REAL"),
             ("traffic_reset_day", "ALTER TABLE servers ADD COLUMN traffic_reset_day INTEGER"),
-            ("disabled", "ALTER TABLE servers ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+            ("disabled", "ALTER TABLE servers ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"),
+            ("security_tier", "ALTER TABLE servers ADD COLUMN security_tier TEXT NOT NULL DEFAULT 'standard'"),
+            ("is_canary", "ALTER TABLE servers ADD COLUMN is_canary INTEGER NOT NULL DEFAULT 0")
         ]);
         EnsureTableColumns(c, "shared_keys", [
             ("algorithm", "ALTER TABLE shared_keys ADD COLUMN algorithm TEXT NOT NULL DEFAULT ''"),
@@ -218,29 +221,41 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         mark.ExecuteNonQuery();
     }
 
-    private ServerView View(SqliteDataReader r) => new(
-        r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4),
-        r.GetString(5), r.GetString(6), r.GetString(7), DecryptTextOrLegacy(r.GetString(8), $"servers.notes:{r.GetString(0)}"), r.GetString(9),
-        r.GetInt32(10) != 0, r.GetInt32(11) != 0, MaskProxy(r.GetString(12)), r.GetString(13), r.GetString(14), r.GetString(15),
-        r.GetString(16), r.GetString(17), r.GetString(18), r.GetString(19), r.GetString(20),
-        r.IsDBNull(21) ? null : r.GetDouble(21), r.IsDBNull(22) ? null : r.GetInt32(22), r.GetInt32(23) != 0);
+    private ServerView View(SqliteDataReader r)
+    {
+        var id = r.GetString(0);
+        var tier = TierVaultManager.NormalizeTier(r.IsDBNull(24) ? "standard" : r.GetString(24));
+        var isCanary = !r.IsDBNull(25) && r.GetInt32(25) != 0;
+        var tierLocked = tier != "standard" && tierVault.IsLocked(tier);
+        var rawNotes = r.GetString(8);
+        var notes = tierLocked ? "" : DecryptTextForTierOrLegacy(rawNotes, $"servers.notes:{id}", tier);
+        return new(
+            id, r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4),
+            r.GetString(5), r.GetString(6), r.GetString(7), notes, r.GetString(9),
+            r.GetInt32(10) != 0, r.GetInt32(11) != 0, MaskProxy(r.GetString(12)), r.GetString(13), r.GetString(14), r.GetString(15),
+            r.GetString(16), r.GetString(17), r.GetString(18), r.GetString(19), r.GetString(20),
+            r.IsDBNull(21) ? null : r.GetDouble(21), r.IsDBNull(22) ? null : r.GetInt32(22), r.GetInt32(23) != 0,
+            tier, tierLocked, isCanary);
+    }
 
     public List<ServerView> List()
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled FROM servers ORDER BY name";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary FROM servers ORDER BY name";
         using var r = cmd.ExecuteReader(); var rows = new List<ServerView>(); while (r.Read()) rows.Add(View(r)); return rows;
     }
 
     public StoredServer Get(string idOrName)
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,credential FROM servers WHERE id=$id OR name=$id COLLATE NOCASE";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary,credential FROM servers WHERE id=$id OR name=$id COLLATE NOCASE";
         cmd.Parameters.AddWithValue("$id", idOrName);
         using var r = cmd.ExecuteReader();
         if (!r.Read()) throw new ArgumentException("找不到指定服务器。请使用服务器 ID 或名称。");
         var view = View(r);
-        var cred = Decrypt(r.GetString(24), $"servers.cred:{view.Id}");
+        if (view.TierLocked)
+            throw new TierVaultSealedException(view.SecurityTier);
+        var cred = DecryptCredentialForTier(r.GetString(26), $"servers.cred:{view.Id}", view.SecurityTier);
         if (string.IsNullOrWhiteSpace(cred.ProxyUrl) && !string.IsNullOrWhiteSpace(r.GetString(12)))
             cred = cred with { ProxyUrl = r.GetString(12) };
         if (view.AuthType == "privateKey" && !string.IsNullOrEmpty(view.SharedKeyId))
@@ -261,7 +276,18 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         if (auth is not ("password" or "privateKey")) throw new ArgumentException("请选择密码或私钥认证。");
         if (host.Any(char.IsWhiteSpace) || host.Contains('/') || host.Contains('@')) throw new ArgumentException("服务器地址无效。");
 
-        var previous = id is null ? null : Get(id);
+        var previous = id is null ? null : Get(id); // Throws TierVaultSealedException if previous tier is locked
+        var targetTier = TierVaultManager.NormalizeTier(input.SecurityTier ?? previous?.View.SecurityTier ?? "standard");
+        if (targetTier != "standard")
+        {
+            if (!tierVault.IsInitialized(targetTier))
+                throw new InvalidOperationException($"安全域「{TierVaultManager.GetTierLabel(targetTier)}」尚未初始化，请先在「安全与设置 → 零信任分域保险库」设置独立解锁口令。");
+            if (tierVault.IsLocked(targetTier))
+                throw new TierVaultSealedException(targetTier);
+        }
+        var isCanary = input.IsCanary;
+        var tierChanged = previous is not null && !string.Equals(previous.View.SecurityTier, targetTier, StringComparison.OrdinalIgnoreCase);
+
         var rawProxyInput = (input.Proxy ?? "").Trim();
         string? effectiveProxyUrl;
         if (rawProxyInput.Length == 0)
@@ -288,9 +314,17 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         Credential credential;
         if (auth == "privateKey" && !string.IsNullOrEmpty(sharedKeyId))
         {
-            // Verify referenced shared key exists; store reference only (no duplicate private key copy)
-            _ = GetSharedKey(sharedKeyId);
-            credential = new Credential(null, null, null, effectiveProxyUrl);
+            var shared = GetSharedKey(sharedKeyId);
+            if (targetTier != "standard")
+            {
+                // Blast-radius isolation: never let Tier 1/2 servers depend on Tier 0 shared_keys!
+                credential = new Credential(null, shared.PrivateKey, shared.Passphrase, effectiveProxyUrl);
+                sharedKeyId = "";
+            }
+            else
+            {
+                credential = new Credential(null, null, null, effectiveProxyUrl);
+            }
         }
         else if (auth == "password")
         {
@@ -333,6 +367,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         var notes = Optional(input.Notes, 1000);
         var updated = DateTimeOffset.UtcNow.ToString("O");
         using var c = Open();
+        using var tx = c.BeginTransaction();
         if (previous is not null)
         {
             var credChanged = !string.Equals(previous.View.AuthType, auth, StringComparison.OrdinalIgnoreCase)
@@ -340,33 +375,38 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
                 || !string.IsNullOrEmpty(input.Password)
                 || !string.IsNullOrWhiteSpace(input.PrivateKey)
                 || !string.IsNullOrEmpty(input.Passphrase);
-            if (credChanged) ArchiveServerCredential(c, previous, "server_update");
+            if (credChanged) ArchiveServerCredential(c, previous, "server_update", targetTier, tx);
+            if (tierChanged) ReencryptServerHistoryAndSnapshotTx(c, tx, id, targetTier);
         }
         using var cmd = c.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
-            INSERT INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled)
-            VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$credential,$updated,$serviceKey,$keyboard,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled)
+            INSERT INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary)
+            VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$credential,$updated,$serviceKey,$keyboard,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled,$tier,$canary)
             ON CONFLICT(id) DO UPDATE SET name=$name,host=$host,port=$port,username=$username,auth_type=$auth,
               host_fingerprint=$fp,tags=$tags,notes=$notes,credential=$credential,updated_at=$updated,
               use_service_key=$serviceKey,try_keyboard=$keyboard,proxy=$proxy,allowed_remote_paths=$allowed,jump_server_id=$jump,shared_key_id=$sharedKey,
-              provider=$provider,region=$region,expires_at=$expiresAt,billing_cycle=$billingCycle,renewal_price=$renewalPrice,traffic_limit_gb=$trafficLimit,traffic_reset_day=$trafficReset,disabled=$disabled
+              provider=$provider,region=$region,expires_at=$expiresAt,billing_cycle=$billingCycle,renewal_price=$renewalPrice,traffic_limit_gb=$trafficLimit,traffic_reset_day=$trafficReset,disabled=$disabled,security_tier=$tier,is_canary=$canary
             """;
         foreach (var (k, v) in new Dictionary<string, object>
         {
             ["$id"] = id, ["$name"] = name, ["$host"] = host, ["$port"] = input.Port, ["$username"] = username,
-            ["$auth"] = auth, ["$fp"] = fingerprint, ["$tags"] = Optional(input.Tags, 300), ["$notes"] = EncryptText(notes, $"servers.notes:{id}"),
-            ["$credential"] = Encrypt(credential, $"servers.cred:{id}"), ["$updated"] = updated, ["$serviceKey"] = input.UseServiceKey ? 1 : 0,
+            ["$auth"] = auth, ["$fp"] = fingerprint, ["$tags"] = Optional(input.Tags, 300), ["$notes"] = EncryptTextForTier(notes, $"servers.notes:{id}", targetTier),
+            ["$credential"] = EncryptCredentialForTier(credential, $"servers.cred:{id}", targetTier), ["$updated"] = updated, ["$serviceKey"] = input.UseServiceKey ? 1 : 0,
             ["$keyboard"] = input.TryKeyboard ? 1 : 0, ["$proxy"] = maskedProxy, ["$allowed"] = allowedRemote, ["$jump"] = jumpServerId, ["$sharedKey"] = sharedKeyId,
             ["$provider"] = provider, ["$region"] = region, ["$expiresAt"] = expiresAt, ["$billingCycle"] = billingCycle, ["$renewalPrice"] = renewalPrice,
             ["$trafficLimit"] = (object?)trafficLimitGb ?? DBNull.Value, ["$trafficReset"] = (object?)trafficResetDay ?? DBNull.Value,
-            ["$disabled"] = input.Disabled ? 1 : 0
+            ["$disabled"] = input.Disabled ? 1 : 0, ["$tier"] = targetTier, ["$canary"] = isCanary ? 1 : 0
         }) cmd.Parameters.AddWithValue(k, v);
         try { cmd.ExecuteNonQuery(); } catch (SqliteException e) when (e.SqliteErrorCode == 19) { throw new ArgumentException("服务器名称已存在。"); }
-        Audit("web", name, previous is null ? "server.create" : "server.update", "success");
+        tx.Commit();
+        var auditDetail = tierChanged ? $"安全域变更：{previous!.View.SecurityTier} -> {targetTier}{(isCanary ? "（蜜罐）" : "")}" : (isCanary ? "已标记为安全蜜罐诱饵主机" : "");
+        Audit("web", name, previous is null ? "server.create" : "server.update", "success", auditDetail, alwaysRecordDetail: auditDetail.Length > 0);
         ServerChanged?.Invoke(id);
         return new(id, name, host, input.Port, username, auth, fingerprint, Optional(input.Tags, 300), notes, updated,
             input.UseServiceKey, input.TryKeyboard, maskedProxy, allowedRemote, jumpServerId, sharedKeyId,
-            provider, region, expiresAt, billingCycle, renewalPrice, trafficLimitGb, trafficResetDay, input.Disabled);
+            provider, region, expiresAt, billingCycle, renewalPrice, trafficLimitGb, trafficResetDay, input.Disabled,
+            targetTier, false, isCanary);
     }
 
     public ServerView SetServerDisabled(string id, bool disabled)
@@ -389,15 +429,17 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
     public void BindServerToSharedKey(string serverId, string sharedKeyId)
     {
         var server = Get(serverId);
+        if (server.View.SecurityTier != "standard")
+            throw new InvalidOperationException($"安全域「{TierVaultManager.GetTierLabel(server.View.SecurityTier)}」服务器禁止绑定日常域共享密钥，以防止爆炸半径扩散。请使用「一键转为一机一密」。");
         var key = GetSharedKeySummary(sharedKeyId);
         var newCred = new Credential(null, null, null, server.Credential.ProxyUrl);
         var updated = DateTimeOffset.UtcNow.ToString("O");
         using var c = Open();
-        ArchiveServerCredential(c, server, "bind_key");
+        ArchiveServerCredential(c, server, "bind_key", server.View.SecurityTier);
         using var cmd = c.CreateCommand();
         cmd.CommandText = "UPDATE servers SET auth_type='privateKey', shared_key_id=$keyId, credential=$cred, updated_at=$at WHERE id=$id";
         cmd.Parameters.AddWithValue("$keyId", sharedKeyId);
-        cmd.Parameters.AddWithValue("$cred", Encrypt(newCred, $"servers.cred:{server.View.Id}"));
+        cmd.Parameters.AddWithValue("$cred", EncryptCredentialForTier(newCred, $"servers.cred:{server.View.Id}", server.View.SecurityTier));
         cmd.Parameters.AddWithValue("$at", updated);
         cmd.Parameters.AddWithValue("$id", server.View.Id);
         cmd.ExecuteNonQuery();
@@ -405,18 +447,43 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         ServerChanged?.Invoke(server.View.Id);
     }
 
-    private void ArchiveServerCredential(SqliteConnection c, StoredServer prev, string reason)
+    public void ApplyUniqueKeyRotation(string serverId, string privateKeyPem, string? passphrase, string fingerprint, bool restrictedFromIp, bool removedOldKey, string actor)
     {
+        var server = Get(serverId);
+        var tier = server.View.SecurityTier;
+        var updated = DateTimeOffset.UtcNow.ToString("O");
+        var newCred = new Credential(null, privateKeyPem, string.IsNullOrEmpty(passphrase) ? null : passphrase, server.Credential.ProxyUrl);
+        using var c = Open();
+        using var tx = c.BeginTransaction();
+        ArchiveServerCredential(c, server, "rotate_unique_key", tier, tx);
+        using var cmd = c.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE servers SET auth_type='privateKey', shared_key_id='', credential=$cred, updated_at=$at WHERE id=$id";
+        cmd.Parameters.AddWithValue("$cred", EncryptCredentialForTier(newCred, $"servers.cred:{server.View.Id}", tier));
+        cmd.Parameters.AddWithValue("$at", updated);
+        cmd.Parameters.AddWithValue("$id", server.View.Id);
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+        var detail = $"已切换为一机一密（Ed25519 · {fingerprint}）{(string.IsNullOrEmpty(passphrase) ? "" : " · 含私钥口令")}{(restrictedFromIp ? " · 已绑定来源 IP" : "")}{(removedOldKey ? " · 已移除旧公钥" : " · 保留旧登录方式防失联")}（原凭证已归档可回滚）";
+        Audit(actor, server.View.Name, "server.rotate_unique_key", "success", detail, alwaysRecordDetail: true);
+        ServerChanged?.Invoke(server.View.Id);
+    }
+
+    private void ArchiveServerCredential(SqliteConnection c, StoredServer prev, string reason, string? targetTier = null, SqliteTransaction? tx = null)
+    {
+        var tier = TierVaultManager.NormalizeTier(targetTier ?? prev.View.SecurityTier);
         var sharedName = "";
         if (!string.IsNullOrEmpty(prev.View.SharedKeyId))
         {
             using var sk = c.CreateCommand();
+            sk.Transaction = tx;
             sk.CommandText = "SELECT name FROM shared_keys WHERE id=$id";
             sk.Parameters.AddWithValue("$id", prev.View.SharedKeyId);
             sharedName = sk.ExecuteScalar() as string ?? "";
         }
         var histId = Guid.NewGuid().ToString("N");
         using var ins = c.CreateCommand();
+        ins.Transaction = tx;
         ins.CommandText = """
             INSERT INTO server_credential_history(id,server_id,server_name,auth_type,shared_key_id,shared_key_name,credential,reason,archived_at)
             VALUES($id,$sid,$sname,$auth,$skid,$skname,$cred,$reason,$at)
@@ -427,12 +494,13 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         ins.Parameters.AddWithValue("$auth", prev.View.AuthType);
         ins.Parameters.AddWithValue("$skid", prev.View.SharedKeyId);
         ins.Parameters.AddWithValue("$skname", sharedName);
-        ins.Parameters.AddWithValue("$cred", Encrypt(prev.Credential, $"server_cred_history.cred:{histId}"));
+        ins.Parameters.AddWithValue("$cred", EncryptCredentialForTier(prev.Credential, $"server_cred_history.cred:{histId}", tier));
         ins.Parameters.AddWithValue("$reason", reason);
         ins.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
         ins.ExecuteNonQuery();
 
         using var prune = c.CreateCommand();
+        prune.Transaction = tx;
         prune.CommandText = """
             DELETE FROM server_credential_history
             WHERE server_id=$sid AND id NOT IN (
@@ -490,7 +558,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             encCred = r.GetString(3);
         }
 
-        var restoredCred = Decrypt(encCred, $"server_cred_history.cred:{historyId}");
+        var restoredCred = DecryptCredentialForTier(encCred, $"server_cred_history.cred:{historyId}", current.View.SecurityTier);
         var effectiveSharedKeyId = sharedKeyId;
         var effectiveCred = new Credential(restoredCred.Password, restoredCred.PrivateKey, restoredCred.Passphrase, current.Credential.ProxyUrl ?? restoredCred.ProxyUrl);
 
@@ -517,16 +585,23 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
                     throw new ArgumentException("原关联的共享密钥已不存在且无历史归档，无法恢复。");
                 }
             }
+            else if (current.View.SecurityTier != "standard")
+            {
+                // Detach from Tier 0 shared_keys when restoring into Tier 1/2
+                var sk = GetSharedKey(sharedKeyId);
+                effectiveSharedKeyId = "";
+                effectiveCred = new Credential(null, sk.PrivateKey, sk.Passphrase, current.Credential.ProxyUrl);
+            }
         }
 
-        ArchiveServerCredential(c, current, "before_restore");
+        ArchiveServerCredential(c, current, "before_restore", current.View.SecurityTier);
         var updated = DateTimeOffset.UtcNow.ToString("O");
         using (var upd = c.CreateCommand())
         {
             upd.CommandText = "UPDATE servers SET auth_type=$auth, shared_key_id=$skid, credential=$cred, updated_at=$at WHERE id=$id";
             upd.Parameters.AddWithValue("$auth", authType);
             upd.Parameters.AddWithValue("$skid", effectiveSharedKeyId);
-            upd.Parameters.AddWithValue("$cred", Encrypt(effectiveCred, $"servers.cred:{current.View.Id}"));
+            upd.Parameters.AddWithValue("$cred", EncryptCredentialForTier(effectiveCred, $"servers.cred:{current.View.Id}", current.View.SecurityTier));
             upd.Parameters.AddWithValue("$at", updated);
             upd.Parameters.AddWithValue("$id", current.View.Id);
             upd.ExecuteNonQuery();
@@ -580,9 +655,11 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
 
     public void SaveSnapshot(ServerSnapshot snap)
     {
+        var tier = GetServerTierUnsafe(snap.ServerId);
+        if (tier != "standard" && tierVault.IsLocked(tier)) return;
         var json = JsonSerializer.SerializeToUtf8Bytes(snap, ApiJsonContext.Default.ServerSnapshot);
         string payload;
-        try { payload = EncryptRaw(json, $"server_snapshots:{snap.ServerId}"); }
+        try { payload = EncryptBytesForTier(json, $"server_snapshots:{snap.ServerId}", tier); }
         finally { CryptographicOperations.ZeroMemory(json); }
         using var c = Open(); using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT OR REPLACE INTO server_snapshots(server_id, payload, checked_at) VALUES ($id, $payload, $at)";
@@ -592,7 +669,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         cmd.ExecuteNonQuery();
     }
 
-    public List<ServerSnapshot> LoadSnapshots()
+    public List<ServerSnapshot> LoadSnapshots(HashSet<string>? onlyServerIds = null)
     {
         var list = new List<ServerSnapshot>();
         using var c = Open(); using var cmd = c.CreateCommand();
@@ -600,14 +677,15 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
+            var sid = r.GetString(0);
+            if (onlyServerIds is not null && !onlyServerIds.Contains(sid)) continue;
             try
             {
-                var sid = r.GetString(0);
                 var raw = r.GetString(1);
                 ServerSnapshot? snap;
-                if (raw.StartsWith("v2:", StringComparison.Ordinal))
+                if (raw.StartsWith("v2:", StringComparison.Ordinal) || raw.StartsWith("t1:", StringComparison.Ordinal) || raw.StartsWith("t2:", StringComparison.Ordinal))
                 {
-                    var plain = DecryptRaw(raw, $"server_snapshots:{sid}");
+                    var plain = DecryptBytesAnyTier(raw, $"server_snapshots:{sid}");
                     try { snap = JsonSerializer.Deserialize(plain, ApiJsonContext.Default.ServerSnapshot); }
                     finally { CryptographicOperations.ZeroMemory(plain); }
                 }
@@ -618,6 +696,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
                 if (snap is not null) list.Add(snap);
             }
             catch (VaultSealedException) { throw; }
+            catch (TierVaultSealedException) { /* Skip locked tier snapshot cleanly */ }
             catch { }
         }
         return list;
@@ -752,9 +831,9 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         r.IsDBNull(9) ? "" : r.GetString(9));
 
     // --- Shared Keys (Reference-Bound Key Vault) ---
-    private sealed record KeyMetadata(string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase);
+    internal sealed record KeyMetadata(string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase);
 
-    private static KeyMetadata InspectPrivateKey(string privateKey, string? passphrase, string comment)
+    internal static KeyMetadata InspectPrivateKey(string privateKey, string? passphrase, string comment)
     {
         try
         {
@@ -782,7 +861,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         }
     }
 
-    private static string GeneratePrivateKeyPem(string algorithm, string? comment = null, string? passphrase = null) =>
+    internal static string GeneratePrivateKeyPem(string algorithm, string? comment = null, string? passphrase = null) =>
         OpenSshKeyGenerator.Generate(algorithm, comment ?? "serverpilot", passphrase);
 
     private void BackfillSharedKeyMetadata(SqliteConnection c)
@@ -2429,6 +2508,11 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         catch { return new(false, "generic", "", "", "", true, true, true, false); }
     }
 
+    public bool GetAnomalyAutoSealTiers() => GetSetting("anomaly_autoseal_tiers") != "0";
+    public int GetAnomalyThresholdPerMin() =>
+        int.TryParse(GetSetting("anomaly_threshold_per_min"), out var v) ? Math.Clamp(v, 5, 200) : 15;
+    public bool GetCanaryAutoSealTiers() => GetSetting("canary_autoseal_tiers") != "0";
+
     public SystemSettingsView GetSystemSettings()
     {
         var n = GetNotificationConfig();
@@ -2440,7 +2524,10 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             GetCommandGuardBlockMcpHighRisk(),
             GetCommandGuardCustomRules(),
             GetAllowDirectConnect(),
-            GetStagingRetentionHours());
+            GetStagingRetentionHours(),
+            GetAnomalyAutoSealTiers(),
+            GetAnomalyThresholdPerMin(),
+            GetCanaryAutoSealTiers());
     }
 
     public SystemSettingsView SaveSystemSettings(SystemSettingsInput input)
@@ -2452,12 +2539,20 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
         {
             throw new ArgumentException($"暂存区保留时长必须在 {MinStagingRetentionHours} 至 {MaxStagingRetentionHours} 小时（最长 7 天）之间，且不允许关闭自动清理。");
         }
+        if (input.AnomalyThresholdPerMin is { } thresh && thresh is < 5 or > 200)
+            throw new ArgumentException("异常提取阈值必须在 5–200 次/分钟之间。");
         var prevAllowDirect = GetAllowDirectConnect();
         SetSetting("audit_record_details", input.AuditRecordDetails ? "1" : "0");
         SetSetting("allow_admin_password_mcp", input.AllowAdminPasswordForMcp ? "1" : "0");
         SetSetting("command_guard_enabled", input.CommandGuardEnabled ? "1" : "0");
         SetSetting("command_guard_block_mcp", input.CommandGuardBlockMcpHighRisk ? "1" : "0");
         SetSetting("allow_direct_connect", input.AllowDirectConnect ? "1" : "0");
+        if (input.AnomalyAutoSealTiers is { } aAuto)
+            SetSetting("anomaly_autoseal_tiers", aAuto ? "1" : "0");
+        if (input.AnomalyThresholdPerMin is { } aThresh)
+            SetSetting("anomaly_threshold_per_min", aThresh.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (input.CanaryAutoSealTiers is { } cAuto)
+            SetSetting("canary_autoseal_tiers", cAuto ? "1" : "0");
         if (input.StagingRetentionHours is { } validRetention)
             SetSetting("staging_retention_hours", validRetention.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (input.CommandGuardCustomRules is not null)
@@ -2577,11 +2672,19 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             throw new ArgumentException("备份口令长度应在 8–1024 个字符之间。");
 
         var servers = new List<BackupServerRecord>();
-        foreach (var view in List())
+        var prevBatch = BatchDecryptScope.Value;
+        BatchDecryptScope.Value = true;
+        try
         {
-            var stored = Get(view.Id);
-            servers.Add(new(stored.View, stored.Credential));
+            foreach (var view in List())
+            {
+                if (view.TierLocked)
+                    throw new TierVaultSealedException(view.SecurityTier, $"安全域「{TierVaultManager.GetTierLabel(view.SecurityTier)}」处于锁定状态，导出全量备份前请先临时解锁。");
+                var stored = Get(view.Id);
+                servers.Add(new(stored.View, stored.Credential));
+            }
         }
+        finally { BatchDecryptScope.Value = prevBatch; }
 
         var sharedKeys = new List<BackupSharedKeyRecord>();
         using (var c = Open())
@@ -2792,15 +2895,15 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             var hasNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != ''");
             credCount = srvCred + skCred + skHistCred + srvHistCred + hasNotif;
 
-            encNotesCount = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes LIKE 'v2:%'");
-            encSnapCount = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload LIKE 'v2:%'");
+            encNotesCount = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes LIKE 'v2:%' OR notes LIKE 't1:%' OR notes LIKE 't2:%'");
+            encSnapCount = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload LIKE 'v2:%' OR payload LIKE 't1:%' OR payload LIKE 't2:%'");
 
-            var legNotes = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes != '' AND notes NOT LIKE 'v2:%'");
-            var legSnap = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload != '' AND payload NOT LIKE 'v2:%'");
-            var legSrvCred = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE credential != '' AND credential NOT LIKE 'v2:%'");
+            var legNotes = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes != '' AND notes NOT LIKE 'v2:%' AND notes NOT LIKE 't1:%' AND notes NOT LIKE 't2:%'");
+            var legSnap = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload != '' AND payload NOT LIKE 'v2:%' AND payload NOT LIKE 't1:%' AND payload NOT LIKE 't2:%'");
+            var legSrvCred = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE credential != '' AND credential NOT LIKE 'v2:%' AND credential NOT LIKE 't1:%' AND credential NOT LIKE 't2:%'");
             var legSkCred = ScalarInt(c, "SELECT COUNT(*) FROM shared_keys WHERE credential != '' AND credential NOT LIKE 'v2:%'");
             var legSkHist = ScalarInt(c, "SELECT COUNT(*) FROM shared_key_history WHERE credential != '' AND credential NOT LIKE 'v2:%'");
-            var legSrvHist = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != '' AND credential NOT LIKE 'v2:%'");
+            var legSrvHist = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != '' AND credential NOT LIKE 'v2:%' AND credential NOT LIKE 't1:%' AND credential NOT LIKE 't2:%'");
             var legNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != '' AND value NOT LIKE 'v2:%'");
             legacyCount = legNotes + legSnap + legSrvCred + legSkCred + legSkHist + legSrvHist + legNotif;
         }
@@ -2864,9 +2967,11 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             return list;
         }
 
-        // 1. servers (notes + credential)
+        // 1. servers (notes + credential) — skip isolated Tier 1/2 rows encrypted under separate DEKs
         foreach (var (id, notesRaw, credRaw) in ReadRows(c, tx, "SELECT id, notes, credential FROM servers", twoCols: true))
         {
+            if (TierVaultManager.TryGetCipherTier(notesRaw) is not null || TierVaultManager.TryGetCipherTier(credRaw) is not null)
+                continue;
             var newNotes = "";
             if (!string.IsNullOrEmpty(notesRaw))
             {
@@ -2926,10 +3031,10 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             updated += upd.ExecuteNonQuery();
         }
 
-        // 4. server_credential_history
+        // 4. server_credential_history — skip isolated Tier 1/2 rows
         foreach (var (id, credRaw, _) in ReadRows(c, tx, "SELECT id, credential FROM server_credential_history", twoCols: false))
         {
-            if (string.IsNullOrEmpty(credRaw)) continue;
+            if (string.IsNullOrEmpty(credRaw) || TierVaultManager.TryGetCipherTier(credRaw) is not null) continue;
             var plain = VaultKeyManager.DecryptAnyWithKey(readKey, credRaw, Encoding.UTF8.GetBytes($"server_cred_history.cred:{id}"));
             string nextCred;
             try { nextCred = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"server_cred_history.cred:{id}")); }
@@ -2942,10 +3047,10 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
             updated += upd.ExecuteNonQuery();
         }
 
-        // 5. server_snapshots
+        // 5. server_snapshots — skip isolated Tier 1/2 rows
         foreach (var (sid, payloadRaw, _) in ReadRows(c, tx, "SELECT server_id, payload FROM server_snapshots", twoCols: false))
         {
-            if (string.IsNullOrEmpty(payloadRaw)) continue;
+            if (string.IsNullOrEmpty(payloadRaw) || TierVaultManager.TryGetCipherTier(payloadRaw) is not null) continue;
             var plain = payloadRaw.StartsWith("v2:", StringComparison.Ordinal)
                 ? VaultKeyManager.DecryptAnyWithKey(readKey, payloadRaw, Encoding.UTF8.GetBytes($"server_snapshots:{sid}"))
                 : Encoding.UTF8.GetBytes(payloadRaw);
@@ -3063,10 +3168,212 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault)
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled FROM servers WHERE id=$id";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary FROM servers WHERE id=$id";
         cmd.Parameters.AddWithValue("$id", id);
         using var r = cmd.ExecuteReader();
         return r.Read() ? View(r) : null;
+    }
+
+    public HashSet<string> ListServerIdsByTier(string tier)
+    {
+        var norm = TierVaultManager.NormalizeTier(tier);
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id FROM servers WHERE security_tier=$tier";
+        cmd.Parameters.AddWithValue("$tier", norm);
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) set.Add(r.GetString(0));
+        return set;
+    }
+
+    public ZeroTrustPostureView GetZeroTrustPosture(MfaSecurityService mfa)
+    {
+        var mainVault = GetVaultStatus();
+        var mfaStatus = mfa.GetStatus();
+        int total = 0, stdCount = 0, prodCount = 0, coreCount = 0, canaryCount = 0, sharedCount = 0, uniqueCount = 0, passCount = 0;
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT security_tier, is_canary, auth_type, shared_key_id FROM servers";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                total++;
+                var tier = TierVaultManager.NormalizeTier(r.IsDBNull(0) ? "standard" : r.GetString(0));
+                if (tier == "production") prodCount++;
+                else if (tier == "core") coreCount++;
+                else stdCount++;
+                if (!r.IsDBNull(1) && r.GetInt32(1) != 0) canaryCount++;
+                var auth = r.IsDBNull(2) ? "" : r.GetString(2);
+                var sk = r.IsDBNull(3) ? "" : r.GetString(3);
+                if (auth == "password") passCount++;
+                else if (!string.IsNullOrEmpty(sk)) sharedCount++;
+                else uniqueCount++;
+            }
+        }
+
+        var prodStatus = tierVault.GetTierStatus("production", prodCount);
+        var coreStatus = tierVault.GetTierStatus("core", coreCount);
+        var tiers = new List<TierVaultStatusView> { prodStatus, coreStatus };
+
+        var score = 0;
+        var recs = new List<string>();
+        if (mainVault.KeyMode is "vault_sealed" or "external_key_file") score += 25;
+        else if (mainVault.KeyMode == "external_env") { score += 15; recs.Add("建议确认主密钥环境变量文件未与 data 目录同盘存放，或切换为 Vault 主口令密封。"); }
+        else recs.Add("高危：当前主密钥文件与 SQLite 同目录，建议立即启用 Vault 主口令密封。");
+
+        if (mfaStatus.Passkeys.Count > 0) score += 25;
+        else if (mfaStatus.TotpEnabled) { score += 18; recs.Add("已启用 TOTP 动态口令；建议再绑定指纹/FaceID/YubiKey Passkey 获得抗钓鱼确认。"); }
+        else recs.Add("建议启用 Passkey 指纹确认或 TOTP 动态口令，防止密码撞库/钓鱼接管。");
+
+        if (prodStatus.Initialized || coreStatus.Initialized) score += 20;
+        else recs.Add("建议初始化「生产安全域 (Tier 1)」或「核心资产域 (Tier 2)」，将重要服务器移出日常域 DEK。");
+
+        if (total == 0 || (sharedCount == 0 && passCount == 0)) score += 20;
+        else
+        {
+            var ratio = total > 0 ? (double)uniqueCount / total : 0;
+            score += (int)Math.Round(ratio * 15);
+            if (sharedCount > 0) recs.Add($"仍有 {sharedCount} 台服务器共用共享私钥，建议逐步使用「一键转为一机一密」消除横向移动风险。");
+            if (passCount > 0) recs.Add($"仍有 {passCount} 台服务器使用 SSH 密码登录，建议升级为一机一密 Ed25519 私钥。");
+        }
+
+        if (GetAnomalyAutoSealTiers() && GetCanaryAutoSealTiers()) score += 10;
+        if (canaryCount == 0) recs.Add("可选：添加 1 台指向蜜罐的诱饵主机并勾选 Canary，一旦库被解密探测即可自动熔断锁定高安全域。");
+
+        score = Math.Clamp(score, 0, 100);
+        var level = score >= 80 ? "high" : (score >= 50 ? "medium" : "low");
+        return new ZeroTrustPostureView(
+            score, level, mainVault, tiers, mfaStatus,
+            total, stdCount, prodCount, coreCount, canaryCount,
+            sharedCount, uniqueCount, passCount,
+            GetAnomalyAutoSealTiers(), GetAnomalyThresholdPerMin(), GetCanaryAutoSealTiers(), recs);
+    }
+
+    private string GetServerTierUnsafe(string serverId)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT security_tier FROM servers WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", serverId);
+        return TierVaultManager.NormalizeTier(cmd.ExecuteScalar() as string);
+    }
+
+    private void ReencryptServerHistoryAndSnapshotTx(SqliteConnection c, SqliteTransaction tx, string serverId, string targetTier)
+    {
+        var histRows = new List<(string Id, string Cred)>();
+        using (var sel = c.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT id, credential FROM server_credential_history WHERE server_id=$sid";
+            sel.Parameters.AddWithValue("$sid", serverId);
+            using var r = sel.ExecuteReader();
+            while (r.Read()) histRows.Add((r.GetString(0), r.GetString(1)));
+        }
+        foreach (var (hid, rawCred) in histRows)
+        {
+            if (string.IsNullOrEmpty(rawCred)) continue;
+            var plain = DecryptBytesAnyTier(rawCred, $"server_cred_history.cred:{hid}");
+            string nextCred;
+            try { nextCred = EncryptBytesForTier(plain, $"server_cred_history.cred:{hid}", targetTier); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE server_credential_history SET credential=$cred WHERE id=$id";
+            upd.Parameters.AddWithValue("$cred", nextCred);
+            upd.Parameters.AddWithValue("$id", hid);
+            upd.ExecuteNonQuery();
+        }
+
+        string? snapRaw;
+        using (var sel = c.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT payload FROM server_snapshots WHERE server_id=$sid";
+            sel.Parameters.AddWithValue("$sid", serverId);
+            snapRaw = sel.ExecuteScalar() as string;
+        }
+        if (!string.IsNullOrEmpty(snapRaw))
+        {
+            var plain = (snapRaw.StartsWith("v2:", StringComparison.Ordinal) || snapRaw.StartsWith("t1:", StringComparison.Ordinal) || snapRaw.StartsWith("t2:", StringComparison.Ordinal))
+                ? DecryptBytesAnyTier(snapRaw, $"server_snapshots:{serverId}")
+                : Encoding.UTF8.GetBytes(snapRaw);
+            string nextPayload;
+            try { nextPayload = EncryptBytesForTier(plain, $"server_snapshots:{serverId}", targetTier); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE server_snapshots SET payload=$p WHERE server_id=$sid";
+            upd.Parameters.AddWithValue("$p", nextPayload);
+            upd.Parameters.AddWithValue("$sid", serverId);
+            upd.ExecuteNonQuery();
+        }
+    }
+
+    private string EncryptBytesForTier(byte[] plain, string aad, string tier)
+    {
+        var norm = TierVaultManager.NormalizeTier(tier);
+        return norm == "standard" ? EncryptRaw(plain, aad) : tierVault.EncryptForTier(norm, plain, aad);
+    }
+
+    private byte[] DecryptBytesAnyTier(string ciphertext, string aad)
+    {
+        var tier = TierVaultManager.TryGetCipherTier(ciphertext);
+        return tier is not null ? tierVault.DecryptTierCipher(ciphertext, aad) : DecryptRaw(ciphertext, aad);
+    }
+
+    private string EncryptTextForTier(string plainText, string aad, string tier)
+    {
+        if (string.IsNullOrEmpty(plainText)) return "";
+        var plain = Encoding.UTF8.GetBytes(plainText);
+        try { return EncryptBytesForTier(plain, aad, tier); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    private string DecryptTextForTierOrLegacy(string stored, string aad, string tier)
+    {
+        if (string.IsNullOrEmpty(stored)) return "";
+        var cipherTier = TierVaultManager.TryGetCipherTier(stored);
+        if (cipherTier is null && !stored.StartsWith("v2:", StringComparison.Ordinal)) return stored;
+        try
+        {
+            var plain = cipherTier is not null ? tierVault.DecryptTierCipher(stored, aad) : DecryptRaw(stored, aad);
+            try { return Encoding.UTF8.GetString(plain); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+        catch (VaultSealedException) { throw; }
+        catch (TierVaultSealedException) { throw; }
+        catch (Exception e) when (e is CryptographicException or FormatException)
+        {
+            throw new InvalidOperationException($"无法解密 {TierVaultManager.GetTierLabel(tier)} 文本字段。");
+        }
+    }
+
+    private string EncryptCredentialForTier(Credential value, string aad, string tier)
+    {
+        var plain = JsonSerializer.SerializeToUtf8Bytes(value, StorageJsonContext.Default.Credential);
+        try { return EncryptBytesForTier(plain, aad, tier); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    private Credential DecryptCredentialForTier(string text, string aad, string expectedTier)
+    {
+        try
+        {
+            var cipherTier = TierVaultManager.TryGetCipherTier(text);
+            if (expectedTier != "standard" && cipherTier != expectedTier)
+                throw new CryptographicException("Tier ciphertext mismatch.");
+            if (expectedTier == "standard" && cipherTier is not null)
+                throw new CryptographicException("Unexpected isolated tier ciphertext in standard row.");
+            var plain = cipherTier is not null ? tierVault.DecryptTierCipher(text, aad) : DecryptRaw(text, aad);
+            try { return JsonSerializer.Deserialize(plain, StorageJsonContext.Default.Credential) ?? throw new InvalidOperationException("无法读取凭据。"); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+        catch (VaultSealedException) { throw; }
+        catch (TierVaultSealedException) { throw; }
+        catch (Exception e) when (e is CryptographicException or FormatException)
+        {
+            throw new InvalidOperationException("无法解密凭据，请确认安全域与主加密密钥没有被篡改。");
+        }
     }
 
     public void SetStagingMeta(string fileName, string ownerActor, string sourceServerId)

@@ -24,6 +24,18 @@
       <button class="button primary wide" type="submit">进入管理后台 <span>→</span></button>
       <p id="login-error" class="error"></p>
     </form>
+    <div id="login-mfa-box" class="hidden">
+      <p class="footnote" style="margin-bottom:10px">已通过密码校验，请完成二次身份确认：</p>
+      <button type="button" id="login-passkey-btn" class="button primary wide hidden" style="margin-bottom:10px">👆 使用指纹 / 面容 / 手机 Passkey 确认</button>
+      <form id="login-mfa-form" class="hidden">
+        <label>手机验证器 6 位动态码（或应急恢复码）
+          <input id="login-mfa-code" type="text" autocomplete="one-time-code" inputmode="numeric" maxlength="16" placeholder="123456 或 XXXX-XXXX">
+        </label>
+        <button class="button primary wide" type="submit">验证并进入后台 →</button>
+      </form>
+      <p id="login-mfa-error" class="error"></p>
+      <button type="button" id="login-mfa-back" class="button secondary wide" style="margin-top:6px">← 返回重新输入密码</button>
+    </div>
     <form id="setup-form" class="hidden">
       <label>设置管理员密码
         <input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required placeholder="8–1024 个非空白 ASCII 字符">
@@ -658,6 +670,21 @@
             <label style="margin-bottom:0">自定义拦截规则（每行一条关键词或 <code>/正则/</code>，可选 <code>L1:</code> 或 <code>L2:</code> 前缀，<code>#</code> 开头为注释）
               <textarea id="set-guard-custom" rows="3" placeholder="# 示例（默认 L2 二次确认，前缀 L1: 为强制拦截）：&#10;DROP DATABASE&#10;L1: /rm\s+.*prod-data/i"></textarea>
             </label>
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+              <div class="field-title" style="margin-top:0">零信任异常熔断策略（防批量拖库探测）</div>
+              <label class="check-line">
+                <input id="set-anomaly-autoseal" type="checkbox" checked>
+                异常高频跨主机提取凭据时，自动密封锁定 Tier 1/2 高安全域
+                <small>60 秒内访问超过阈值台不同服务器（不含面板批量探针刷新）时自动触发告警并擦除 Tier 1/2 内存 DEK。</small>
+              </label>
+              <label style="max-width:220px">60 秒异常触发阈值（台）
+                <input id="set-anomaly-threshold" type="number" min="5" max="200" step="1" value="15">
+              </label>
+              <label class="check-line" style="margin-bottom:0">
+                <input id="set-canary-autoseal" type="checkbox" checked>
+                触发蜜罐诱饵主机 (Canary) 时，自动拦截并锁定 Tier 1/2 高安全域
+              </label>
+            </div>
           </div>
         </div>
 
@@ -770,6 +797,74 @@
         <div id="vault-upgrade-legacy-box" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <span id="vault-legacy-note" class="footnote" style="margin:0"></span>
           <button type="button" id="vault-upgrade-cipher-btn" class="button secondary sm">⬆️ 立即全量升级为 v2-AAD 密文</button>
+        </div>
+      </div>
+
+      <div class="panel padded" id="zero-trust-panel" style="margin-bottom:18px">
+        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+          <div>
+            <h2>🔐 零信任分域保险库（爆炸半径隔离 · 默认 60 分钟自动重锁）</h2>
+            <p>将重要服务器迁出日常域，使用完全独立的 256-bit DEK 与口令加密（前缀 <code>t1:</code> / <code>t2:</code>）。日常 AI (MCP) 仅访问「日常域 (Tier 0)」，即使整库被拖或运行期内存失陷，未解锁的高安全域依然安全。<strong>所有现有服务器默认留在日常域，升级零中断、零失联。</strong></p>
+          </div>
+          <div class="toolbar">
+            <span id="zt-score-badge" class="badge">评估中…</span>
+            <button type="button" id="refresh-zt-status" class="button secondary sm">↻ 刷新评估</button>
+          </div>
+        </div>
+        <div id="zt-metrics-row" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap;gap:6px"></div>
+        <div id="zt-tier-cards" class="two-col" style="gap:14px;margin-bottom:12px"></div>
+        <div id="zt-recommendations" class="footnote" style="line-height:1.65"></div>
+      </div>
+
+      <div class="panel padded" id="mfa-panel" style="margin-bottom:18px">
+        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+          <div>
+            <h2>📱 指纹 / Passkey &amp; 手机验证器（MFA 二次确认）</h2>
+            <p>启用后，登录管理后台、初始化或临时解锁生产/核心安全域、转为一机一密等敏感操作，均需要点击手机/指纹/FaceID/YubiKey 或输入 6 位动态码确认。</p>
+          </div>
+          <div class="toolbar">
+            <span id="mfa-status-badge" class="badge">未启用</span>
+          </div>
+        </div>
+        <div class="two-col" style="gap:16px">
+          <div>
+            <div class="field-title" style="margin-top:0">👆 Passkey 硬件密钥 / 指纹 / 面容（WebAuthn）</div>
+            <p id="mfa-webauthn-hint" class="footnote" style="margin-bottom:8px">支持 Windows Hello、Mac TouchID、手机指纹/面容与 YubiKey（需通过 HTTPS 或 localhost 访问）。</p>
+            <div id="mfa-passkey-list" style="margin-bottom:10px"><p class="footnote">尚未绑定 Passkey 设备。</p></div>
+            <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+              <input id="mfa-passkey-name" type="text" maxlength="60" placeholder="设备备注，如：主力手机 / Mac TouchID" style="max-width:220px;margin:0">
+              <input id="mfa-passkey-admin-pwd" type="password" autocomplete="current-password" placeholder="当前管理员密码" style="max-width:170px;margin:0">
+              <button type="button" id="mfa-add-passkey-btn" class="button primary sm">👆 绑定指纹 / Passkey</button>
+            </div>
+            <p id="mfa-passkey-error" class="error"></p>
+          </div>
+          <div>
+            <div class="field-title" style="margin-top:0">📲 手机验证器（TOTP 6 位动态口令 · HTTP 也可用）</div>
+            <div id="mfa-totp-disabled-box">
+              <p class="footnote" style="margin-bottom:8px">支持 Google Authenticator / Bitwarden / 1Password / 微软验证器。即使在局域网 HTTP 环境下也可立即使用。</p>
+              <button type="button" id="mfa-totp-start-btn" class="button secondary sm">开启 TOTP 动态口令</button>
+              <div id="mfa-totp-setup-box" class="hidden" style="margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-soft,#f8fafc)">
+                <div class="footnote" style="margin-bottom:4px">1. 在验证器 App 中手动添加密钥（Base32）：</div>
+                <div class="copyline" style="margin-bottom:8px"><code id="mfa-totp-secret" class="mono"></code><button type="button" id="mfa-copy-totp-secret" class="button secondary sm">复制</button></div>
+                <div class="footnote" style="margin-bottom:4px">2. 输入验证器显示的 6 位验证码及管理员密码确认启用：</div>
+                <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                  <input id="mfa-totp-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位验证码" style="max-width:120px;margin:0">
+                  <input id="mfa-totp-admin-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:160px;margin:0">
+                  <button type="button" id="mfa-totp-confirm-btn" class="button primary sm">确认启用</button>
+                </div>
+                <p id="mfa-totp-error" class="error"></p>
+              </div>
+            </div>
+            <div id="mfa-totp-enabled-box" class="hidden">
+              <p class="footnote" id="mfa-totp-meta" style="margin-bottom:8px"></p>
+              <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                <input id="mfa-totp-disable-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:150px;margin:0">
+                <input id="mfa-totp-disable-code" type="text" maxlength="16" placeholder="6 位动态码/恢复码" style="max-width:150px;margin:0">
+                <button type="button" id="mfa-totp-disable-btn" class="button danger-btn sm">关闭 TOTP</button>
+              </div>
+              <p id="mfa-totp-disable-error" class="error"></p>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1162,6 +1257,23 @@
         </label>
       </div>
       <label class="check-line" style="margin-top:8px"><input name="disabled" type="checkbox"> 禁用此服务器（暂时离线停用）<small>禁用后，MCP 客户端无法看到或操作该主机，面板也不会对其自动或批量扫描。</small></label>
+      <div class="form-grid" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)">
+        <label>零信任安全域分级
+          <select name="securityTier" id="server-security-tier">
+            <option value="standard">日常域 (Tier 0 · 默认，AI MCP 可按令牌访问)</option>
+            <option value="production">生产安全域 (Tier 1 · 独立 DEK，默认 60 分钟自动重锁)</option>
+            <option value="core">核心资产域 (Tier 2 · 独立 DEK，永久禁止 MCP 访问)</option>
+          </select>
+        </label>
+        <label class="check-line" style="align-self:end;margin-bottom:6px">
+          <input name="isCanary" type="checkbox">
+          设为蜜罐诱饵主机 (Canary)
+          <small>仅用于放置假目标；任何访问都会立即触发最高危告警并自动锁定 Tier 1/2。</small>
+        </label>
+      </div>
+      <div id="server-rotate-unique-wrap" class="hidden" style="margin-top:8px">
+        <button type="button" id="server-open-rotate-unique" class="button secondary sm">🔑 一键转为一机一密（Ed25519 · 防失联自动实测回滚）</button>
+      </div>
     </div>
 
     <div class="form-section">
@@ -1609,6 +1721,19 @@
       实测登录通过后，自动将所选服务器切换并绑定为使用此共享密钥认证
       <small>切换前会自动将服务器原密码或原私钥归档至「历史登录凭证」，随时可在编辑服务器中一键回滚。</small>
     </label>
+    <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)">
+      <div class="field-title" style="margin-top:0">可选：目标机零信任公钥约束（写入 authorized_keys 前缀）</div>
+      <div class="form-grid" style="gap:10px">
+        <label>仅允许来源 IP / CIDR（如 <code>192.168.3.115</code>，留空不限制）
+          <input id="deploy-restrict-from" type="text" placeholder="留空不限制（填写前请确保出口 IP 固定）">
+        </label>
+        <label class="check-line" style="align-self:end;margin-bottom:6px">
+          <input id="deploy-disable-forwarding" type="checkbox">
+          禁用端口 / X11 / Agent 转发
+          <small>附加 <code>no-port-forwarding,no-X11-forwarding,no-agent-forwarding</code></small>
+        </label>
+      </div>
+    </div>
     <div id="deploy-results" class="batch-results" style="margin-top:10px"></div>
     <div class="dialog-footer">
       <button type="button" class="button secondary" data-close="key-deploy-dialog">关闭</button>
@@ -2285,6 +2410,125 @@
     <div class="dialog-footer">
       <button type="button" id="vault-disable-cancel" class="button secondary">取消</button>
       <button type="submit" class="button danger-btn">确认关闭密封并写入本地密钥</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tier-init-dialog" style="width:min(500px,calc(100vw - 28px))">
+  <form id="tier-init-form">
+    <div class="dialog-header">
+      <div><h2 id="tier-init-title">初始化隔离安全域</h2><p>将生成完全独立的 256-bit DEK 与一次性恢复密钥（SPVT-...）。口令须与管理员密码不同。</p></div>
+      <button type="button" class="close" data-close="tier-init-dialog"></button>
+    </div>
+    <input type="hidden" id="tier-init-tier">
+    <label>安全域独立口令（10–1024 位）<input id="tier-init-pass" type="password" minlength="10" maxlength="1024" required autocomplete="new-password"></label>
+    <label>确认安全域口令<input id="tier-init-confirm" type="password" minlength="10" maxlength="1024" required autocomplete="new-password"></label>
+    <label>每次临时解锁自动重锁时长（分钟）
+      <select id="tier-init-ttl">
+        <option value="15">15 分钟</option>
+        <option value="30">30 分钟</option>
+        <option value="60" selected>60 分钟（推荐）</option>
+        <option value="120">120 分钟</option>
+      </select>
+    </label>
+    <label id="tier-init-mcp-wrap" class="check-line">
+      <input id="tier-init-allow-mcp" type="checkbox">
+      允许在临时解锁窗口内被 AI (MCP) 访问（默认关闭，仅 Tier 1 可选）
+    </label>
+    <p id="tier-init-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="tier-init-dialog">取消</button>
+      <button type="submit" class="button primary">初始化并生成恢复密钥</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="tier-unlock-dialog" style="width:min(480px,calc(100vw - 28px))">
+  <form id="tier-unlock-form">
+    <div class="dialog-header">
+      <div><h2 id="tier-unlock-title">🔓 临时解锁安全域</h2><p>到期后将自动重新锁定并从内存擦除该安全域 DEK，不影响日常域 MCP 服务。</p></div>
+      <button type="button" class="close" data-close="tier-unlock-dialog"></button>
+    </div>
+    <input type="hidden" id="tier-unlock-tier">
+    <label><span id="tier-unlock-secret-label">安全域解锁口令</span>
+      <input id="tier-unlock-secret" type="password" required autocomplete="off" placeholder="输入安全域独立口令">
+    </label>
+    <label class="check-line" style="margin-bottom:8px">
+      <input id="tier-unlock-use-recovery" type="checkbox"> 使用一次性恢复密钥（SPVT-...）解锁
+    </label>
+    <label>本次解锁时长
+      <select id="tier-unlock-ttl">
+        <option value="15">15 分钟</option>
+        <option value="30">30 分钟</option>
+        <option value="60" selected>60 分钟</option>
+        <option value="120">120 分钟</option>
+      </select>
+    </label>
+    <p id="tier-unlock-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="tier-unlock-dialog">取消</button>
+      <button type="submit" class="button primary">🔓 临时解锁</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="mfa-stepup-dialog" style="width:min(440px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div><h2>👆 敏感操作二次确认</h2><p id="mfa-stepup-desc">请使用指纹/Passkey 或 6 位动态码确认本次高安全操作。</p></div>
+    <button type="button" class="close" id="mfa-stepup-cancel-x"></button>
+  </div>
+  <button type="button" id="mfa-stepup-passkey-btn" class="button primary wide hidden" style="margin-bottom:12px">👆 点击进行指纹 / 面容 / 手机 Passkey 确认</button>
+  <form id="mfa-stepup-totp-form" class="hidden">
+    <label>6 位动态验证码（或恢复码）
+      <input id="mfa-stepup-code" type="text" autocomplete="one-time-code" maxlength="16" placeholder="123456">
+    </label>
+    <button type="submit" class="button primary wide">验证并继续</button>
+  </form>
+  <p id="mfa-stepup-error" class="error"></p>
+</dialog>
+
+<dialog id="mfa-recovery-dialog" style="width:min(480px,calc(100vw - 28px))">
+  <div class="dialog-header">
+    <div><h2>🗝️ 保存一次性应急恢复码</h2><p>当手机不在身边或更换设备时，每个恢复码可使用一次。</p></div>
+  </div>
+  <pre id="mfa-recovery-codes-text" class="mono" style="padding:12px;border-radius:8px;border:1px solid var(--line);background:var(--bg-soft,#f8fafc);font-size:13.5px;line-height:1.7"></pre>
+  <div class="toolbar" style="margin:10px 0">
+    <button type="button" id="mfa-copy-recovery" class="button secondary sm">📋 复制全部恢复码</button>
+  </div>
+  <div class="dialog-footer">
+    <button type="button" class="button primary" data-close="mfa-recovery-dialog">我已保存</button>
+  </div>
+</dialog>
+
+<dialog id="unique-key-rotate-dialog" style="width:min(520px,calc(100vw - 28px))">
+  <form id="unique-key-rotate-form">
+    <div class="dialog-header">
+      <div>
+        <h2>🔑 一键转为一机一密（防失联保护）</h2>
+        <p id="uk-rotate-subtitle">将为本服务器生成专属独立的 Ed25519 密钥，消除跨机横向移动风险。</p>
+      </div>
+      <button type="button" class="close" data-close="unique-key-rotate-dialog"></button>
+    </div>
+    <input type="hidden" id="uk-rotate-server-id">
+    <div class="hint" style="margin-bottom:12px">
+      <div>
+        <strong>防失联安全机制：先验证新钥匙，再切换数据库</strong>
+        <p>系统会先追加新公钥并<strong>发起全新 SSH 实测登录</strong>；若失败将立即回滚远端写入并保留原登录方式，绝不会导致失联。原凭证将自动归档至「历史登录凭证」。</p>
+      </div>
+    </div>
+    <label class="check-line"><input id="uk-auto-pass" type="checkbox" checked> 自动生成 24 位强保护口令加密私钥（推荐）</label>
+    <label id="uk-manual-pass-wrap" class="hidden">自定义私钥口令（4–1024 位，留空生成无口令密钥）
+      <input id="uk-manual-pass" type="password" autocomplete="new-password">
+    </label>
+    <label>可选：仅允许来源 IP / CIDR（写入 <code>from="..."</code>，如不确定请留空防失联）
+      <input id="uk-restrict-from" type="text" placeholder="留空不限制来源 IP">
+    </label>
+    <label class="check-line"><input id="uk-disable-fwd" type="checkbox" checked> 禁用端口转发 / X11 / Agent 转发</label>
+    <label class="check-line"><input id="uk-remove-old" type="checkbox"> 实测新钥匙通过后，顺便移除该机器上的旧共享公钥（默认关闭更稳妥）</label>
+    <p id="uk-rotate-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="unique-key-rotate-dialog">取消</button>
+      <button type="submit" class="button primary">🔑 开始安全轮换并实测</button>
     </div>
   </form>
 </dialog>

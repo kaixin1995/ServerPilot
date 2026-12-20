@@ -11,6 +11,7 @@ public sealed class PanelSecurityService
     public sealed record LockCheckResult(bool IsLocked, int RetryAfterSeconds, string Reason, int FailCount);
     public sealed record FailureOutcome(bool JustWarned, bool JustLocked, int FailCount, int LockSeconds, bool Escalated);
     public sealed record LoginSuccessOutcome(bool IsNewIp, bool HadRecentFailures, int RecentFailuresFromIp, int RecentGlobalFailures);
+    public sealed record CredentialBurstOutcome(bool Triggered, int DistinctServersInMinute, int Threshold);
 
     private sealed class IpState
     {
@@ -25,6 +26,8 @@ public sealed class PanelSecurityService
 
     private readonly ConcurrentDictionary<string, IpState> _states = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<DateTimeOffset> _globalRecentFailures = [];
+    private readonly ConcurrentDictionary<string, List<(string ServerId, DateTimeOffset At)>> _credAccessLog = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _credBurstCooldown = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
 
     public const int WarnThreshold = 3;
@@ -173,5 +176,28 @@ public sealed class PanelSecurityService
         blocked.Sort((a, b) => b.RemainingSeconds.CompareTo(a.RemainingSeconds));
         var knownIps = store.GetKnownLoginIps();
         return new(blocked, knownIps, recentFails, WarnThreshold, LockThreshold, (int)FirstLockDuration.TotalMinutes);
+    }
+
+    public CredentialBurstOutcome RecordCredentialAccess(string actor, string serverId, int thresholdPerMin)
+    {
+        var effThreshold = Math.Clamp(thresholdPerMin, 5, 200);
+        var key = string.IsNullOrWhiteSpace(actor) ? "unknown" : actor.Trim();
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now - TimeSpan.FromMinutes(1);
+        lock (_gate)
+        {
+            var list = _credAccessLog.GetOrAdd(key, _ => []);
+            list.RemoveAll(x => x.At < cutoff);
+            list.Add((serverId, now));
+            var distinct = list.Select(x => x.ServerId).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+            if (distinct >= effThreshold)
+            {
+                if (_credBurstCooldown.TryGetValue(key, out var lastAlert) && now - lastAlert < TimeSpan.FromMinutes(2))
+                    return new(false, distinct, effThreshold);
+                _credBurstCooldown[key] = now;
+                return new(true, distinct, effThreshold);
+            }
+            return new(false, distinct, effThreshold);
+        }
     }
 }

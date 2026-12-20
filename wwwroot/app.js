@@ -212,14 +212,18 @@ async function api(path, { method = 'GET', body } = {}) {
       data = await res.json();
       msg = data.error || msg;
     } catch {}
-    if (res.status === 423 || data?.vaultSealed) {
+    if (res.status === 423 && data?.lockedTier) {
+      openTierUnlockDialog(data.lockedTier, msg);
+    } else if (res.status === 423 || data?.vaultSealed) {
       closeTerminal();
       stopJobPoll();
       showVaultLock(msg);
     }
     const err = new Error(msg);
     if (data) {
-      err.vaultSealed = !!(data.vaultSealed || res.status === 423);
+      err.vaultSealed = !!(data.vaultSealed || (res.status === 423 && !data.lockedTier));
+      err.lockedTier = data.lockedTier || null;
+      err.mfaRequired = !!data.mfaRequired;
       err.requiresConfirmation = !!data.requiresConfirmation;
       err.guardLevel = data.guardLevel || null;
       err.guardRule = data.guardRule || null;
@@ -442,6 +446,8 @@ function showAuthPanel(isSetup) {
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
   $('#login-form').classList.toggle('hidden', isSetup);
+  $('#login-mfa-box')?.classList.add('hidden');
+  pendingLoginMfaToken = '';
   $('#setup-form').classList.toggle('hidden', !isSetup);
   $('#auth-title').innerHTML = isSetup ? '首次使用，<br>请设置管理员密码。' : '你的服务器，<br>一个入口管理。';
   $('#auth-desc').textContent = isSetup
@@ -473,17 +479,76 @@ async function showApp() {
   startApprovalPolling();
 }
 
+let pendingLoginMfaToken = '';
+
 $('#login-form').addEventListener('submit', async e => {
   e.preventDefault();
   $('#login-error').textContent = '';
   const b = e.submitter;
   b.disabled = true;
   try {
-    await api('/api/login', { method: 'POST', body: { password: e.target.elements.namedItem('password').value } });
+    const res = await api('/api/login', { method: 'POST', body: { password: e.target.elements.namedItem('password').value } });
+    if (res?.mfaRequired && res?.mfaToken) {
+      pendingLoginMfaToken = res.mfaToken;
+      e.target.reset();
+      $('#login-form').classList.add('hidden');
+      $('#login-mfa-box')?.classList.remove('hidden');
+      $('#login-mfa-error').textContent = '';
+      const canPasskey = !!(res.passkeyEnabled && window.isSecureContext && navigator.credentials?.get);
+      $('#login-passkey-btn')?.classList.toggle('hidden', !canPasskey);
+      $('#login-mfa-form')?.classList.toggle('hidden', !res.totpEnabled);
+      if (res.passkeyEnabled && !window.isSecureContext) {
+        $('#login-mfa-error').textContent = '当前为非 HTTPS 页面，浏览器已禁用 Passkey 指纹确认；请使用 6 位动态验证码或切换至 HTTPS/localhost。';
+      }
+      if (res.totpEnabled) setTimeout(() => $('#login-mfa-code')?.focus(), 40);
+      return;
+    }
     e.target.reset();
-    await showApp();
+    const session = await api('/api/session');
+    if (session?.vaultSealed) showVaultLock();
+    else await showApp();
   } catch (err) {
     $('#login-error').textContent = err.message === '操作失败，请稍后重试。' ? '登录失败，请检查管理员密码。' : err.message;
+  } finally { b.disabled = false; }
+});
+
+$('#login-mfa-back')?.addEventListener('click', () => {
+  pendingLoginMfaToken = '';
+  $('#login-mfa-box')?.classList.add('hidden');
+  $('#login-form').classList.remove('hidden');
+  $('#login-mfa-error').textContent = '';
+});
+
+$('#login-mfa-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  $('#login-mfa-error').textContent = '';
+  try {
+    await api('/api/login/mfa', { method: 'POST', body: { mfaToken: pendingLoginMfaToken, code: $('#login-mfa-code')?.value || '' } });
+    pendingLoginMfaToken = '';
+    const session = await api('/api/session');
+    if (session?.vaultSealed) showVaultLock();
+    else await showApp();
+  } catch (err) {
+    $('#login-mfa-error').textContent = err.message;
+  } finally { if (b) b.disabled = false; }
+});
+
+$('#login-passkey-btn')?.addEventListener('click', async e => {
+  const b = e.currentTarget;
+  b.disabled = true;
+  $('#login-mfa-error').textContent = '';
+  try {
+    const opts = await api('/api/mfa/webauthn/login/options', { method: 'POST', body: { mfaToken: pendingLoginMfaToken } });
+    const cred = await performWebAuthnGet(opts);
+    await api('/api/mfa/webauthn/login/verify', { method: 'POST', body: { ...cred, mfaToken: pendingLoginMfaToken } });
+    pendingLoginMfaToken = '';
+    const session = await api('/api/session');
+    if (session?.vaultSealed) showVaultLock();
+    else await showApp();
+  } catch (err) {
+    $('#login-mfa-error').textContent = err.message || 'Passkey 验证已取消或失败';
   } finally { b.disabled = false; }
 });
 
@@ -923,8 +988,11 @@ function renderServers() {
 
     // Clean low-noise asset metadata line (separated from alert/tag badges)
     const metaParts = [];
-    const authLabel = sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '独立私钥');
+    const authLabel = sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '一机一密/独立私钥');
     metaParts.push(authLabel);
+    if (s.securityTier === 'production') metaParts.push(s.tierLocked ? '生产域 🔒已锁定' : '生产域 🔓已解锁');
+    if (s.securityTier === 'core') metaParts.push(s.tierLocked ? '核心域 🔒禁MCP' : '核心域 🔓禁MCP');
+    if (s.isCanary) metaParts.push('🪤 诱饵');
     if (s.provider || s.region) metaParts.push([s.provider, s.region].filter(Boolean).join(' · '));
     const cycle = fmtBillingCycle(s.billingCycle);
     if (s.renewalPrice || cycle) metaParts.push([s.renewalPrice, cycle].filter(Boolean).join('/'));
@@ -1546,6 +1614,8 @@ function openDeployKeyDialog(k) {
   $('#key-deploy-subtitle').textContent = `密钥「${k.name}」(${k.algorithm} · ${k.fingerprint})`;
   $('#deploy-key-pub').textContent = k.publicKey || '';
   $('#deploy-bind-after').checked = false;
+  if ($('#deploy-restrict-from')) $('#deploy-restrict-from').value = '';
+  if ($('#deploy-disable-forwarding')) $('#deploy-disable-forwarding').checked = false;
   $('#deploy-results').innerHTML = '';
   $('#deploy-targets').innerHTML = servers.length
     ? servers.map(s => `<label class="target-chip${s.disabled ? ' is-disabled' : ''}"><input type="checkbox" name="deployServer" value="${s.id}" ${s.disabled ? 'disabled' : ''}>${escapeHtml(s.name)} <small style="display:inline;margin:0;color:var(--muted)">(${s.disabled ? '已禁用' : `${escapeHtml(s.username)}@${escapeHtml(s.host)}`})</small></label>`).join('')
@@ -1563,11 +1633,13 @@ $('#key-deploy-form').onsubmit = async e => {
   const serverIds = $$('input[name="deployServer"]:checked').map(c => c.value);
   if (!serverIds.length) return toast('请至少选择一台目标服务器');
   const bindAfterDeploy = $('#deploy-bind-after').checked;
+  const restrictFromIp = ($('#deploy-restrict-from')?.value || '').trim() || null;
+  const disableForwarding = !!$('#deploy-disable-forwarding')?.checked;
   const b = e.submitter;
   b.disabled = true;
   $('#deploy-results').innerHTML = '<p class="footnote">正在向所选主机写入公钥并用新私钥实测 SSH 登录…</p>';
   try {
-    const r = await api(`/api/keys/${encodeURIComponent(keyId)}/deploy`, { method: 'POST', body: { serverIds, bindAfterDeploy } });
+    const r = await api(`/api/keys/${encodeURIComponent(keyId)}/deploy`, { method: 'POST', body: { serverIds, bindAfterDeploy, restrictFromIp, disableForwarding } });
     $('#deploy-results').innerHTML = r.results.map(item => {
       const statusBadge = item.success
         ? `<span class="badge ok">${item.verified ? '实测登录通过' : (item.alreadyInstalled ? '已存在' : '下发成功')}</span>${item.bound ? ' <span class="badge blue">已绑定</span>' : ''}`
@@ -1744,6 +1816,9 @@ function editServer(s, prefill = null) {
   x.namedItem('tryKeyboard').checked = !!s?.tryKeyboard;
   x.namedItem('useServiceKey').checked = !!s?.useServiceKey;
   x.namedItem('disabled').checked = !!s?.disabled;
+  if (x.namedItem('securityTier')) x.namedItem('securityTier').value = s?.securityTier || 'standard';
+  if (x.namedItem('isCanary')) x.namedItem('isCanary').checked = !!s?.isCanary;
+  $('#server-rotate-unique-wrap')?.classList.toggle('hidden', !s || !!s.tierLocked);
   $('#server-dialog-title').textContent = s ? '编辑服务器' : '添加服务器';
   $('#server-error').textContent = '';
   x.namedItem('privateKey').placeholder = s ? '留空以保留原私钥' : '粘贴私钥内容，仅在服务器端加密保存';
@@ -1770,6 +1845,8 @@ $('#server-form').onsubmit = async e => {
     data.tryKeyboard = data.tryKeyboard === 'on';
     data.useServiceKey = data.useServiceKey === 'on';
     data.disabled = data.disabled === 'on';
+    data.isCanary = data.isCanary === 'on';
+    data.securityTier = data.securityTier || 'standard';
     data.trafficLimitGb = data.trafficLimitGb === '' ? null : Number(data.trafficLimitGb);
     data.trafficResetDay = data.trafficResetDay === '' ? null : Number(data.trafficResetDay);
     delete data.id;
@@ -3441,6 +3518,9 @@ async function loadSettings() {
     $('#set-guard-enabled').checked = s.commandGuardEnabled ?? true;
     $('#set-guard-mcp-block').checked = s.commandGuardBlockMcpHighRisk ?? true;
     $('#set-guard-custom').value = s.commandGuardCustomRules || '';
+    if ($('#set-anomaly-autoseal')) $('#set-anomaly-autoseal').checked = s.anomalyAutoSealTiers ?? true;
+    if ($('#set-anomaly-threshold')) $('#set-anomaly-threshold').value = s.anomalyThresholdPerMin ?? 15;
+    if ($('#set-canary-autoseal')) $('#set-canary-autoseal').checked = s.canaryAutoSealTiers ?? true;
     const n = s.notifications;
     $('#set-notify-enabled').checked = n.enabled;
     $('#set-notify-channel').value = n.channel || 'generic';
@@ -3462,6 +3542,7 @@ async function loadSettings() {
     $('#set-notify-job').checked = n.notifyOnJobEvent;
     syncNotifyChannelFields();
     loadVaultStatus();
+    loadZeroTrustStatus();
     loadSecurityStatus();
   } catch (err) { toast(err.message); }
 }
@@ -3781,6 +3862,493 @@ $('#vault-disable-seal-form')?.addEventListener('submit', async e => {
   }
 });
 
+// --- Zero-Trust Multi-Tier Vault, MFA (Passkey + TOTP) & Anti-Lockout Unique Key Rotation ---
+let currentZeroTrust = null;
+let ztCountdownTimer = null;
+
+function b64UrlToBytes(str) {
+  const pad = str.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(pad + '='.repeat((4 - (pad.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function bytesToB64Url(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function performWebAuthnGet(opts) {
+  if (!window.isSecureContext || !navigator.credentials?.get)
+    throw new Error('当前页面非 HTTPS/localhost，浏览器已禁用 Passkey 指纹确认。');
+  const assertion = await navigator.credentials.get({
+    publicKey: {
+      challenge: b64UrlToBytes(opts.challenge),
+      rpId: opts.rpId,
+      allowCredentials: (opts.allowCredentialIds || []).map(id => ({ type: 'public-key', id: b64UrlToBytes(id) })),
+      userVerification: 'preferred',
+      timeout: 60000
+    }
+  });
+  return {
+    challengeId: opts.challengeId,
+    credentialId: bytesToB64Url(assertion.rawId),
+    clientDataJson: bytesToB64Url(assertion.response.clientDataJSON),
+    authenticatorData: bytesToB64Url(assertion.response.authenticatorData),
+    signature: bytesToB64Url(assertion.response.signature)
+  };
+}
+
+async function requestStepUpTokenIfNeeded(actionLabel = '执行高安全操作') {
+  let mfa = currentZeroTrust?.mfa;
+  if (!mfa) {
+    try { mfa = await api('/api/mfa/status'); } catch { mfa = null; }
+  }
+  if (!mfa || !mfa.mfaEnabled) return null;
+  return new Promise((resolve, reject) => {
+    const dlg = $('#mfa-stepup-dialog');
+    if (!dlg) return reject(new Error('缺少 MFA 确认弹窗'));
+    $('#mfa-stepup-desc').textContent = `「${actionLabel}」需要完成 Passkey 指纹或 TOTP 动态码确认。`;
+    $('#mfa-stepup-error').textContent = '';
+    const canPasskey = !!(mfa.passkeys?.length > 0 && window.isSecureContext && navigator.credentials?.get);
+    $('#mfa-stepup-passkey-btn')?.classList.toggle('hidden', !canPasskey);
+    $('#mfa-stepup-totp-form')?.classList.toggle('hidden', !mfa.totpEnabled);
+    if ($('#mfa-stepup-code')) $('#mfa-stepup-code').value = '';
+
+    let settled = false;
+    const finish = (ok, val) => {
+      if (settled) return;
+      settled = true;
+      dlg.close();
+      if (ok) resolve(val); else reject(val);
+    };
+    const cancelBtn = $('#mfa-stepup-cancel-x');
+    if (cancelBtn) cancelBtn.onclick = () => finish(false, new Error('已取消二次确认'));
+    dlg.oncancel = () => finish(false, new Error('已取消二次确认'));
+
+    const pkBtn = $('#mfa-stepup-passkey-btn');
+    if (pkBtn) pkBtn.onclick = async () => {
+      pkBtn.disabled = true;
+      $('#mfa-stepup-error').textContent = '';
+      try {
+        const opts = await api('/api/mfa/step-up/webauthn/options', { method: 'POST', body: {} });
+        const assertion = await performWebAuthnGet(opts);
+        const res = await api('/api/mfa/step-up/webauthn/verify', { method: 'POST', body: assertion });
+        finish(true, res.stepUpToken);
+      } catch (err) {
+        $('#mfa-stepup-error').textContent = err.message || 'Passkey 确认失败';
+      } finally { pkBtn.disabled = false; }
+    };
+
+    const form = $('#mfa-stepup-totp-form');
+    if (form) form.onsubmit = async ev => {
+      ev.preventDefault();
+      $('#mfa-stepup-error').textContent = '';
+      try {
+        const res = await api('/api/mfa/step-up/totp', { method: 'POST', body: { code: $('#mfa-stepup-code')?.value || '' } });
+        finish(true, res.stepUpToken);
+      } catch (err) {
+        $('#mfa-stepup-error').textContent = err.message;
+      }
+    };
+    dlg.showModal();
+  });
+}
+
+function fmtRemain(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m} 分 ${String(r).padStart(2, '0')} 秒`;
+}
+
+function renderZeroTrustCards() {
+  if (!currentZeroTrust) return;
+  const zt = currentZeroTrust;
+  const badge = $('#zt-score-badge');
+  if (badge) {
+    badge.className = `badge ${zt.level === 'high' ? 'ok' : (zt.level === 'medium' ? 'warn' : 'danger')}`;
+    badge.textContent = `零信任评分：${zt.score} / 100`;
+  }
+  const metrics = $('#zt-metrics-row');
+  if (metrics) {
+    metrics.innerHTML = `
+      <span class="badge blue">总主机：${zt.totalServers} 台</span>
+      <span class="badge">日常域 (Tier 0)：${zt.standardServerCount}</span>
+      <span class="badge">生产域 (Tier 1)：${zt.productionServerCount}</span>
+      <span class="badge">核心域 (Tier 2)：${zt.coreServerCount}</span>
+      ${zt.canaryServerCount ? `<span class="badge warn">🪤 诱饵主机：${zt.canaryServerCount}</span>` : ''}
+      <span class="badge ${zt.sharedKeyServerCount > 0 ? 'warn' : 'ok'}">共享密钥主机：${zt.sharedKeyServerCount}</span>
+      <span class="badge ok">一机一密/独立私钥：${zt.uniqueKeyServerCount}</span>
+      ${zt.passwordServerCount > 0 ? `<span class="badge warn">密码认证主机：${zt.passwordServerCount}</span>` : ''}`;
+  }
+  const wrap = $('#zt-tier-cards');
+  if (wrap) {
+    wrap.innerHTML = (zt.tiers || []).map(t => {
+      const isCore = t.tier === 'core';
+      const statusCls = !t.initialized ? '' : (t.isLocked ? 'ok' : 'warn');
+      const statusText = !t.initialized ? '未启用' : (t.isLocked ? '🔒 已密封锁定' : `🔓 已临时解锁 · 剩余 ${fmtRemain(t.remainingSeconds)}`);
+      const actions = !t.initialized
+        ? `<button type="button" class="button primary sm" data-tier-init="${t.tier}">初始化 ${isCore ? 'Tier 2' : 'Tier 1'} 安全域</button>`
+        : t.isLocked
+          ? `<button type="button" class="button primary sm" data-tier-unlock="${t.tier}">🔓 临时解锁 ${t.defaultTtlMinutes} 分钟</button>`
+          : `<button type="button" class="button secondary sm" data-tier-extend="${t.tier}">⏱ 续期 ${t.defaultTtlMinutes} 分钟</button>
+             <button type="button" class="button danger-btn sm" data-tier-seal="${t.tier}">🔒 立即锁定</button>`;
+      const mcpToggle = (!isCore && t.initialized)
+        ? `<label class="check-line" style="margin:8px 0 0;font-size:12px"><input type="checkbox" data-tier-mcp-toggle="${t.tier}" ${t.allowMcpWhenUnlocked ? 'checked' : ''}> 解锁窗口内允许 AI (MCP) 访问</label>`
+        : (isCore ? '<div class="footnote" style="margin:8px 0 0">策略硬限制：核心域 (Tier 2) 永久禁止任何 MCP 访问。</div>' : '');
+      return `<div style="padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg-soft,#f8fafc)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <strong style="font-size:13.5px">${escapeHtml(t.label)}</strong>
+          <span class="badge ${statusCls}" data-tier-status="${t.tier}">${statusText}</span>
+        </div>
+        <div class="footnote" style="margin:0 0 8px">隔离主机：${t.serverCount} 台${t.keyId ? ` · DEK ID：<span class="mono">${escapeHtml(t.keyId)}</span>` : ''} · 默认 ${t.defaultTtlMinutes} 分钟自动重锁</div>
+        <div class="toolbar" style="gap:6px;flex-wrap:wrap">${actions}</div>
+        ${mcpToggle}
+      </div>`;
+    }).join('');
+  }
+  const recs = $('#zt-recommendations');
+  if (recs) {
+    recs.innerHTML = (zt.recommendations || []).length
+      ? `<strong>加固建议：</strong><br>${zt.recommendations.map(r => `• ${escapeHtml(r)}`).join('<br>')}`
+      : '<span style="color:var(--ok,#16a34a)">🎉 零信任关键防线已全部就绪！</span>';
+  }
+  renderMfaPanel(zt.mfa);
+}
+
+function renderMfaPanel(mfa) {
+  if (!mfa) return;
+  const badge = $('#mfa-status-badge');
+  if (badge) {
+    badge.className = `badge ${mfa.mfaEnabled ? 'ok' : 'warn'}`;
+    badge.textContent = mfa.mfaEnabled
+      ? `已启用（Passkey ${mfa.passkeys?.length || 0} 个${mfa.totpEnabled ? ' · TOTP 已开' : ''}）`
+      : '未启用（建议开启）';
+  }
+  const hint = $('#mfa-webauthn-hint');
+  if (hint) {
+    hint.textContent = window.isSecureContext
+      ? '当前环境支持 Passkey：点击「绑定指纹 / Passkey」即可接入手机/Windows Hello/Mac TouchID/YubiKey。'
+      : '提示：当前通过非 HTTPS 局域网地址访问，浏览器安全策略会拦截 Passkey 接口。请改用 HTTPS 或 localhost 绑定指纹；局域网 HTTP 下可直接使用右侧 TOTP 动态口令。';
+  }
+  const pkList = $('#mfa-passkey-list');
+  if (pkList) {
+    const pks = mfa.passkeys || [];
+    pkList.innerHTML = pks.length
+      ? pks.map(p => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px">
+          <div><strong style="font-size:12.5px">${escapeHtml(p.name)}</strong><div class="footnote" style="margin:2px 0 0">${p.algorithm === -7 ? 'ES256' : 'RS256'} · 添加于 ${escapeHtml(fmtDate(p.createdAt))}${p.lastUsedAt ? ` · 最近使用 ${escapeHtml(fmtDate(p.lastUsedAt))}` : ''}</div></div>
+          <button type="button" class="button secondary sm" data-remove-passkey="${escapeHtml(p.id)}">移除</button>
+        </div>`).join('')
+      : '<p class="footnote">尚未绑定 Passkey 设备。</p>';
+  }
+  $('#mfa-totp-disabled-box')?.classList.toggle('hidden', !!mfa.totpEnabled);
+  $('#mfa-totp-enabled-box')?.classList.toggle('hidden', !mfa.totpEnabled);
+  if (mfa.totpEnabled && $('#mfa-totp-meta')) {
+    $('#mfa-totp-meta').textContent = `已启用 TOTP 动态口令（启用时间：${fmtDate(mfa.totpEnabledAt)} · 剩余一次性恢复码：${mfa.recoveryCodesRemaining} 个）。`;
+  }
+}
+
+async function loadZeroTrustStatus() {
+  if (!$('#zero-trust-panel')) return;
+  try {
+    currentZeroTrust = await api('/api/vault/zero-trust');
+    renderZeroTrustCards();
+    if (ztCountdownTimer) clearInterval(ztCountdownTimer);
+    ztCountdownTimer = setInterval(() => {
+      if (!currentZeroTrust) return;
+      let changed = false;
+      for (const t of currentZeroTrust.tiers || []) {
+        if (!t.isLocked && t.remainingSeconds > 0) {
+          t.remainingSeconds -= 1;
+          changed = true;
+          const el = document.querySelector(`[data-tier-status="${t.tier}"]`);
+          if (el) el.textContent = `🔓 已临时解锁 · 剩余 ${fmtRemain(t.remainingSeconds)}`;
+          if (t.remainingSeconds === 0) { loadZeroTrustStatus(); loadServers(); }
+        }
+      }
+      if (!changed && ztCountdownTimer) { clearInterval(ztCountdownTimer); ztCountdownTimer = null; }
+    }, 1000);
+  } catch (err) {
+    if ($('#zt-score-badge')) {
+      $('#zt-score-badge').className = 'badge danger';
+      $('#zt-score-badge').textContent = '加载失败';
+    }
+  }
+}
+
+$('#refresh-zt-status')?.addEventListener('click', loadZeroTrustStatus);
+
+function openTierUnlockDialog(tier, initialErr = '') {
+  const dlg = $('#tier-unlock-dialog');
+  if (!dlg) return;
+  const label = tier === 'core' ? '核心资产域 (Tier 2)' : '生产安全域 (Tier 1)';
+  $('#tier-unlock-tier').value = tier;
+  $('#tier-unlock-title').textContent = `🔓 临时解锁 ${label}`;
+  $('#tier-unlock-secret').value = '';
+  $('#tier-unlock-secret').type = 'password';
+  $('#tier-unlock-use-recovery').checked = false;
+  $('#tier-unlock-secret-label').textContent = '安全域解锁口令';
+  $('#tier-unlock-error').textContent = initialErr || '';
+  dlg.showModal();
+  setTimeout(() => $('#tier-unlock-secret')?.focus(), 40);
+}
+
+$('#tier-unlock-use-recovery')?.addEventListener('change', e => {
+  const rec = !!e.target.checked;
+  $('#tier-unlock-secret-label').textContent = rec ? '安全域恢复密钥（SPVT-...）' : '安全域解锁口令';
+  $('#tier-unlock-secret').type = rec ? 'text' : 'password';
+  $('#tier-unlock-secret').placeholder = rec ? 'SPVT-XXXX-XXXX-...' : '输入安全域独立口令';
+});
+
+$('#zt-tier-cards')?.addEventListener('click', async e => {
+  const initBtn = e.target.closest('[data-tier-init]');
+  if (initBtn) {
+    const tier = initBtn.dataset.tierInit;
+    $('#tier-init-form').reset();
+    $('#tier-init-tier').value = tier;
+    $('#tier-init-title').textContent = `初始化 ${tier === 'core' ? '核心资产域 (Tier 2)' : '生产安全域 (Tier 1)'}`;
+    $('#tier-init-mcp-wrap')?.classList.toggle('hidden', tier === 'core');
+    $('#tier-init-error').textContent = '';
+    $('#tier-init-dialog')?.showModal();
+    return;
+  }
+  const unlockBtn = e.target.closest('[data-tier-unlock]');
+  if (unlockBtn) { openTierUnlockDialog(unlockBtn.dataset.tierUnlock); return; }
+  const extendBtn = e.target.closest('[data-tier-extend]');
+  if (extendBtn) {
+    const tier = extendBtn.dataset.tierExtend;
+    try {
+      const stepUpToken = await requestStepUpTokenIfNeeded('续期解锁安全域');
+      await api(`/api/vault/tiers/${tier}/extend`, { method: 'POST', body: { stepUpToken } });
+      toast('已续期临时解锁窗口');
+      await loadZeroTrustStatus();
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  const sealBtn = e.target.closest('[data-tier-seal]');
+  if (sealBtn) {
+    const tier = sealBtn.dataset.tierSeal;
+    try {
+      await api(`/api/vault/tiers/${tier}/seal`, { method: 'POST', body: {} });
+      toast('已锁定安全域并擦除内存 DEK（不影响日常域 MCP）');
+      await Promise.all([loadZeroTrustStatus(), loadServers()]);
+    } catch (err) { toast(err.message); }
+  }
+});
+
+$('#zt-tier-cards')?.addEventListener('change', async e => {
+  const chk = e.target.closest('[data-tier-mcp-toggle]');
+  if (!chk) return;
+  const tier = chk.dataset.tierMcpToggle;
+  const t = currentZeroTrust?.tiers?.find(x => x.tier === tier);
+  try {
+    const stepUpToken = await requestStepUpTokenIfNeeded('修改安全域 MCP 访问策略');
+    await api(`/api/vault/tiers/${tier}/settings`, {
+      method: 'PUT',
+      body: { defaultTtlMinutes: t?.defaultTtlMinutes || 60, allowMcpWhenUnlocked: chk.checked, stepUpToken }
+    });
+    toast(chk.checked ? '已允许在解锁窗口内通过 MCP 访问 Tier 1' : '已禁止 MCP 访问 Tier 1');
+    await loadZeroTrustStatus();
+  } catch (err) {
+    chk.checked = !chk.checked;
+    toast(err.message);
+  }
+});
+
+$('#tier-init-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  $('#tier-init-error').textContent = '';
+  try {
+    const tier = $('#tier-init-tier').value;
+    const stepUpToken = await requestStepUpTokenIfNeeded('初始化隔离安全域');
+    const res = await api(`/api/vault/tiers/${tier}/init`, {
+      method: 'POST',
+      body: {
+        passphrase: $('#tier-init-pass').value,
+        confirmPassphrase: $('#tier-init-confirm').value,
+        defaultTtlMinutes: Number($('#tier-init-ttl').value || 60),
+        allowMcpWhenUnlocked: tier === 'core' ? false : !!$('#tier-init-allow-mcp')?.checked,
+        stepUpToken
+      }
+    });
+    $('#tier-init-dialog')?.close();
+    showRecoveryKeyModal(res.recoveryKey);
+    await Promise.all([loadZeroTrustStatus(), loadServers()]);
+  } catch (err) {
+    $('#tier-init-error').textContent = err.message;
+  } finally { if (b) b.disabled = false; }
+});
+
+$('#tier-unlock-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  $('#tier-unlock-error').textContent = '';
+  try {
+    const tier = $('#tier-unlock-tier').value;
+    const stepUpToken = await requestStepUpTokenIfNeeded('临时解锁安全域');
+    await api(`/api/vault/tiers/${tier}/unlock`, {
+      method: 'POST',
+      body: {
+        secret: $('#tier-unlock-secret').value,
+        useRecoveryKey: !!$('#tier-unlock-use-recovery').checked,
+        ttlMinutes: Number($('#tier-unlock-ttl').value || 60),
+        stepUpToken
+      }
+    });
+    $('#tier-unlock-dialog')?.close();
+    toast('安全域已临时解锁');
+    await Promise.all([loadZeroTrustStatus(), loadServers(), loadCachedSnapshots()]);
+  } catch (err) {
+    $('#tier-unlock-error').textContent = err.message;
+  } finally { if (b) b.disabled = false; }
+});
+
+// --- MFA Panel Handlers ---
+$('#mfa-totp-start-btn')?.addEventListener('click', async () => {
+  try {
+    const res = await api('/api/mfa/totp/setup', { method: 'POST', body: {} });
+    $('#mfa-totp-secret').textContent = res.secretBase32;
+    $('#mfa-totp-setup-box')?.classList.remove('hidden');
+    $('#mfa-totp-error').textContent = '';
+  } catch (err) { toast(err.message); }
+});
+$('#mfa-copy-totp-secret')?.addEventListener('click', () => copyText($('#mfa-totp-secret')?.textContent || '', '已复制 TOTP 密钥'));
+$('#mfa-totp-confirm-btn')?.addEventListener('click', async () => {
+  $('#mfa-totp-error').textContent = '';
+  try {
+    const res = await api('/api/mfa/totp/enable', {
+      method: 'POST',
+      body: { code: $('#mfa-totp-verify-code').value, adminPassword: $('#mfa-totp-admin-pwd').value }
+    });
+    $('#mfa-totp-setup-box')?.classList.add('hidden');
+    $('#mfa-totp-verify-code').value = '';
+    $('#mfa-totp-admin-pwd').value = '';
+    $('#mfa-recovery-codes-text').textContent = (res.recoveryCodes || []).join('\n');
+    $('#mfa-recovery-dialog')?.showModal();
+    await loadZeroTrustStatus();
+  } catch (err) { $('#mfa-totp-error').textContent = err.message; }
+});
+$('#mfa-copy-recovery')?.addEventListener('click', () => copyText($('#mfa-recovery-codes-text')?.textContent || '', '已复制应急恢复码'));
+$('#mfa-totp-disable-btn')?.addEventListener('click', async () => {
+  $('#mfa-totp-disable-error').textContent = '';
+  try {
+    await api('/api/mfa/totp/disable', {
+      method: 'POST',
+      body: { adminPassword: $('#mfa-totp-disable-pwd').value, code: $('#mfa-totp-disable-code').value }
+    });
+    $('#mfa-totp-disable-pwd').value = '';
+    $('#mfa-totp-disable-code').value = '';
+    toast('已关闭 TOTP 动态口令');
+    await loadZeroTrustStatus();
+  } catch (err) { $('#mfa-totp-disable-error').textContent = err.message; }
+});
+
+$('#mfa-add-passkey-btn')?.addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  $('#mfa-passkey-error').textContent = '';
+  if (!window.isSecureContext || !navigator.credentials?.create) {
+    $('#mfa-passkey-error').textContent = '当前环境非 HTTPS/localhost，浏览器禁止创建 Passkey。';
+    return;
+  }
+  const adminPassword = $('#mfa-passkey-admin-pwd')?.value || '';
+  if (!adminPassword) { $('#mfa-passkey-error').textContent = '请先输入当前管理员密码。'; return; }
+  btn.disabled = true;
+  try {
+    const opts = await api('/api/mfa/webauthn/register/options', { method: 'POST', body: {} });
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: b64UrlToBytes(opts.challenge),
+        rp: { id: opts.rpId, name: opts.rpName || 'ServerPilot' },
+        user: { id: new Uint8Array([1, 2, 3, 4]), name: 'admin', displayName: 'ServerPilot Admin' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        excludeCredentials: (opts.allowCredentialIds || []).map(id => ({ type: 'public-key', id: b64UrlToBytes(id) })),
+        authenticatorSelection: { userVerification: 'preferred' },
+        timeout: 60000
+      }
+    });
+    const name = ($('#mfa-passkey-name')?.value || '').trim() || 'Passkey 设备';
+    await api('/api/mfa/webauthn/register/verify', {
+      method: 'POST',
+      body: {
+        challengeId: opts.challengeId,
+        name,
+        clientDataJson: bytesToB64Url(cred.response.clientDataJSON),
+        attestationObject: bytesToB64Url(cred.response.attestationObject),
+        adminPassword
+      }
+    });
+    $('#mfa-passkey-name').value = '';
+    $('#mfa-passkey-admin-pwd').value = '';
+    toast(`已绑定 Passkey：${name}`);
+    await loadZeroTrustStatus();
+  } catch (err) {
+    $('#mfa-passkey-error').textContent = err.message || '绑定 Passkey 已取消或失败';
+  } finally { btn.disabled = false; }
+});
+
+$('#mfa-passkey-list')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-remove-passkey]');
+  if (!btn) return;
+  if (!confirm('确认移除此 Passkey 设备？')) return;
+  try {
+    await api(`/api/mfa/webauthn/${encodeURIComponent(btn.dataset.removePasskey)}`, { method: 'DELETE' });
+    toast('已移除 Passkey 设备');
+    await loadZeroTrustStatus();
+  } catch (err) { toast(err.message); }
+});
+
+// --- Per-Server Unique Key Rotation ---
+$('#server-open-rotate-unique')?.addEventListener('click', () => {
+  const id = $('#server-form').elements.namedItem('id').value;
+  if (!id) return;
+  const s = servers.find(x => x.id === id);
+  $('#unique-key-rotate-form')?.reset();
+  $('#uk-rotate-server-id').value = id;
+  $('#uk-rotate-subtitle').textContent = `服务器「${s?.name || id}」：将生成专属 Ed25519 私钥，实测通过后才切换数据库。`;
+  $('#uk-auto-pass').checked = true;
+  $('#uk-manual-pass-wrap')?.classList.add('hidden');
+  $('#uk-disable-fwd').checked = true;
+  $('#uk-remove-old').checked = false;
+  $('#uk-rotate-error').textContent = '';
+  $('#unique-key-rotate-dialog')?.showModal();
+});
+$('#uk-auto-pass')?.addEventListener('change', e => {
+  $('#uk-manual-pass-wrap')?.classList.toggle('hidden', !!e.target.checked);
+});
+$('#unique-key-rotate-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  $('#uk-rotate-error').textContent = '';
+  try {
+    const serverId = $('#uk-rotate-server-id').value;
+    const stepUpToken = await requestStepUpTokenIfNeeded('转为一机一密');
+    const res = await api(`/api/servers/${encodeURIComponent(serverId)}/rotate-unique-key`, {
+      method: 'POST',
+      body: {
+        autoGeneratePassphrase: !!$('#uk-auto-pass').checked,
+        passphrase: $('#uk-auto-pass').checked ? null : ($('#uk-manual-pass').value || null),
+        restrictFromIp: ($('#uk-restrict-from').value || '').trim() || null,
+        disableForwarding: !!$('#uk-disable-fwd').checked,
+        removePreviousKey: !!$('#uk-remove-old').checked,
+        stepUpToken
+      }
+    });
+    $('#unique-key-rotate-dialog')?.close();
+    $('#server-dialog')?.close();
+    toast(res.message);
+    await Promise.all([loadServers(), loadSharedKeys()]);
+  } catch (err) {
+    $('#uk-rotate-error').textContent = err.message;
+  } finally { if (b) b.disabled = false; }
+});
+
 document.querySelectorAll('.staging-preset-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     const input = $('#set-staging-hours');
@@ -3809,6 +4377,9 @@ $('#settings-form').onsubmit = async e => {
         commandGuardEnabled: $('#set-guard-enabled').checked,
         commandGuardBlockMcpHighRisk: $('#set-guard-mcp-block').checked,
         commandGuardCustomRules: $('#set-guard-custom').value,
+        anomalyAutoSealTiers: $('#set-anomaly-autoseal')?.checked ?? true,
+        anomalyThresholdPerMin: Number($('#set-anomaly-threshold')?.value ?? 15),
+        canaryAutoSealTiers: $('#set-canary-autoseal')?.checked ?? true,
         notifications: {
           enabled: $('#set-notify-enabled').checked,
           channel: $('#set-notify-channel').value,
