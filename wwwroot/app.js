@@ -631,7 +631,10 @@ async function activateView(view, { push = true, replace = false } = {}) {
   if (targetView === 'audit') await loadAudit(1);
   if (targetView === 'batch') { await loadSnippets(); renderBatchTargets(); }
   if (targetView === 'connect') { await Promise.all([loadTokens(), loadMcpClients()]); renderMcpSnippets(); renderMcpTools(); }
-  if (targetView === 'security') await loadSettings();
+  if (targetView === 'security') {
+    activateSettingsTab(resolveInitialSettingsTab(), { updateHash: false });
+    await loadSettings();
+  }
 }
 
 function navigateTo(view) {
@@ -3522,6 +3525,65 @@ $('#password-form').onsubmit = async e => {
   finally { b.disabled = false; }
 };
 
+const SETTINGS_TABS = ['policy', 'vault', 'mfa', 'notifications', 'account'];
+let currentSettingsTab = 'policy';
+let lastBlockedIpCount = 0;
+
+function resolveInitialSettingsTab() {
+  const hash = (location.hash || '').replace(/^#/, '').toLowerCase();
+  if (SETTINGS_TABS.includes(hash)) return hash;
+  try {
+    const saved = sessionStorage.getItem('sp_settings_tab');
+    if (SETTINGS_TABS.includes(saved)) return saved;
+  } catch {}
+  return 'policy';
+}
+
+function activateSettingsTab(tab, { updateHash = true } = {}) {
+  const target = SETTINGS_TABS.includes(tab) ? tab : 'policy';
+  currentSettingsTab = target;
+  try { sessionStorage.setItem('sp_settings_tab', target); } catch {}
+  $$('#settings-tabs [data-settings-tab]').forEach(btn => {
+    const active = btn.dataset.settingsTab === target;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  $$('#view-security [data-settings-pane]').forEach(pane => {
+    pane.classList.toggle('hidden', pane.dataset.settingsPane !== target);
+  });
+  if (updateHash && currentView === 'security' && (location.pathname === '/settings' || location.pathname === '/security')) {
+    const nextUrl = `/settings#${target}`;
+    if (`${location.pathname}${location.hash}` !== nextUrl) {
+      history.replaceState({ view: 'security', tab: target }, '', nextUrl);
+    }
+  }
+}
+
+$('#settings-tabs')?.addEventListener('click', e => {
+  const b = e.target.closest('[data-settings-tab]');
+  if (b) activateSettingsTab(b.dataset.settingsTab);
+});
+window.addEventListener('hashchange', () => {
+  if (currentView === 'security') {
+    const hash = (location.hash || '').replace(/^#/, '').toLowerCase();
+    if (SETTINGS_TABS.includes(hash)) activateSettingsTab(hash, { updateHash: false });
+  }
+});
+
+function updateMfaTabBadge() {
+  const pill = $('#stab-badge-mfa');
+  if (!pill) return;
+  if (lastBlockedIpCount > 0) {
+    pill.className = 'settings-tab-pill danger';
+    pill.textContent = `封禁 ${lastBlockedIpCount}`;
+    return;
+  }
+  const mfa = currentZeroTrust?.mfa;
+  if (!mfa) return;
+  pill.className = `settings-tab-pill ${mfa.mfaEnabled ? 'ok' : 'warn'}`;
+  pill.textContent = mfa.mfaEnabled ? '已开' : '未开';
+}
+
 function syncNotifyChannelFields() {
   const ch = $('#set-notify-channel').value;
   const isTg = ch === 'telegram';
@@ -3550,6 +3612,11 @@ async function loadSettings() {
     if ($('#set-canary-autoseal')) $('#set-canary-autoseal').checked = s.canaryAutoSealTiers ?? true;
     const n = s.notifications;
     $('#set-notify-enabled').checked = n.enabled;
+    const notifyPill = $('#stab-badge-notify');
+    if (notifyPill) {
+      notifyPill.className = `settings-tab-pill ${n.enabled ? 'ok' : ''}`;
+      notifyPill.textContent = n.enabled ? '已启' : '未启';
+    }
     $('#set-notify-channel').value = n.channel || 'generic';
     $('#set-notify-url').value = n.webhookUrlMasked || '';
     $('#set-tg-token').value = '';
@@ -3583,6 +3650,8 @@ async function loadSecurityStatus() {
     const st = await api('/api/security/status');
     const blocked = st.blockedIps || [];
     const known = st.knownLoginIps || [];
+    lastBlockedIpCount = blocked.length;
+    updateMfaTabBadge();
     badgesEl.innerHTML = `
       <span class="badge ${blocked.length ? 'danger' : 'ok'}">当前封禁 IP：${blocked.length}</span>
       <span class="badge ${st.recentFailures10m >= st.warnThreshold ? 'warn' : 'blue'}">近 10 分钟鉴权失败：${st.recentFailures10m} 次</span>
@@ -4014,6 +4083,11 @@ function renderZeroTrustCards() {
     badge.className = `badge ${zt.level === 'high' ? 'ok' : (zt.level === 'medium' ? 'warn' : 'danger')}`;
     badge.textContent = `零信任评分：${zt.score} / 100`;
   }
+  const vaultPill = $('#stab-badge-vault');
+  if (vaultPill) {
+    vaultPill.className = `settings-tab-pill ${zt.level === 'high' ? 'ok' : (zt.level === 'medium' ? 'warn' : 'danger')}`;
+    vaultPill.textContent = `${zt.score}分`;
+  }
   const metrics = $('#zt-metrics-row');
   if (metrics) {
     metrics.innerHTML = `
@@ -4092,6 +4166,7 @@ function renderMfaPanel(mfa) {
   if (mfa.totpEnabled && $('#mfa-totp-meta')) {
     $('#mfa-totp-meta').textContent = `已启用 TOTP 动态口令（启用时间：${fmtDate(mfa.totpEnabledAt)} · 剩余一次性恢复码：${mfa.recoveryCodesRemaining} 个）。`;
   }
+  updateMfaTabBadge();
 }
 
 async function loadZeroTrustStatus() {
@@ -4442,10 +4517,10 @@ document.querySelectorAll('.staging-preset-btn').forEach(btn => {
   });
 });
 
-$('#settings-form').onsubmit = async e => {
+async function saveSystemSettings(e) {
   e.preventDefault();
   const b = e.submitter;
-  b.disabled = true;
+  if (b) b.disabled = true;
   try {
     const retentionRaw = Number($('#set-staging-hours')?.value ?? 24);
     if (!Number.isInteger(retentionRaw) || retentionRaw < 1 || retentionRaw > 168) {
@@ -4487,8 +4562,10 @@ $('#settings-form').onsubmit = async e => {
     await loadSettings();
     toast('系统设置已保存');
   } catch (err) { toast(err.message); }
-  finally { b.disabled = false; }
-};
+  finally { if (b) b.disabled = false; }
+}
+$('#settings-form').onsubmit = saveSystemSettings;
+if ($('#settings-notify-form')) $('#settings-notify-form').onsubmit = saveSystemSettings;
 
 $('#test-notify-btn').onclick = async e => {
   e.target.disabled = true;
@@ -4683,6 +4760,7 @@ $('#direct-goto-settings-btn')?.addEventListener('click', () => {
   directRiskConfirmedServerId = '';
   $('#direct-confirm-dialog')?.close();
   navigateTo('security');
+  activateSettingsTab('policy');
   setTimeout(() => $('#set-allow-direct')?.focus(), 80);
 });
 
@@ -4958,6 +5036,7 @@ window.SPCore = {
   fmtDate,
   lineIcon,
   navigateTo,
+  activateSettingsTab,
   runWithGuard,
   confirmDangerousCommand,
   openDirectDialog,

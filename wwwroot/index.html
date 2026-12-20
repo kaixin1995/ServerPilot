@@ -617,322 +617,361 @@
         <div>
           <div class="eyebrow">SECURITY &amp; SETTINGS</div>
           <h1>安全与系统设置</h1>
-          <p>管理管理员密码、审计策略、多渠道通知推送与加密配置备份。</p>
+          <p>分模块管理访问与命令策略、防扒库保险库与零信任隔离、MFA 与入侵防护、通知推送及账号备份。</p>
         </div>
       </div>
 
-      <form id="settings-form" class="settings-form-grid">
-        <div class="settings-stack">
-          <div class="panel padded">
-            <h2>审计与 MCP 访问策略</h2>
-            <p class="footnote" style="margin-bottom:14px">控制操作详情脱敏留存与 MCP 鉴权隔离边界。</p>
-            <label class="check-line">
-              <input id="set-audit-details" type="checkbox">
-              记录命令与文件路径详情（自动脱敏）
-              <small>开启后操作记录将保留截断并脱敏后的命令摘要与路径，便于排查 AI 与运维操作。</small>
-            </label>
-            <label class="check-line">
-              <input id="set-admin-mcp" type="checkbox">
-              允许管理员密码直接作为 MCP Bearer 令牌
-              <small>建议签发独立 MCP 令牌后关闭此项，以实现最小权限隔离。</small>
-            </label>
-            <label class="check-line" style="margin-bottom:0">
-              <input id="set-allow-direct" type="checkbox">
-              允许使用「本机一次性直连」功能（默认关闭 · 高风险）
-              <small>本机直连会向目标服务器临时写入公钥，并将一次性明文私钥下发到浏览器、绕过面板命令防护与审计；默认关闭并隐藏入口，服务端彻底禁止下发直连凭据。</small>
-            </label>
-            <div class="field" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
-              <label for="set-staging-hours">暂存区文件自动清理时长（小时）</label>
-              <div class="toolbar" style="gap:8px;flex-wrap:wrap;align-items:center">
-                <input id="set-staging-hours" type="number" min="1" max="168" step="1" value="24" style="max-width:120px" required>
-                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="12">12 小时</button>
-                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="24">1 天 (默认)</button>
-                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="72">3 天</button>
-                <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="168">7 天 (上限)</button>
-              </div>
-              <small style="display:block;margin-top:6px;color:var(--muted)">控制「文件暂存区」（/files）中的过期自动删除周期：默认 24 小时（1 天），可调范围 1 ~ 168 小时（最长 7 天），不允许关闭自动清理。后台每 15 分钟自动巡检，打开文件页及缩短配置时长时也会立即触发清理。</small>
-            </div>
-          </div>
+      <div id="settings-tabs" class="settings-tabs-bar" role="tablist" aria-label="安全与系统设置分组">
+        <button type="button" class="settings-tab active" data-settings-tab="policy" role="tab" aria-selected="true">🛡️ 策略与防护</button>
+        <button type="button" class="settings-tab" data-settings-tab="vault" role="tab" aria-selected="false">🔐 保险库与零信任 <span id="stab-badge-vault" class="settings-tab-pill">—</span></button>
+        <button type="button" class="settings-tab" data-settings-tab="mfa" role="tab" aria-selected="false">📱 身份验证与防入侵 <span id="stab-badge-mfa" class="settings-tab-pill">—</span></button>
+        <button type="button" class="settings-tab" data-settings-tab="notifications" role="tab" aria-selected="false">🔔 事件通知推送 <span id="stab-badge-notify" class="settings-tab-pill">—</span></button>
+        <button type="button" class="settings-tab" data-settings-tab="account" role="tab" aria-selected="false">💾 账号密码与备份</button>
+      </div>
 
-          <div class="panel padded">
-            <h2>敏感命令安全防护 (Command Guard)</h2>
-            <p class="footnote" style="margin-bottom:14px">两级防误删 / 磁盘与断网防火墙；WebSSH 交互终端按键流不受影响。<br><strong style="color:var(--danger)">AI (MCP) 防绕过直连护盾始终强制生效：</strong>无论上方开关状态如何，均硬性禁止 AI 创建/分发 SSH 密钥、读写 <code>.ssh/</code> 或 <code>authorized_keys</code>、修改 <code>sshd_config</code>、创建系统账号/改密、读取私钥或建立 SSH 反向隧道。</p>
-            <label class="check-line">
-              <input id="set-guard-enabled" type="checkbox">
-              启用敏感命令两级保护
-              <small>L1 毁灭性命令（如 rm -rf /、mkfs、dd 写块设备、Fork 炸弹）始终强制拦截；L2 高危命令将弹窗确认或拦截。</small>
-            </label>
-            <label class="check-line">
-              <input id="set-guard-mcp-block" type="checkbox">
-              AI (MCP) 发起 L2 高危命令时弹窗请求管理员审批（超时自动拦截）
-              <small>开启后 MCP 执行非 /tmp 递归删除、关机、清空防火墙等高危命令将暂停并在 Web 控制台自动弹窗，由您点击「批准放行」或「拒绝拦截」（90 秒未处理自动拦截，批准后重试也可放行）；关闭后 L2 仅发告警通知并直接放行（L1 仍始终硬性拦截）。</small>
-            </label>
-            <label style="margin-bottom:0">自定义拦截规则（每行一条关键词或 <code>/正则/</code>，可选 <code>L1:</code> 或 <code>L2:</code> 前缀，<code>#</code> 开头为注释）
-              <textarea id="set-guard-custom" rows="3" placeholder="# 示例（默认 L2 二次确认，前缀 L1: 为强制拦截）：&#10;DROP DATABASE&#10;L1: /rm\s+.*prod-data/i"></textarea>
-            </label>
-            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
-              <div class="field-title" style="margin-top:0">零信任异常熔断策略（防批量拖库探测）</div>
+      <!-- TAB 1: Policy & Command Guard -->
+      <div class="settings-tab-pane" data-settings-pane="policy" role="tabpanel">
+        <form id="settings-form">
+          <div class="settings-form-grid">
+            <div class="panel padded">
+              <h2>审计、MCP 与暂存区策略</h2>
+              <p class="footnote" style="margin-bottom:14px">控制操作详情脱敏留存、MCP 鉴权隔离边界与文件暂存区保留周期。</p>
               <label class="check-line">
-                <input id="set-anomaly-autoseal" type="checkbox" checked>
-                异常高频跨主机提取凭据时，自动密封锁定 Tier 1/2 高安全域
-                <small>60 秒内访问超过阈值台不同服务器（不含面板批量探针刷新）时自动触发告警并擦除 Tier 1/2 内存 DEK。</small>
+                <input id="set-audit-details" type="checkbox">
+                记录命令与文件路径详情（自动脱敏）
+                <small>开启后操作记录将保留截断并脱敏后的命令摘要与路径，便于排查 AI 与运维操作。</small>
               </label>
-              <label style="max-width:220px">60 秒异常触发阈值（台）
-                <input id="set-anomaly-threshold" type="number" min="5" max="200" step="1" value="15">
+              <label class="check-line">
+                <input id="set-admin-mcp" type="checkbox">
+                允许管理员密码直接作为 MCP Bearer 令牌
+                <small>建议签发独立 MCP 令牌后关闭此项，以实现最小权限隔离。</small>
               </label>
               <label class="check-line" style="margin-bottom:0">
-                <input id="set-canary-autoseal" type="checkbox" checked>
-                触发蜜罐诱饵主机 (Canary) 时，自动拦截并锁定 Tier 1/2 高安全域
+                <input id="set-allow-direct" type="checkbox">
+                允许使用「本机一次性直连」功能（默认关闭 · 高风险）
+                <small>本机直连会向目标服务器临时写入公钥，并将一次性明文私钥下发到浏览器、绕过面板命令防护与审计；默认关闭并隐藏入口，服务端彻底禁止下发直连凭据。</small>
               </label>
-            </div>
-          </div>
-        </div>
-
-        <div class="panel padded" style="height:100%;display:flex;flex-direction:column">
-          <h2>事件通知推送</h2>
-          <p class="footnote" style="margin-bottom:14px">当发生登录、改密、告警、高危命令拦截或后台任务事件时即时推送。</p>
-          <label class="check-line">
-            <input id="set-notify-enabled" type="checkbox">
-            启用事件通知推送
-          </label>
-          <div class="form-grid">
-            <label>通知渠道
-              <select id="set-notify-channel">
-                <option value="generic">通用 Webhook (JSON)</option>
-                <option value="gotify">Gotify 推送</option>
-                <option value="feishu">飞书机器人</option>
-                <option value="dingtalk">钉钉机器人</option>
-                <option value="wecom">企业微信机器人</option>
-                <option value="telegram">Telegram Bot</option>
-              </select>
-            </label>
-            <label id="notify-url-wrap">Webhook 地址
-              <input id="set-notify-url" placeholder="https://...">
-            </label>
-          </div>
-          <div id="notify-tg-wrap" class="form-grid hidden">
-            <label>Telegram Bot Token
-              <input id="set-tg-token" type="password" autocomplete="new-password" placeholder="留空表示保留原 Token">
-            </label>
-            <label>Telegram Chat ID
-              <input id="set-tg-chatid" placeholder="例如 -1001234567890">
-            </label>
-          </div>
-          <div id="notify-gotify-wrap" class="hidden">
-            <div class="form-grid">
-              <label>Gotify 服务地址
-                <input id="set-gotify-url" placeholder="例如 https://gotify.example.com 或 http://192.168.3.8:8080">
-              </label>
-              <label>Gotify App Token
-                <input id="set-gotify-token" type="password" autocomplete="new-password" placeholder="输入 Gotify Application Token">
-              </label>
-            </div>
-            <label>消息优先级 (0–10)
-              <input id="set-gotify-priority" type="number" min="0" max="10" value="5" style="max-width:160px">
-              <small>推送时通过 <code>X-Gotify-Key</code> 请求头调用 <code>/message</code>；0–3 低 / 4–7 普通 / 8–10 高优先级强提醒。</small>
-            </label>
-          </div>
-          <div class="field-title" style="margin-top:6px">触发事件范围（仅在关键变化或安全事件时推送，零重复轰炸）</div>
-          <div class="toolbar" style="margin-bottom:18px;flex-wrap:wrap">
-            <label class="target-chip" title="管理员成功登录管理面板时推送"><input id="set-notify-login" type="checkbox"> 管理员登录</label>
-            <label class="target-chip" title="主机首次离线时推一次、恢复在线时推一次，持续离线不重复刷屏"><input id="set-notify-alert" type="checkbox"> 首次掉线与恢复</label>
-            <label class="target-chip" title="修改密码、下载/导出 SSH 私钥、签发 MCP 令牌、导出备份、AI 高危命令审批与拦截"><input id="set-notify-pwd" type="checkbox"> 敏感权限与高危操作</label>
-            <label class="target-chip" title="连续输错密码、暴力破解封禁 IP、MCP 401 爆破、新 IP/异常登录、强制下线（高优先级强提醒）"><input id="set-notify-security" type="checkbox"> 安全告警（高优）</label>
-            <label class="target-chip" title="内存或磁盘使用率首次 ≥90% 时推一次，回落至 <85% 恢复时推一次（默认关）"><input id="set-notify-resource" type="checkbox"> 资源超限（≥90%）</label>
-            <label class="target-chip" title="后台任务启动或终止通知（默认关）"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
-          </div>
-          <div class="toolbar" style="margin-top:auto;padding-top:12px;border-top:1px solid var(--line)">
-            <button type="submit" class="button primary">保存全部系统设置</button>
-            <button type="button" id="test-notify-btn" class="button secondary">发送测试通知</button>
-          </div>
-        </div>
-      </form>
-
-      <div class="panel padded" id="vault-panel" style="margin-bottom:18px">
-        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
-          <div>
-            <h2>🛡️ 防扒库加密与保险库密封（最后一道防线）</h2>
-            <p>所有服务器凭据、SSH 私钥、服务器备注、实时快照与通知配置均使用 AES-256-GCM + 表/行级上下文 AAD（<code>v2:</code>）加密，并强制 SQLite <code>secure_delete=ON</code>。启用 Vault 密封后，磁盘不再留存任何明文主密钥。</p>
-          </div>
-          <div class="toolbar">
-            <span id="vault-risk-badge" class="badge">加载中…</span>
-            <button type="button" id="refresh-vault-status" class="button secondary sm">↻ 刷新状态</button>
-            <button type="button" id="vault-seal-now-btn" class="button danger-btn sm hidden">🔒 立即锁定（擦除内存密钥）</button>
-          </div>
-        </div>
-        <div id="vault-risk-summary" style="padding:10px 12px;border-radius:8px;border:1px solid var(--line);margin-bottom:12px;font-size:13px;line-height:1.55"></div>
-        <div id="vault-summary-badges" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap"></div>
-
-        <div id="vault-enable-seal-box" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
-          <div class="field-title" style="margin-top:0">启用 Vault 主口令密封（强烈推荐：彻底消除「库与密钥同目录」单点失效）</div>
-          <p class="footnote" style="margin-bottom:10px">启用后，系统会使用 <strong>PBKDF2-SHA256 (600,000 次迭代)</strong> 双槽封装主密钥，生成一份<strong>一次性离线恢复密钥</strong>，随后<strong>随机覆写并彻底删除</strong> <code>data/.encryption-key</code>。服务重启时必须输入 Vault 主口令才能解封。</p>
-          <form id="vault-enable-seal-form" style="max-width:560px">
-            <div class="two-col" style="gap:10px">
-              <label>设置 Vault 主口令（10–1024 位，须与管理员密码不同）
-                <input id="vault-enable-pass" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="至少 10 位独立强口令">
-              </label>
-              <label>确认 Vault 主口令
-                <input id="vault-enable-confirm" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="再次输入主口令">
-              </label>
-            </div>
-            <p id="vault-enable-error" class="error"></p>
-            <button type="submit" class="button primary">🛡️ 启用密封并彻底删除本地明文密钥</button>
-          </form>
-        </div>
-
-        <div id="vault-sealed-controls" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
-          <div class="toolbar" style="flex-wrap:wrap;gap:10px">
-            <button type="button" id="vault-open-change-pass" class="button secondary">🔑 修改 Vault 主口令</button>
-            <button type="button" id="vault-open-rekey" class="button secondary">🔄 轮换主加密密钥 (DEK)</button>
-            <button type="button" id="vault-open-disable-seal" class="button danger-btn">⚠️ 关闭密封（降级回明文密钥文件）</button>
-          </div>
-          <p class="footnote" style="margin-top:8px">提示：修改主口令会重新封装主口令槽（离线恢复密钥保持不变）；轮换 DEK 将生成全新 256-bit 主密钥并重加密全库，同时签发新的离线恢复密钥。</p>
-        </div>
-
-        <div id="vault-external-controls" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
-          <p id="vault-external-desc" class="footnote" style="margin-bottom:8px"></p>
-          <button type="button" id="vault-external-rekey-btn" class="button secondary hidden">🔄 轮换独立密钥文件 (DEK)</button>
-        </div>
-
-        <div id="vault-upgrade-legacy-box" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-          <span id="vault-legacy-note" class="footnote" style="margin:0"></span>
-          <button type="button" id="vault-upgrade-cipher-btn" class="button secondary sm">⬆️ 立即全量升级为 v2-AAD 密文</button>
-        </div>
-      </div>
-
-      <div class="panel padded" id="zero-trust-panel" style="margin-bottom:18px">
-        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
-          <div>
-            <h2>🔐 零信任分域保险库（爆炸半径隔离 · 默认 60 分钟自动重锁）</h2>
-            <p>将重要服务器迁出日常域，使用完全独立的 256-bit DEK 与口令加密（前缀 <code>t1:</code> / <code>t2:</code>）。日常 AI (MCP) 仅访问「日常域 (Tier 0)」，即使整库被拖或运行期内存失陷，未解锁的高安全域依然安全。<strong>所有现有服务器默认留在日常域，升级零中断、零失联。</strong></p>
-          </div>
-          <div class="toolbar">
-            <span id="zt-score-badge" class="badge">评估中…</span>
-            <button type="button" id="refresh-zt-status" class="button secondary sm">↻ 刷新评估</button>
-          </div>
-        </div>
-        <div id="zt-metrics-row" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap;gap:6px"></div>
-        <div id="zt-tier-cards" class="two-col" style="gap:14px;margin-bottom:12px"></div>
-        <div id="zt-recommendations" class="footnote" style="line-height:1.65"></div>
-      </div>
-
-      <div class="panel padded" id="mfa-panel" style="margin-bottom:18px">
-        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
-          <div>
-            <h2>📱 指纹 / Passkey &amp; 手机验证器（MFA 二次确认）</h2>
-            <p>启用后，登录管理后台、初始化或临时解锁生产/核心安全域、转为一机一密等敏感操作，均需要点击手机/指纹/FaceID/YubiKey 或输入 6 位动态码确认。</p>
-          </div>
-          <div class="toolbar">
-            <span id="mfa-status-badge" class="badge">未启用</span>
-          </div>
-        </div>
-        <div class="two-col" style="gap:16px">
-          <div>
-            <div class="field-title" style="margin-top:0">👆 Passkey 硬件密钥 / 指纹 / 面容（WebAuthn）</div>
-            <p id="mfa-webauthn-hint" class="footnote" style="margin-bottom:8px">支持 Windows Hello、Mac TouchID、手机指纹/面容与 YubiKey（需通过 HTTPS 或 localhost 访问）。</p>
-            <div id="mfa-passkey-list" style="margin-bottom:10px"><p class="footnote">尚未绑定 Passkey 设备。</p></div>
-            <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-              <input id="mfa-passkey-name" type="text" maxlength="60" placeholder="设备备注，如：主力手机 / Mac TouchID" style="max-width:220px;margin:0">
-              <input id="mfa-passkey-admin-pwd" type="password" autocomplete="current-password" placeholder="当前管理员密码" style="max-width:170px;margin:0">
-              <button type="button" id="mfa-add-passkey-btn" class="button primary sm">👆 绑定指纹 / Passkey</button>
-            </div>
-            <p id="mfa-passkey-error" class="error"></p>
-          </div>
-          <div>
-            <div class="field-title" style="margin-top:0">📲 手机验证器（TOTP 6 位动态口令 · HTTP 也可用）</div>
-            <div id="mfa-totp-disabled-box">
-              <p class="footnote" style="margin-bottom:8px">支持 Google Authenticator / Bitwarden / 1Password / 微软验证器。即使在局域网 HTTP 环境下也可立即使用。</p>
-              <button type="button" id="mfa-totp-start-btn" class="button secondary sm">开启 TOTP 动态口令</button>
-              <div id="mfa-totp-setup-box" class="hidden" style="margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-soft,#f8fafc)">
-                <div class="footnote" style="margin-bottom:4px">1. 在验证器 App 中手动添加密钥（Base32）：</div>
-                <div class="copyline" style="margin-bottom:8px"><code id="mfa-totp-secret" class="mono"></code><button type="button" id="mfa-copy-totp-secret" class="button secondary sm">复制</button></div>
-                <div class="footnote" style="margin-bottom:4px">2. 输入验证器显示的 6 位验证码及管理员密码确认启用：</div>
-                <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-                  <input id="mfa-totp-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位验证码" style="max-width:120px;margin:0">
-                  <input id="mfa-totp-admin-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:160px;margin:0">
-                  <button type="button" id="mfa-totp-confirm-btn" class="button primary sm">确认启用</button>
+              <div class="field" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+                <label for="set-staging-hours">暂存区文件自动清理时长（小时）</label>
+                <div class="toolbar" style="gap:8px;flex-wrap:wrap;align-items:center">
+                  <input id="set-staging-hours" type="number" min="1" max="168" step="1" value="24" style="max-width:120px" required>
+                  <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="12">12 小时</button>
+                  <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="24">1 天 (默认)</button>
+                  <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="72">3 天</button>
+                  <button type="button" class="button secondary sm staging-preset-btn" data-staging-hours="168">7 天 (上限)</button>
                 </div>
-                <p id="mfa-totp-error" class="error"></p>
+                <small style="display:block;margin-top:6px;color:var(--muted)">控制「文件暂存区」（/files）中的过期自动删除周期：默认 24 小时（1 天），可调范围 1 ~ 168 小时（最长 7 天），不允许关闭自动清理。后台每 15 分钟自动巡检，打开文件页及缩短配置时长时也会立即触发清理。</small>
               </div>
             </div>
-            <div id="mfa-totp-enabled-box" class="hidden">
-              <p class="footnote" id="mfa-totp-meta" style="margin-bottom:8px"></p>
+
+            <div class="panel padded">
+              <h2>敏感命令安全防护 (Command Guard)</h2>
+              <p class="footnote" style="margin-bottom:14px">两级防误删 / 磁盘与断网防火墙；WebSSH 交互终端按键流不受影响。<br><strong style="color:var(--danger)">AI (MCP) 防绕过直连护盾始终强制生效：</strong>无论上方开关状态如何，均硬性禁止 AI 创建/分发 SSH 密钥、读写 <code>.ssh/</code> 或 <code>authorized_keys</code>、修改 <code>sshd_config</code>、创建系统账号/改密、读取私钥或建立 SSH 反向隧道。</p>
+              <label class="check-line">
+                <input id="set-guard-enabled" type="checkbox">
+                启用敏感命令两级保护
+                <small>L1 毁灭性命令（如 rm -rf /、mkfs、dd 写块设备、Fork 炸弹）始终强制拦截；L2 高危命令将弹窗确认或拦截。</small>
+              </label>
+              <label class="check-line">
+                <input id="set-guard-mcp-block" type="checkbox">
+                AI (MCP) 发起 L2 高危命令时弹窗请求管理员审批（超时自动拦截）
+                <small>开启后 MCP 执行非 /tmp 递归删除、关机、清空防火墙等高危命令将暂停并在 Web 控制台自动弹窗，由您点击「批准放行」或「拒绝拦截」（90 秒未处理自动拦截，批准后重试也可放行）；关闭后 L2 仅发告警通知并直接放行（L1 仍始终硬性拦截）。</small>
+              </label>
+              <label style="margin-bottom:0">自定义拦截规则（每行一条关键词或 <code>/正则/</code>，可选 <code>L1:</code> 或 <code>L2:</code> 前缀，<code>#</code> 开头为注释）
+                <textarea id="set-guard-custom" rows="3" placeholder="# 示例（默认 L2 二次确认，前缀 L1: 为强制拦截）：&#10;DROP DATABASE&#10;L1: /rm\s+.*prod-data/i"></textarea>
+              </label>
+              <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+                <div class="field-title" style="margin-top:0">零信任异常熔断策略（防批量拖库探测）</div>
+                <label class="check-line">
+                  <input id="set-anomaly-autoseal" type="checkbox" checked>
+                  异常高频跨主机提取凭据时，自动密封锁定 Tier 1/2 高安全域
+                  <small>60 秒内访问超过阈值台不同服务器（不含面板批量探针刷新）时自动触发告警并擦除 Tier 1/2 内存 DEK。</small>
+                </label>
+                <label style="max-width:220px">60 秒异常触发阈值（台）
+                  <input id="set-anomaly-threshold" type="number" min="5" max="200" step="1" value="15">
+                </label>
+                <label class="check-line" style="margin-bottom:0">
+                  <input id="set-canary-autoseal" type="checkbox" checked>
+                  触发蜜罐诱饵主机 (Canary) 时，自动拦截并锁定 Tier 1/2 高安全域
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-save-bar">
+            <span class="footnote">修改审计、MCP、暂存区清理、Command Guard 或零信任熔断规则后请点击右侧保存。</span>
+            <button type="submit" class="button primary">保存策略与防护设置</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- TAB 2: Vault Encryption & Zero-Trust Multi-Tier -->
+      <div class="settings-tab-pane hidden" data-settings-pane="vault" role="tabpanel">
+        <div class="panel padded" id="vault-panel" style="margin-bottom:18px">
+          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+            <div>
+              <h2>🛡️ 防扒库加密与保险库密封（最后一道防线）</h2>
+              <p>所有服务器凭据、SSH 私钥、服务器备注、实时快照与通知配置均使用 AES-256-GCM + 表/行级上下文 AAD（<code>v2:</code>）加密，并强制 SQLite <code>secure_delete=ON</code>。启用 Vault 密封后，磁盘不再留存任何明文主密钥。</p>
+            </div>
+            <div class="toolbar">
+              <span id="vault-risk-badge" class="badge">加载中…</span>
+              <button type="button" id="refresh-vault-status" class="button secondary sm">↻ 刷新状态</button>
+              <button type="button" id="vault-seal-now-btn" class="button danger-btn sm hidden">🔒 立即锁定（擦除内存密钥）</button>
+            </div>
+          </div>
+          <div id="vault-risk-summary" style="padding:10px 12px;border-radius:8px;border:1px solid var(--line);margin-bottom:12px;font-size:13px;line-height:1.55"></div>
+          <div id="vault-summary-badges" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap"></div>
+
+          <div id="vault-enable-seal-box" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
+            <div class="field-title" style="margin-top:0">启用 Vault 主口令密封（强烈推荐：彻底消除「库与密钥同目录」单点失效）</div>
+            <p class="footnote" style="margin-bottom:10px">启用后，系统会使用 <strong>PBKDF2-SHA256 (600,000 次迭代)</strong> 双槽封装主密钥，生成一份<strong>一次性离线恢复密钥</strong>，随后<strong>随机覆写并彻底删除</strong> <code>data/.encryption-key</code>。服务重启时必须输入 Vault 主口令才能解封。</p>
+            <form id="vault-enable-seal-form" style="max-width:560px">
+              <div class="two-col" style="gap:10px">
+                <label>设置 Vault 主口令（10–1024 位，须与管理员密码不同）
+                  <input id="vault-enable-pass" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="至少 10 位独立强口令">
+                </label>
+                <label>确认 Vault 主口令
+                  <input id="vault-enable-confirm" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="再次输入主口令">
+                </label>
+              </div>
+              <p id="vault-enable-error" class="error"></p>
+              <button type="submit" class="button primary">🛡️ 启用密封并彻底删除本地明文密钥</button>
+            </form>
+          </div>
+
+          <div id="vault-sealed-controls" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
+            <div class="toolbar" style="flex-wrap:wrap;gap:10px">
+              <button type="button" id="vault-open-change-pass" class="button secondary">🔑 修改 Vault 主口令</button>
+              <button type="button" id="vault-open-rekey" class="button secondary">🔄 轮换主加密密钥 (DEK)</button>
+              <button type="button" id="vault-open-disable-seal" class="button danger-btn">⚠️ 关闭密封（降级回明文密钥文件）</button>
+            </div>
+            <p class="footnote" style="margin-top:8px">提示：修改主口令会重新封装主口令槽（离线恢复密钥保持不变）；轮换 DEK 将生成全新 256-bit 主密钥并重加密全库，同时签发新的离线恢复密钥。</p>
+          </div>
+
+          <div id="vault-external-controls" class="hidden" style="border-top:1px solid var(--line);padding-top:14px">
+            <p id="vault-external-desc" class="footnote" style="margin-bottom:8px"></p>
+            <button type="button" id="vault-external-rekey-btn" class="button secondary hidden">🔄 轮换独立密钥文件 (DEK)</button>
+          </div>
+
+          <div id="vault-upgrade-legacy-box" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <span id="vault-legacy-note" class="footnote" style="margin:0"></span>
+            <button type="button" id="vault-upgrade-cipher-btn" class="button secondary sm">⬆️ 立即全量升级为 v2-AAD 密文</button>
+          </div>
+        </div>
+
+        <div class="panel padded" id="zero-trust-panel" style="margin-bottom:0">
+          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+            <div>
+              <h2>🔐 零信任分域保险库（爆炸半径隔离 · 默认 60 分钟自动重锁）</h2>
+              <p>将重要服务器迁出日常域，使用完全独立的 256-bit DEK 与口令加密（前缀 <code>t1:</code> / <code>t2:</code>）。日常 AI (MCP) 仅访问「日常域 (Tier 0)」，即使整库被拖或运行期内存失陷，未解锁的高安全域依然安全。<strong>所有现有服务器默认留在日常域，升级零中断、零失联。</strong></p>
+            </div>
+            <div class="toolbar">
+              <span id="zt-score-badge" class="badge">评估中…</span>
+              <button type="button" id="refresh-zt-status" class="button secondary sm">↻ 刷新评估</button>
+            </div>
+          </div>
+          <div id="zt-metrics-row" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap;gap:6px"></div>
+          <div id="zt-tier-cards" class="two-col" style="gap:14px;margin-bottom:12px"></div>
+          <div id="zt-recommendations" class="footnote" style="line-height:1.65"></div>
+        </div>
+      </div>
+
+      <!-- TAB 3: MFA & Intrusion Protection -->
+      <div class="settings-tab-pane hidden" data-settings-pane="mfa" role="tabpanel">
+        <div class="panel padded" id="mfa-panel" style="margin-bottom:18px">
+          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+            <div>
+              <h2>📱 指纹 / Passkey &amp; 手机验证器（MFA 二次确认）</h2>
+              <p>启用后，登录管理后台、初始化或临时解锁生产/核心安全域、转为一机一密等敏感操作，均需要点击手机/指纹/FaceID/YubiKey 或输入 6 位动态码确认。</p>
+            </div>
+            <div class="toolbar">
+              <span id="mfa-status-badge" class="badge">未启用</span>
+            </div>
+          </div>
+          <div class="two-col" style="gap:16px">
+            <div>
+              <div class="field-title" style="margin-top:0">👆 Passkey 硬件密钥 / 指纹 / 面容（WebAuthn）</div>
+              <p id="mfa-webauthn-hint" class="footnote" style="margin-bottom:8px">支持 Windows Hello、Mac TouchID、手机指纹/面容与 YubiKey（需通过 HTTPS 或 localhost 访问）。</p>
+              <div id="mfa-passkey-list" style="margin-bottom:10px"><p class="footnote">尚未绑定 Passkey 设备。</p></div>
               <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-                <input id="mfa-totp-disable-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:150px;margin:0">
-                <input id="mfa-totp-disable-code" type="text" maxlength="16" placeholder="6 位动态码/恢复码" style="max-width:150px;margin:0">
-                <button type="button" id="mfa-totp-disable-btn" class="button danger-btn sm">关闭 TOTP</button>
+                <input id="mfa-passkey-name" type="text" maxlength="60" placeholder="设备备注，如：主力手机 / Mac TouchID" style="max-width:220px;margin:0">
+                <input id="mfa-passkey-admin-pwd" type="password" autocomplete="current-password" placeholder="当前管理员密码" style="max-width:170px;margin:0">
+                <button type="button" id="mfa-add-passkey-btn" class="button primary sm">👆 绑定指纹 / Passkey</button>
               </div>
-              <p id="mfa-totp-disable-error" class="error"></p>
+              <p id="mfa-passkey-error" class="error"></p>
+            </div>
+            <div>
+              <div class="field-title" style="margin-top:0">📲 手机验证器（TOTP 6 位动态口令 · HTTP 也可用）</div>
+              <div id="mfa-totp-disabled-box">
+                <p class="footnote" style="margin-bottom:8px">支持 Google Authenticator / Bitwarden / 1Password / 微软验证器。即使在局域网 HTTP 环境下也可立即使用。</p>
+                <button type="button" id="mfa-totp-start-btn" class="button secondary sm">开启 TOTP 动态口令</button>
+                <div id="mfa-totp-setup-box" class="hidden" style="margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-soft,#f8fafc)">
+                  <div class="footnote" style="margin-bottom:4px">1. 在验证器 App 中手动添加密钥（Base32）：</div>
+                  <div class="copyline" style="margin-bottom:8px"><code id="mfa-totp-secret" class="mono"></code><button type="button" id="mfa-copy-totp-secret" class="button secondary sm">复制</button></div>
+                  <div class="footnote" style="margin-bottom:4px">2. 输入验证器显示的 6 位验证码及管理员密码确认启用：</div>
+                  <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                    <input id="mfa-totp-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位验证码" style="max-width:120px;margin:0">
+                    <input id="mfa-totp-admin-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:160px;margin:0">
+                    <button type="button" id="mfa-totp-confirm-btn" class="button primary sm">确认启用</button>
+                  </div>
+                  <p id="mfa-totp-error" class="error"></p>
+                </div>
+              </div>
+              <div id="mfa-totp-enabled-box" class="hidden">
+                <p class="footnote" id="mfa-totp-meta" style="margin-bottom:8px"></p>
+                <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                  <input id="mfa-totp-disable-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:150px;margin:0">
+                  <input id="mfa-totp-disable-code" type="text" maxlength="16" placeholder="6 位动态码/恢复码" style="max-width:150px;margin:0">
+                  <button type="button" id="mfa-totp-disable-btn" class="button danger-btn sm">关闭 TOTP</button>
+                </div>
+                <p id="mfa-totp-disable-error" class="error"></p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel padded" id="intrusion-panel" style="margin-bottom:0">
+          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+            <div>
+              <h2>面板入侵防护与会话安全</h2>
+              <p>按来源 IP 独立防暴力破解（10 分钟内连续 3 次错误即推送安全告警，5 次自动封禁 IP 15 分钟，重复触发升级 60 分钟），并检测新 IP / 异常登录。</p>
+            </div>
+            <div class="toolbar">
+              <button type="button" id="refresh-security-status" class="button secondary sm">↻ 刷新状态</button>
+              <button type="button" id="revoke-all-sessions-btn" class="button danger-btn sm">🚨 强制所有会话下线</button>
+            </div>
+          </div>
+          <div id="sec-summary-badges" class="toolbar" style="margin-bottom:12px;flex-wrap:wrap"></div>
+          <div class="two-col" style="gap:14px">
+            <div>
+              <div class="field-title" style="margin-top:0">当前已封禁 IP</div>
+              <div id="sec-blocked-list"><p class="footnote">暂无被封禁的来源 IP。</p></div>
+            </div>
+            <div>
+              <div class="field-title" style="margin-top:0">历史已信任登录 IP（新 IP 登录将触发高优先级安全提醒）</div>
+              <div id="sec-known-ips"><p class="footnote">暂无记录。</p></div>
             </div>
           </div>
         </div>
       </div>
 
-      <div class="panel padded" style="margin-bottom:18px">
-        <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
-          <div>
-            <h2>面板入侵防护与会话安全</h2>
-            <p>按来源 IP 独立防暴力破解（10 分钟内连续 3 次错误即推送安全告警，5 次自动封禁 IP 15 分钟，重复触发升级 60 分钟），并检测新 IP / 异常登录。</p>
+      <!-- TAB 4: Notifications -->
+      <div class="settings-tab-pane hidden" data-settings-pane="notifications" role="tabpanel">
+        <form id="settings-notify-form" class="panel padded" style="margin-bottom:0">
+          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:18px">
+            <div>
+              <h2>事件通知推送</h2>
+              <p>当发生登录、改密、告警、高危命令拦截或后台任务事件时即时推送。</p>
+            </div>
+            <div class="toolbar">
+              <button type="button" id="test-notify-btn" class="button secondary sm">发送测试通知</button>
+              <button type="submit" class="button primary sm">保存通知设置</button>
+            </div>
           </div>
-          <div class="toolbar">
-            <button type="button" id="refresh-security-status" class="button secondary sm">↻ 刷新状态</button>
-            <button type="button" id="revoke-all-sessions-btn" class="button danger-btn sm">🚨 强制所有会话下线</button>
+          <div class="settings-notify-grid">
+            <div>
+              <label class="check-line">
+                <input id="set-notify-enabled" type="checkbox">
+                启用事件通知推送
+              </label>
+              <div class="form-grid">
+                <label>通知渠道
+                  <select id="set-notify-channel">
+                    <option value="generic">通用 Webhook (JSON)</option>
+                    <option value="gotify">Gotify 推送</option>
+                    <option value="feishu">飞书机器人</option>
+                    <option value="dingtalk">钉钉机器人</option>
+                    <option value="wecom">企业微信机器人</option>
+                    <option value="telegram">Telegram Bot</option>
+                  </select>
+                </label>
+                <label id="notify-url-wrap">Webhook 地址
+                  <input id="set-notify-url" placeholder="https://...">
+                </label>
+              </div>
+              <div id="notify-tg-wrap" class="form-grid hidden">
+                <label>Telegram Bot Token
+                  <input id="set-tg-token" type="password" autocomplete="new-password" placeholder="留空表示保留原 Token">
+                </label>
+                <label>Telegram Chat ID
+                  <input id="set-tg-chatid" placeholder="例如 -1001234567890">
+                </label>
+              </div>
+              <div id="notify-gotify-wrap" class="hidden">
+                <div class="form-grid">
+                  <label>Gotify 服务地址
+                    <input id="set-gotify-url" placeholder="例如 https://gotify.example.com 或 http://192.168.3.8:8080">
+                  </label>
+                  <label>Gotify App Token
+                    <input id="set-gotify-token" type="password" autocomplete="new-password" placeholder="输入 Gotify Application Token">
+                  </label>
+                </div>
+                <label>消息优先级 (0–10)
+                  <input id="set-gotify-priority" type="number" min="0" max="10" value="5" style="max-width:160px">
+                  <small>推送时通过 <code>X-Gotify-Key</code> 请求头调用 <code>/message</code>；0–3 低 / 4–7 普通 / 8–10 高优先级强提醒。</small>
+                </label>
+              </div>
+            </div>
+            <div>
+              <div class="field-title" style="margin-top:0">触发事件范围（仅在关键变化或安全事件时推送，零重复轰炸）</div>
+              <div class="toolbar" style="flex-wrap:wrap;gap:8px">
+                <label class="target-chip" title="管理员成功登录管理面板时推送"><input id="set-notify-login" type="checkbox"> 管理员登录</label>
+                <label class="target-chip" title="主机首次离线时推一次、恢复在线时推一次，持续离线不重复刷屏"><input id="set-notify-alert" type="checkbox"> 首次掉线与恢复</label>
+                <label class="target-chip" title="修改密码、下载/导出 SSH 私钥、签发 MCP 令牌、导出备份、AI 高危命令审批与拦截"><input id="set-notify-pwd" type="checkbox"> 敏感权限与高危操作</label>
+                <label class="target-chip" title="连续输错密码、暴力破解封禁 IP、MCP 401 爆破、新 IP/异常登录、强制下线（高优先级强提醒）"><input id="set-notify-security" type="checkbox"> 安全告警（高优）</label>
+                <label class="target-chip" title="内存或磁盘使用率首次 ≥90% 时推一次，回落至 <85% 恢复时推一次（默认关）"><input id="set-notify-resource" type="checkbox"> 资源超限（≥90%）</label>
+                <label class="target-chip" title="后台任务启动或终止通知（默认关）"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
+              </div>
+              <p class="footnote" style="margin-top:12px">提示：修改通知参数或勾选事件范围后，点击右上角「保存通知设置」即可生效，再使用「发送测试通知」验证通道连通性。</p>
+            </div>
           </div>
-        </div>
-        <div id="sec-summary-badges" class="toolbar" style="margin-bottom:12px;flex-wrap:wrap"></div>
-        <div class="two-col" style="gap:14px">
-          <div>
-            <div class="field-title" style="margin-top:0">当前已封禁 IP</div>
-            <div id="sec-blocked-list"><p class="footnote">暂无被封禁的来源 IP。</p></div>
-          </div>
-          <div>
-            <div class="field-title" style="margin-top:0">历史已信任登录 IP（新 IP 登录将触发高优先级安全提醒）</div>
-            <div id="sec-known-ips"><p class="footnote">暂无记录。</p></div>
-          </div>
-        </div>
+        </form>
       </div>
 
-      <div class="settings-bottom-grid">
-        <div class="panel padded">
-          <h2>修改管理员密码</h2>
-          <p class="footnote">密码需 8–1024 个非空白 ASCII 字符。修改后会立即使所有旧网页会话失效。</p>
-          <form id="password-form">
-            <label>当前密码<input name="currentPassword" type="password" autocomplete="current-password" required></label>
-            <label>新密码<input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required></label>
-            <label>确认新密码<input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required></label>
-            <p id="password-result" class="error"></p>
-            <button class="button primary" type="submit">保存新密码</button>
-          </form>
-        </div>
+      <!-- TAB 5: Account Password & Encrypted Backup -->
+      <div class="settings-tab-pane hidden" data-settings-pane="account" role="tabpanel">
+        <div class="settings-bottom-grid">
+          <div class="panel padded">
+            <h2>修改管理员密码</h2>
+            <p class="footnote">密码需 8–1024 个非空白 ASCII 字符。修改后会立即使所有旧网页会话失效。</p>
+            <form id="password-form">
+              <label>当前密码<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+              <label>新密码<input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required></label>
+              <label>确认新密码<input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required></label>
+              <p id="password-result" class="error"></p>
+              <button class="button primary" type="submit">保存新密码</button>
+            </form>
+          </div>
 
-        <div class="panel padded">
-          <h2>导出加密配置备份</h2>
-          <p class="footnote">使用指定口令通过 AES-256-GCM 加密导出所有服务器、凭据、共享私钥、片段与安全策略。</p>
-          <form id="backup-export-form">
-            <label>备份加密口令（至少 8 位）
-              <input id="backup-export-pass" type="password" minlength="8" maxlength="1024" required placeholder="请牢记此口令，恢复时需要">
-            </label>
-            <button type="submit" class="button primary">下载加密备份文件</button>
-          </form>
-        </div>
+          <div class="panel padded">
+            <h2>导出加密配置备份</h2>
+            <p class="footnote">使用指定口令通过 AES-256-GCM 加密导出所有服务器、凭据、共享私钥、片段与安全策略。</p>
+            <form id="backup-export-form">
+              <label>备份加密口令（至少 8 位）
+                <input id="backup-export-pass" type="password" minlength="8" maxlength="1024" required placeholder="请牢记此口令，恢复时需要">
+              </label>
+              <button type="submit" class="button primary">下载加密备份文件</button>
+            </form>
+          </div>
 
-        <div class="panel padded">
-          <h2>恢复加密配置备份</h2>
-          <p class="footnote">导入 `.spbak.json` 加密备份文件，数据会自动用当前实例密钥重新加密存储。</p>
-          <form id="backup-import-form">
-            <label>选择备份文件
-              <input id="backup-import-file" type="file" accept=".json,.spbak.json" required>
-            </label>
-            <label>备份解密口令
-              <input id="backup-import-pass" type="password" required placeholder="输入导出时设置的口令">
-            </label>
-            <label class="check-line">
-              <input id="backup-import-overwrite" type="checkbox">
-              覆盖同名的现有服务器、密钥与片段
-            </label>
-            <p id="backup-import-result" class="footnote"></p>
-            <button type="submit" class="button secondary">导入并恢复配置</button>
-          </form>
+          <div class="panel padded">
+            <h2>恢复加密配置备份</h2>
+            <p class="footnote">导入 <code>.spbak.json</code> 加密备份文件，数据会自动用当前实例密钥重新加密存储（保留隔离安全域与诱饵标记）。</p>
+            <form id="backup-import-form">
+              <label>选择备份文件
+                <input id="backup-import-file" type="file" accept=".json,.spbak.json" required>
+              </label>
+              <label>备份解密口令
+                <input id="backup-import-pass" type="password" required placeholder="输入导出时设置的口令">
+              </label>
+              <label class="check-line">
+                <input id="backup-import-overwrite" type="checkbox">
+                覆盖同名的现有服务器、密钥与片段
+              </label>
+              <p id="backup-import-result" class="footnote"></p>
+              <button type="submit" class="button secondary">导入并恢复配置</button>
+            </form>
+          </div>
         </div>
       </div>
     </section>

@@ -917,13 +917,50 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--primary); outli
 }
 
 /* Reorganized Security & Settings Layout */
-.settings-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: stretch; margin-bottom: 20px; }
+.settings-tabs-bar {
+  display: flex; align-items: center; gap: 6px; padding: 6px; margin-bottom: 20px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card); overflow-x: auto; scrollbar-width: none;
+}
+.settings-tabs-bar::-webkit-scrollbar { display: none; }
+.settings-tab {
+  display: inline-flex; align-items: center; gap: 7px; padding: 9px 14px;
+  border: 1px solid transparent; border-radius: 10px;
+  background: transparent; color: var(--ink-secondary);
+  font-size: 13px; font-weight: 600; white-space: nowrap;
+  cursor: pointer; transition: all 0.15s; flex: none;
+}
+.settings-tab:hover { background: var(--surface-hover); color: var(--ink); }
+.settings-tab.active {
+  background: var(--primary-soft); border-color: var(--primary-soft-border);
+  color: var(--primary); font-weight: 650;
+  box-shadow: 0 1px 2px rgba(52, 120, 246, 0.08);
+}
+.settings-tab-pill {
+  font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 99px;
+  background: #f1f5fb; color: var(--muted); line-height: 1.5;
+}
+.settings-tab-pill.ok { background: var(--success-bg); color: var(--success); }
+.settings-tab-pill.warn { background: var(--warn-bg); color: var(--warn); }
+.settings-tab-pill.danger { background: var(--danger-bg); color: var(--danger); }
+.settings-tab-pane { display: block; }
+.settings-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: stretch; margin-bottom: 0; }
 .settings-stack { display: flex; flex-direction: column; gap: 20px; }
 .settings-form-grid .panel, .settings-bottom-grid .panel { margin-bottom: 0; }
+.settings-save-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 14px 22px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-card); margin-top: 20px;
+}
+.settings-save-bar .footnote { margin: 0; }
+.settings-notify-grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 24px; align-items: start; }
 .settings-bottom-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; align-items: stretch; }
 .settings-bottom-grid .panel { display: flex; flex-direction: column; }
 .settings-bottom-grid form { display: flex; flex-direction: column; flex: 1; }
 .settings-bottom-grid form button[type=submit] { margin-top: auto; align-self: flex-start; }
+@media (max-width: 1024px) {
+  .settings-form-grid, .settings-notify-grid, .settings-bottom-grid { grid-template-columns: 1fr; }
+}
 
 /* MCP Manual Scroll Container & Client Attribution */
 .mcp-tools-scroll {
