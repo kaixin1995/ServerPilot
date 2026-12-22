@@ -360,12 +360,16 @@ public sealed class SshOperations : IDisposable
     {
         // Evict all keys referencing this server (or jump chains that might involve it)
         foreach (var k in _sshSlots.Keys.ToList())
-            if (_sshSlots.TryRemove(k, out var slot)) slot.Dispose();
+            if (_sshSlots.TryRemove(k, out var slot)) try { slot.Dispose(); } catch { }
         foreach (var k in _sftpPool.Keys.ToList())
-            if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) item.Dispose();
+            if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) try { item.Dispose(); } catch { }
         _snapshots.TryRemove(serverId, out _);
         lock (_alertStateLock) { _alertStates.TryRemove(serverId, out _); }
-        store.DeleteSnapshot(serverId);
+        try { store.DeleteSnapshot(serverId); }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to delete cached snapshot during pool invalidation for server {ServerId}", serverId);
+        }
     }
 
     private void EvictIdle()
@@ -1458,6 +1462,10 @@ public sealed class SshOperations : IDisposable
         var tasks = targets.Select(async srv =>
         {
             await sem.WaitAsync(ct);
+            var stage = "write";
+            var already = false;
+            var verified = false;
+            var bound = false;
             try
             {
                 var gate = _authKeyLocks.GetOrAdd(srv.Id, _ => new SemaphoreSlim(1, 1));
@@ -1470,16 +1478,19 @@ public sealed class SshOperations : IDisposable
                 finally { gate.Release(); }
                 if (r.ExitCode != 0 || r.Stdout.Contains("__SP_WRITE_FAILED__", StringComparison.Ordinal) || r.Stdout.Contains("__SP_DECODE_FAILED__", StringComparison.Ordinal))
                     return new DeployKeyItemResult(srv.Id, srv.Name, false, false, false, string.IsNullOrWhiteSpace(r.Stderr) ? $"写入失败（退出码 {r.ExitCode}）" : r.Stderr.Trim(), Verified: false);
-                var already = r.Stdout.Contains("__SP_EXISTS__", StringComparison.Ordinal);
+                already = r.Stdout.Contains("__SP_EXISTS__", StringComparison.Ordinal);
 
                 // Always verify real SSH login using ONLY the newly deployed private key before reporting success or binding.
+                stage = "verify";
                 var stored = store.Get(srv.Id);
                 var sw = Stopwatch.StartNew();
                 try
                 {
                     await Task.Run(() => VerifySharedKeyLogin(stored, key.Id), ct);
+                    verified = true;
                     sw.Stop();
-                    store.Audit(actor, srv.Name, "key.deploy_verify", "success", $"新私钥实测登录通过：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 耗时 {sw.ElapsedMilliseconds}ms", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true);
+                    try { store.Audit(actor, srv.Name, "key.deploy_verify", "success", $"新私钥实测登录通过：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 耗时 {sw.ElapsedMilliseconds}ms", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true); }
+                    catch (Exception aex) { logger.LogWarning(aex, "Failed to write key.deploy_verify audit log for {Server}", srv.Name); }
                 }
                 catch (Exception vex)
                 {
@@ -1496,7 +1507,9 @@ public sealed class SshOperations : IDisposable
                         catch { }
                     }
                     var reason = Errors.Public(vex);
-                    store.Audit(actor, srv.Name, "key.deploy_verify", "failed", $"新私钥实测登录失败：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 原因：{reason} · 已自动回滚写入并保留原凭证", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true);
+                    logger.LogWarning("Key deploy verification failed for {Server}; error type {ErrorType} ({Code})", srv.Name, vex.GetType().Name, vex is System.Net.Sockets.SocketException se ? se.SocketErrorCode.ToString() : vex.HResult.ToString("X8"));
+                    try { store.Audit(actor, srv.Name, "key.deploy_verify", "failed", $"新私钥实测登录失败：{key.Name} ({key.Algorithm} · {key.Fingerprint}) · 原因：{reason} · 已自动回滚写入并保留原凭证", durationMs: sw.ElapsedMilliseconds, alwaysRecordDetail: true); }
+                    catch { }
                     return new DeployKeyItemResult(
                         srv.Id,
                         srv.Name,
@@ -1507,7 +1520,6 @@ public sealed class SshOperations : IDisposable
                         Verified: false);
                 }
 
-                var bound = false;
                 if (bindAfterDeploy)
                 {
                     if (stored.View.SecurityTier != "standard")
@@ -1515,6 +1527,7 @@ public sealed class SshOperations : IDisposable
                         var msgTier = (already ? "公钥已存在" : "公钥已写入 ~/.ssh/authorized_keys") + "，并已用新私钥实测登录通过（生产/核心域主机不会绑定日常域共享密钥，请改用「一键转为一机一密」）";
                         return new DeployKeyItemResult(srv.Id, srv.Name, true, already, false, msgTier, Verified: true);
                     }
+                    stage = "bind";
                     store.BindServerToSharedKey(srv.Id, key.Id);
                     bound = true;
                 }
@@ -1524,7 +1537,16 @@ public sealed class SshOperations : IDisposable
             }
             catch (Exception e)
             {
-                return new DeployKeyItemResult(srv.Id, srv.Name, false, false, false, Errors.Public(e), Verified: false);
+                var errCode = e is System.Net.Sockets.SocketException se ? se.SocketErrorCode.ToString() : e.HResult.ToString("X8");
+                logger.LogWarning(e, "Key deploy failed for {Server} at stage {Stage} (already={Already}, verified={Verified}, bound={Bound}); error type {ErrorType} ({Code})",
+                    srv.Name, stage, already, verified, bound, e.GetType().Name, errCode);
+                var pubErr = Errors.Public(e);
+                var detailMsg = stage == "bind" && verified
+                    ? $"公钥已写入且新私钥实测 SSH 登录已通过，但自动绑定服务器记录失败（{pubErr}）。请刷新列表核对当前绑定状态，或前往服务器编辑页手动绑定。"
+                    : (stage == "verify"
+                        ? $"公钥已写入，但实测验证前置步骤异常（{pubErr}）。"
+                        : pubErr);
+                return new DeployKeyItemResult(srv.Id, srv.Name, false, already, bound, detailMsg, Verified: verified);
             }
             finally { sem.Release(); }
         });

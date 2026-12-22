@@ -434,17 +434,22 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         var key = GetSharedKeySummary(sharedKeyId);
         var newCred = new Credential(null, null, null, server.Credential.ProxyUrl);
         var updated = DateTimeOffset.UtcNow.ToString("O");
-        using var c = Open();
-        ArchiveServerCredential(c, server, "bind_key", server.View.SecurityTier);
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "UPDATE servers SET auth_type='privateKey', shared_key_id=$keyId, credential=$cred, updated_at=$at WHERE id=$id";
-        cmd.Parameters.AddWithValue("$keyId", sharedKeyId);
-        cmd.Parameters.AddWithValue("$cred", EncryptCredentialForTier(newCred, $"servers.cred:{server.View.Id}", server.View.SecurityTier));
-        cmd.Parameters.AddWithValue("$at", updated);
-        cmd.Parameters.AddWithValue("$id", server.View.Id);
-        cmd.ExecuteNonQuery();
-        Audit("web", server.View.Name, "server.bind_key", "success", $"绑定密钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})（原凭证已自动归档）", alwaysRecordDetail: true);
-        ServerChanged?.Invoke(server.View.Id);
+        using (var c = Open())
+        using (var tx = c.BeginTransaction())
+        {
+            ArchiveServerCredential(c, server, "bind_key", server.View.SecurityTier, tx);
+            using var cmd = c.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE servers SET auth_type='privateKey', shared_key_id=$keyId, credential=$cred, updated_at=$at WHERE id=$id";
+            cmd.Parameters.AddWithValue("$keyId", sharedKeyId);
+            cmd.Parameters.AddWithValue("$cred", EncryptCredentialForTier(newCred, $"servers.cred:{server.View.Id}", server.View.SecurityTier));
+            cmd.Parameters.AddWithValue("$at", updated);
+            cmd.Parameters.AddWithValue("$id", server.View.Id);
+            cmd.ExecuteNonQuery();
+            tx.Commit();
+        }
+        try { Audit("web", server.View.Name, "server.bind_key", "success", $"绑定密钥：{key.Name} ({key.Algorithm} · {key.Fingerprint})（原凭证已自动归档）", alwaysRecordDetail: true); } catch { }
+        try { ServerChanged?.Invoke(server.View.Id); } catch { }
     }
 
     public void ApplyUniqueKeyRotation(string serverId, string privateKeyPem, string? passphrase, string fingerprint, bool restrictedFromIp, bool removedOldKey, string actor)

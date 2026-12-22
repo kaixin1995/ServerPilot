@@ -1669,7 +1669,9 @@ $('#key-deploy-form').onsubmit = async e => {
     $('#deploy-results').innerHTML = r.results.map(item => {
       const statusBadge = item.success
         ? `<span class="badge ok">${item.verified ? '实测登录通过' : (item.alreadyInstalled ? '已存在' : '下发成功')}</span>${item.bound ? ' <span class="badge blue">已绑定</span>' : ''}`
-        : `<span class="badge danger">${item.alreadyInstalled ? '实测失败 · 已中止' : '验证失败 · 已中止'}</span>`;
+        : (item.verified
+          ? `<span class="badge warn">实测已通过 · 绑定异常</span>`
+          : `<span class="badge danger">${item.alreadyInstalled ? '实测失败 · 已中止' : '下发/验证失败 · 已中止'}</span>`);
       return `<div class="batch-card">
       <div class="batch-card-head">
         <strong>${escapeHtml(item.serverName)}</strong>
@@ -1678,8 +1680,8 @@ $('#key-deploy-form').onsubmit = async e => {
       <div style="padding:10px 14px;font-size:12.5px;color:var(--ink-secondary)">${escapeHtml(item.message)}</div>
     </div>`;
     }).join('');
-    if (bindAfterDeploy && r.succeeded > 0) await Promise.all([loadServers(), loadSharedKeys()]);
-    toast(r.failed > 0 ? `完成：验证通过 ${r.succeeded} / ${r.total}，失败 ${r.failed} 台已保留原凭证` : `公钥下发并实测登录通过：${r.succeeded} / ${r.total}`);
+    if (bindAfterDeploy && r.results.some(x => x.bound || x.success)) await Promise.all([loadServers(), loadSharedKeys()]);
+    toast(r.failed > 0 ? `完成：通过 ${r.succeeded} / ${r.total}，异常 ${r.failed} 台请查看下方详情` : `公钥下发并实测登录通过：${r.succeeded} / ${r.total}`);
   } catch (err) {
     $('#deploy-results').innerHTML = `<p class="error">${escapeHtml(err.message)}</p>`;
   } finally { b.disabled = false; }
