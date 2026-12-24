@@ -62,6 +62,7 @@ public sealed class SshOperations : IDisposable
     private readonly PanelSecurityService security;
     private readonly NotificationService notifications;
     private readonly CommandApprovalService approvals;
+    private readonly PushApprovalService pushApprovals;
     private readonly StagingDownloadTokenService downloadTokens;
     private readonly ILogger<SshOperations> logger;
 
@@ -79,7 +80,7 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, PushApprovalService pushApprovals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
@@ -88,6 +89,7 @@ public sealed class SshOperations : IDisposable
         this.security = security;
         this.notifications = notifications;
         this.approvals = approvals;
+        this.pushApprovals = pushApprovals;
         this.downloadTokens = downloadTokens;
         this.logger = logger;
         ReloadSnapshotsFromStore();
@@ -804,8 +806,19 @@ public sealed class SshOperations : IDisposable
                 return;
             }
 
-            notifications.Fire("guard", $"AI 高危命令等待审批（{serverLabel}）",
-                $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n含义：{analysis.Summary}\n影响：{analysis.Impact}\n命中规则：{match.Rule}\n原命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。", highPriority: true);
+            var (pendingId, _, _) = approvals.CreateOrAttachPending(
+                actor, clientName, clientIp, serverLabel, match.Level, match.Rule, match.Reason, analysis.Summary, analysis.Impact, command);
+
+            if (pushApprovals.GetCapability().Enabled)
+            {
+                pushApprovals.TryFireForCommandApproval(
+                    pendingId, serverLabel, actor, clientName, clientIp, match.Rule, analysis.Summary, analysis.Impact, command, ambient?.BaseUrl);
+            }
+            else
+            {
+                notifications.Fire("guard", $"AI 高危命令等待审批（{serverLabel}）",
+                    $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n含义：{analysis.Summary}\n影响：{analysis.Impact}\n命中规则：{match.Rule}\n原命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。", highPriority: true);
+            }
 
             var (outcome, approvalId) = await approvals.WaitForApprovalAsync(
                 actor, clientName, clientIp, serverLabel, match.Level, match.Rule, match.Reason, analysis.Summary, analysis.Impact, command, ct);
@@ -1668,6 +1681,55 @@ public sealed class SshOperations : IDisposable
         {
             gate.Release();
         }
+    }
+
+    public async Task<BatchRotateUniqueKeyResult> BatchRotateServersToUniqueKeyAsync(BatchRotateUniqueKeyInput input, string actor, CancellationToken ct)
+    {
+        var allServers = store.List();
+        var targets = input.ServerIds is { Count: > 0 }
+            ? allServers.Where(s => input.ServerIds.Contains(s.Id, StringComparer.OrdinalIgnoreCase)).ToList()
+            : allServers.Where(s => !s.Disabled && !s.IsCanary && !s.TierLocked && !string.IsNullOrEmpty(s.SharedKeyId)).ToList();
+
+        if (targets.Count == 0)
+            throw new ArgumentException("没有可转换的在线共享密钥主机。");
+
+        var results = new List<BatchRotateUniqueKeyItemResult>(targets.Count);
+        var okCount = 0;
+        var failCount = 0;
+
+        foreach (var srv in targets)
+        {
+            if (srv.Disabled || srv.IsCanary)
+            {
+                failCount++;
+                results.Add(new(false, srv.Id, srv.Name, "", "已跳过（主机处于禁用或诱饵状态）"));
+                continue;
+            }
+            if (srv.TierLocked)
+            {
+                failCount++;
+                results.Add(new(false, srv.Id, srv.Name, "", "已跳过（所属安全域处于锁定状态）"));
+                continue;
+            }
+            try
+            {
+                var single = new RotateUniqueKeyInput(
+                    Passphrase: null,
+                    AutoGeneratePassphrase: input.AutoGeneratePassphrase,
+                    RestrictFromIp: input.RestrictFromIp,
+                    DisableForwarding: input.DisableForwarding,
+                    RemovePreviousKey: input.RemovePreviousKey);
+                var r = await RotateServerToUniqueKeyAsync(srv.Id, single, actor, ct);
+                okCount++;
+                results.Add(new(true, srv.Id, srv.Name, r.Fingerprint, r.Message));
+            }
+            catch (Exception ex)
+            {
+                failCount++;
+                results.Add(new(false, srv.Id, srv.Name, "", Errors.Public(ex)));
+            }
+        }
+        return new BatchRotateUniqueKeyResult(okCount, failCount, results);
     }
 
     // --- Ephemeral One-Time Direct Connection Leases (Burn-after-connect) ---

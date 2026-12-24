@@ -504,7 +504,54 @@ public sealed class MfaSecurityService
     {
         if (!IsEnabled) return;
         if (!ConsumeStepUpToken(stepUpToken, ip))
-            throw new MfaStepUpRequiredException($"执行「{actionLabel}」需要完成 Passkey 指纹或 TOTP 二次确认。");
+            throw new MfaStepUpRequiredException($"执行「{actionLabel}」需要完成推送一键批准、Passkey 指纹或 6 位动态码确认。");
+    }
+
+    // --- Trusted Device Token (HMAC-SHA256 bound to .mfa-key + sessionEpoch + User-Agent) ---
+    public const string TrustedDeviceCookieName = "ServerPilot.TrustedDevice";
+
+    public string IssueTrustedDeviceToken(string sessionEpoch, string userAgent, int days)
+    {
+        var effDays = Math.Clamp(days, 1, 30);
+        var expUnix = DateTimeOffset.UtcNow.AddDays(effDays).ToUnixTimeSeconds();
+        var uaHash = ComputeUaHash(userAgent);
+        var payload = $"v1.{expUnix}.{uaHash}";
+        var mac = ComputeTrustedDeviceMac(sessionEpoch, payload);
+        return $"{payload}.{mac}";
+    }
+
+    public bool VerifyTrustedDeviceToken(string? token, string sessionEpoch, string userAgent)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return false;
+        var parts = token.Trim().Split('.');
+        if (parts.Length != 4 || parts[0] != "v1") return false;
+        if (!long.TryParse(parts[1], out var expUnix)) return false;
+        if (DateTimeOffset.FromUnixTimeSeconds(expUnix) <= DateTimeOffset.UtcNow) return false;
+        var expectedUaHash = ComputeUaHash(userAgent);
+        if (!Secrets.Equal(parts[2], expectedUaHash)) return false;
+        var payload = $"{parts[0]}.{parts[1]}.{parts[2]}";
+        var expectedMac = ComputeTrustedDeviceMac(sessionEpoch, payload);
+        return Secrets.Equal(parts[3], expectedMac);
+    }
+
+    private string ComputeTrustedDeviceMac(string sessionEpoch, string payload)
+    {
+        var subkey = HMACSHA256.HashData(_mfaLocalKey, Encoding.UTF8.GetBytes($"ServerPilot-trusted-device:{sessionEpoch}"));
+        try
+        {
+            var mac = HMACSHA256.HashData(subkey, Encoding.UTF8.GetBytes(payload));
+            return WebEncoders.Base64UrlEncode(mac);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(subkey);
+        }
+    }
+
+    private static string ComputeUaHash(string userAgent)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes((userAgent ?? "").Trim()));
+        return Convert.ToHexString(hash.AsSpan(0, 8)).ToLowerInvariant();
     }
 
     // --- Private Crypto Helpers ---

@@ -394,6 +394,19 @@ public sealed class TierVaultManager : IDisposable
                 data.AsSpan(NonceBytes, TagBytes),
                 plain,
                 boundAad);
+
+            // Sliding idle renewal: when actively used with <20m left, extend so active sessions are never abruptly cut off
+            if (st.ExpiresAt is DateTimeOffset exp && st.Meta is not null)
+            {
+                var now = DateTimeOffset.UtcNow;
+                var remain = exp - now;
+                if (remain > TimeSpan.Zero && remain < TimeSpan.FromMinutes(20))
+                {
+                    var slideMinutes = Math.Clamp(st.Meta.DefaultTtlMinutes, 20, 60);
+                    var nextExp = now.AddMinutes(slideMinutes);
+                    if (nextExp > exp) st.ExpiresAt = nextExp;
+                }
+            }
             return plain;
         }
     }

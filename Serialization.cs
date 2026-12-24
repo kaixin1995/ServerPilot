@@ -11,8 +11,8 @@ public sealed record LoginInput(string? Password);
 public sealed record PasswordSetupInput(string? NewPassword, string? ConfirmPassword);
 public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPassword, string? ConfirmPassword);
 public sealed record OkResponse(bool Ok);
-public sealed record LoginResponse(bool Ok, bool MfaRequired = false, string? MfaToken = null, bool TotpEnabled = false, bool PasskeyEnabled = false);
-public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0);
+public sealed record LoginResponse(bool Ok, bool MfaRequired = false, string? MfaToken = null, bool TotpEnabled = false, bool PasskeyEnabled = false, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool TrustedDeviceUsed = false);
+public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool DeviceTrusted = false, int TrustedDeviceDays = 7);
 public sealed record PasswordChangedResponse(bool Changed);
 public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null, bool VaultSealed = false, string? LockedTier = null, bool MfaRequired = false);
 
@@ -239,7 +239,10 @@ public sealed record SystemSettingsView(
     int StagingRetentionHours = 24,
     bool AnomalyAutoSealTiers = true,
     int AnomalyThresholdPerMin = 15,
-    bool CanaryAutoSealTiers = true);
+    bool CanaryAutoSealTiers = true,
+    string PushApproveChannel = "auto",
+    string PushApproveBaseUrl = "",
+    int TrustedDeviceDays = 7);
 public sealed record SystemSettingsInput(
     bool AuditRecordDetails,
     bool AllowAdminPasswordForMcp,
@@ -251,7 +254,10 @@ public sealed record SystemSettingsInput(
     int? StagingRetentionHours = null,
     bool? AnomalyAutoSealTiers = null,
     int? AnomalyThresholdPerMin = null,
-    bool? CanaryAutoSealTiers = null);
+    bool? CanaryAutoSealTiers = null,
+    string? PushApproveChannel = null,
+    string? PushApproveBaseUrl = null,
+    int? TrustedDeviceDays = null);
 public sealed record NotificationConfigInput(
     bool Enabled,
     string? Channel,
@@ -343,7 +349,21 @@ public sealed record DingTalkTextContent(string Content);
 public sealed record WeComWebhookPayload(string Msgtype, WeComTextContent Text);
 public sealed record WeComTextContent(string Content);
 public sealed record TelegramSendPayload(string ChatId, string Text);
+public sealed record TelegramInlineButton(string Text, string CallbackData);
+public sealed record TelegramInlineKeyboardMarkup(List<List<TelegramInlineButton>> InlineKeyboard);
+public sealed record TelegramInlineMessagePayload(string ChatId, string Text, TelegramInlineKeyboardMarkup ReplyMarkup);
+public sealed record TelegramAnswerCallbackPayload(string CallbackQueryId, string Text);
+public sealed record TelegramEditMessagePayload(string ChatId, long MessageId, string Text);
 public sealed record GotifyPayload(string Title, string Message, int Priority);
+
+// --- Push Approve (Telegram Inline Buttons / Gotify Clickable Link) ---
+public sealed record PushApproveCapabilityView(bool Enabled, string PreferredChannel, List<string> ActiveChannels, bool TelegramConfigured, bool GotifyConfigured, string BaseUrl);
+public sealed record PushApproveStartInput(string? Purpose = null, string? ActionTitle = null, string? ActionDetail = null, string? MfaToken = null, string? Channel = null);
+public sealed record PushApproveStartResult(string TicketId, List<string> SentChannels, int ExpiresInSeconds, string ExpiresAt);
+public sealed record PushApproveStatusView(string TicketId, string Status, List<string> SentChannels, string DecidedBy, string? StepUpToken, int RemainingSeconds);
+public sealed record PushApproveDecideInput(string? Token, bool Approve);
+public sealed record PushApproveDecideResult(bool Ok, string Status, string Message);
+public sealed record PushApproveCompleteLoginInput(string? MfaToken, string? TicketId, bool TrustDevice = false);
 
 // --- Internal Storage Records ---
 internal sealed record PasswordFile(string Salt, string Hash, int Iterations = 150_000);
@@ -358,7 +378,7 @@ public sealed record VaultRekeyResult(int UpgradedOrRekeyedRows, VaultStatusView
 public sealed record VaultDisableSealInput(string? MasterPassphrase);
 
 // --- Zero-Trust Multi-Tier Vault, MFA (TOTP + WebAuthn Passkey) & Per-Server Unique Key ---
-public sealed record MfaLoginVerifyInput(string? MfaToken, string? Code);
+public sealed record MfaLoginVerifyInput(string? MfaToken, string? Code, bool TrustDevice = false);
 internal sealed record StoredPasskeyCredential(string Id, string Name, string CredentialIdB64Url, string PublicKeySpkiB64, int Algorithm, uint SignCount, string CreatedAt, string? LastUsedAt);
 internal sealed record MfaConfigFile(int Version, bool TotpEnabled, string? TotpSecretEnc, string? TotpEnabledAt, List<string> RecoveryCodeHashes, List<StoredPasskeyCredential> Passkeys);
 public sealed record PasskeyView(string Id, string Name, int Algorithm, string CreatedAt, string? LastUsedAt);
@@ -370,7 +390,7 @@ public sealed record MfaDisableInput(string? AdminPassword, string? Code);
 public sealed record WebAuthnBeginResult(string ChallengeId, string Challenge, string RpId, string RpName, List<string> AllowCredentialIds);
 public sealed record WebAuthnLoginOptionsInput(string? MfaToken);
 public sealed record WebAuthnRegisterFinishInput(string? ChallengeId, string? Name, string? ClientDataJson, string? AttestationObject, string? AdminPassword);
-public sealed record WebAuthnAssertFinishInput(string? ChallengeId, string? CredentialId, string? ClientDataJson, string? AuthenticatorData, string? Signature, string? MfaToken = null);
+public sealed record WebAuthnAssertFinishInput(string? ChallengeId, string? CredentialId, string? ClientDataJson, string? AuthenticatorData, string? Signature, string? MfaToken = null, bool TrustDevice = false);
 public sealed record MfaStepUpInput(string? Code);
 public sealed record MfaStepUpResult(string StepUpToken, int ExpiresInSeconds);
 
@@ -386,6 +406,9 @@ public sealed record ZeroTrustPostureView(int Score, string Level, VaultStatusVi
 
 public sealed record RotateUniqueKeyInput(string? Passphrase = null, bool AutoGeneratePassphrase = false, string? RestrictFromIp = null, bool DisableForwarding = false, bool RemovePreviousKey = false, string? StepUpToken = null);
 public sealed record RotateUniqueKeyResult(bool Success, string ServerId, string ServerName, string Fingerprint, bool HasPassphrase, bool RestrictedFromIp, bool RemovedPreviousKey, string Message);
+public sealed record BatchRotateUniqueKeyInput(List<string>? ServerIds, bool AutoGeneratePassphrase = true, string? RestrictFromIp = null, bool DisableForwarding = true, bool RemovePreviousKey = false, string? StepUpToken = null);
+public sealed record BatchRotateUniqueKeyItemResult(bool Success, string ServerId, string ServerName, string Fingerprint, string Message);
+public sealed record BatchRotateUniqueKeyResult(int Succeeded, int Failed, List<BatchRotateUniqueKeyItemResult> Results);
 
 public sealed record BackupKeyHistoryRecord(string Id, string OriginalKeyId, string Name, string Algorithm, string Fingerprint, string PublicKey, bool HasPassphrase, string Notes, Credential Credential, string Reason, string ArchivedAt);
 public sealed record KeyVaultBackupBundle(int Version, string ExportedAt, List<BackupSharedKeyRecord> Keys, List<BackupKeyHistoryRecord> History);
@@ -577,11 +600,26 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(ZeroTrustPostureView))]
 [JsonSerializable(typeof(RotateUniqueKeyInput))]
 [JsonSerializable(typeof(RotateUniqueKeyResult))]
+[JsonSerializable(typeof(BatchRotateUniqueKeyInput))]
+[JsonSerializable(typeof(BatchRotateUniqueKeyItemResult))]
+[JsonSerializable(typeof(BatchRotateUniqueKeyResult))]
+[JsonSerializable(typeof(PushApproveCapabilityView))]
+[JsonSerializable(typeof(PushApproveStartInput))]
+[JsonSerializable(typeof(PushApproveStartResult))]
+[JsonSerializable(typeof(PushApproveStatusView))]
+[JsonSerializable(typeof(PushApproveDecideInput))]
+[JsonSerializable(typeof(PushApproveDecideResult))]
+[JsonSerializable(typeof(PushApproveCompleteLoginInput))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(FeishuWebhookPayload))]
 [JsonSerializable(typeof(TelegramSendPayload))]
+[JsonSerializable(typeof(TelegramInlineButton))]
+[JsonSerializable(typeof(TelegramInlineKeyboardMarkup))]
+[JsonSerializable(typeof(TelegramInlineMessagePayload))]
+[JsonSerializable(typeof(TelegramAnswerCallbackPayload))]
+[JsonSerializable(typeof(TelegramEditMessagePayload))]
 internal sealed partial class SnakeCaseJsonContext : JsonSerializerContext;
 
 public sealed class AesGcmTicketDataFormat : ISecureDataFormat<AuthenticationTicket>

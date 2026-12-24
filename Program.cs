@@ -65,6 +65,7 @@ builder.Services.AddSingleton<AdminPasswordStore>();
 builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddSingleton<CommandApprovalService>();
+builder.Services.AddSingleton<PushApprovalService>();
 builder.Services.AddSingleton<PanelSecurityService>();
 builder.Services.AddHostedService<AuditCleanupService>();
 builder.Services.AddSingleton<StagingDownloadTokenService>();
@@ -296,6 +297,7 @@ app.Use(async (ctx, next) =>
             || ctx.Request.Path.Equals("/api/login", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/login/mfa", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.StartsWithSegments("/api/mfa/webauthn/login", StringComparison.OrdinalIgnoreCase)
+            || ctx.Request.Path.StartsWithSegments("/api/push-approve", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/logout", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/setup", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/vault/status", StringComparison.OrdinalIgnoreCase)
@@ -339,7 +341,7 @@ app.MapPost("/api/setup", async Task<IResult> (PasswordSetupInput input, AdminPa
     return TypedResults.Ok(new OkResponse(true));
 }).RequireRateLimiting("login");
 
-app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, MfaSecurityService mfa, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, MfaSecurityService mfa, PushApprovalService pushApprove, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
 {
     if (!passwords.IsConfigured) return TypedResults.BadRequest(new ErrorResponse("尚未设置管理员密码，请先完成首次设置。"));
     var ip = ClientIp(ctx);
@@ -375,8 +377,26 @@ app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordSt
 
     if (mfa.IsEnabled)
     {
+        var trustedDays = store.GetTrustedDeviceDays();
+        var trustedCookie = ctx.Request.Cookies[MfaSecurityService.TrustedDeviceCookieName];
+        if (trustedDays > 0
+            && store.IsKnownLoginIp(ip)
+            && mfa.VerifyTrustedDeviceToken(trustedCookie, store.GetSessionEpoch(), ua))
+        {
+            await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, "密码 + 信任设备免 MFA");
+            return TypedResults.Ok(new LoginResponse(true, TrustedDeviceUsed: true));
+        }
+
         var mfaToken = mfa.CreatePendingLogin(ip, version);
-        return TypedResults.Ok(new LoginResponse(false, MfaRequired: true, MfaToken: mfaToken, TotpEnabled: mfa.IsTotpEnabled, PasskeyEnabled: mfa.PasskeyCount > 0));
+        var pushCap = pushApprove.GetCapability();
+        return TypedResults.Ok(new LoginResponse(
+            false,
+            MfaRequired: true,
+            MfaToken: mfaToken,
+            TotpEnabled: mfa.IsTotpEnabled,
+            PasskeyEnabled: mfa.PasskeyCount > 0,
+            PushApproveEnabled: pushCap.Enabled,
+            PushApproveChannels: pushCap.ActiveChannels));
     }
 
     await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, "密码");
@@ -428,7 +448,75 @@ app.MapPost("/api/login/mfa", async Task<IResult> (MfaLoginVerifyInput input, Mf
         ? $"密码 + 应急恢复码（剩余 {mfaRes.RemainingRecoveryCodes} 个）"
         : "密码 + TOTP 动态码";
     await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, mfaMethod);
+    if (input.TrustDevice) SetTrustedDeviceCookie(ctx, mfa, store, ua);
     return TypedResults.Ok(new LoginResponse(true));
+}).RequireRateLimiting("login");
+
+// --- Push Approve (Telegram Bot Inline Buttons & Gotify Clickable Link) ---
+app.MapPost("/api/push-approve/login/start", async Task<IResult> (PushApproveStartInput input, MfaSecurityService mfa, PushApprovalService pushApprove, PanelSecurityService security, HttpContext ctx, CancellationToken ct) =>
+{
+    var ip = ClientIp(ctx);
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+    if (string.IsNullOrWhiteSpace(input.MfaToken) || mfa.PeekPendingLogin(input.MfaToken, ip) is null)
+        return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
+    return await SafeAsync(async () =>
+    {
+        var ua = ctx.Request.Headers.UserAgent.ToString();
+        var baseUrl = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+        var detail = $"来源 IP：{ip}\n浏览器：{(string.IsNullOrEmpty(ua) ? "-" : (ua.Length > 100 ? ua[..100] + "…" : ua))}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}";
+        var res = await pushApprove.StartApprovalAsync("login", "登录 ServerPilot 管理后台", detail, ip, baseUrl, boundMfaToken: input.MfaToken, channelOverride: input.Channel, ct: ct);
+        return TypedResults.Ok(res);
+    });
+}).RequireRateLimiting("login");
+
+app.MapGet("/api/push-approve/login/{id}/status", IResult (string id, string? mfaToken, PushApprovalService pushApprove, HttpContext ctx) => Safe(() =>
+    TypedResults.Ok(pushApprove.GetStatusForRequester(id, ClientIp(ctx), mfaToken))));
+
+app.MapPost("/api/push-approve/login/complete", async Task<IResult> (PushApproveCompleteLoginInput input, MfaSecurityService mfa, PushApprovalService pushApprove, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+{
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    if (string.IsNullOrWhiteSpace(input.MfaToken) || string.IsNullOrWhiteSpace(input.TicketId))
+        return TypedResults.BadRequest(new ErrorResponse("参数无效。"));
+    if (!pushApprove.TryConsumeApprovedLogin(input.TicketId, ip, input.MfaToken, out var decidedBy))
+        return TypedResults.BadRequest(new ErrorResponse("审批尚未通过或已失效。"));
+    var version = mfa.ConsumePendingLogin(input.MfaToken, ip);
+    if (version is null)
+        return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
+    await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, $"密码 + {decidedBy}");
+    if (input.TrustDevice) SetTrustedDeviceCookie(ctx, mfa, store, ua);
+    return TypedResults.Ok(new LoginResponse(true));
+}).RequireRateLimiting("login");
+
+app.MapGet("/approve/{id}", (string id, string? t, PushApprovalService pushApprove) =>
+{
+    var ticket = pushApprove.PeekForConfirmPage(id, t ?? "");
+    return TypedResults.Content(PushApprovalService.RenderConfirmPageHtml(id, t ?? "", ticket), "text/html; charset=utf-8");
+});
+
+app.MapPost("/approve/{id}", async (string id, PushApprovalService pushApprove, HttpContext ctx) =>
+{
+    var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+    var token = form["t"].ToString();
+    var decision = form["decision"].ToString();
+    var approve = string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase);
+    var (ok, _, msg) = pushApprove.DecideByToken(id, token, approve, "Gotify 一键确认");
+    var ticket = pushApprove.PeekForConfirmPage(id, token);
+    var banner = $"<div class=\"banner {(ok && approve ? "ok" : "err")}\">{System.Net.WebUtility.HtmlEncode(msg)}</div>";
+    return TypedResults.Content(PushApprovalService.RenderConfirmPageHtml(id, token, ticket, banner), "text/html; charset=utf-8");
+}).RequireRateLimiting("login").DisableAntiforgery();
+
+app.MapPost("/api/push-approve/{id}/decide", IResult (string id, PushApproveDecideInput input, PushApprovalService pushApprove) =>
+{
+    var (ok, status, msg) = pushApprove.DecideByToken(id, input.Token ?? "", input.Approve, "推送链接一键确认");
+    return ok
+        ? TypedResults.Ok(new PushApproveDecideResult(true, status, msg))
+        : TypedResults.BadRequest(new PushApproveDecideResult(false, status, msg));
 }).RequireRateLimiting("login");
 
 app.MapPost("/api/mfa/webauthn/login/options", IResult (WebAuthnLoginOptionsInput input, MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
@@ -468,11 +556,30 @@ app.MapPost("/api/mfa/webauthn/login/verify", async Task<IResult> (WebAuthnAsser
     if (version is null)
         return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
     await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, "密码 + Passkey 指纹确认");
+    if (input.TrustDevice) SetTrustedDeviceCookie(ctx, mfa, store, ua);
     return TypedResults.Ok(new LoginResponse(true));
 }).RequireRateLimiting("login");
 
-app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, MfaSecurityService mfa, HttpContext ctx) =>
-    TypedResults.Ok(new SessionResponse(ctx.User.Identity?.IsAuthenticated == true, !passwords.IsConfigured, vault.IsSealed, vault.KeyMode, vault.SealEnabled, mfa.IsEnabled, mfa.IsTotpEnabled, mfa.PasskeyCount)));
+app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, MfaSecurityService mfa, PushApprovalService pushApprove, ServerStore store, HttpContext ctx) =>
+{
+    var pushCap = pushApprove.GetCapability();
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var trustedDays = store.GetTrustedDeviceDays();
+    var deviceTrusted = trustedDays > 0 && mfa.VerifyTrustedDeviceToken(ctx.Request.Cookies[MfaSecurityService.TrustedDeviceCookieName], store.GetSessionEpoch(), ua);
+    return TypedResults.Ok(new SessionResponse(
+        ctx.User.Identity?.IsAuthenticated == true,
+        !passwords.IsConfigured,
+        vault.IsSealed,
+        vault.KeyMode,
+        vault.SealEnabled,
+        mfa.IsEnabled,
+        mfa.IsTotpEnabled,
+        mfa.PasskeyCount,
+        pushCap.Enabled,
+        pushCap.ActiveChannels,
+        deviceTrusted,
+        trustedDays));
+});
 app.MapPost("/api/logout", async (HttpContext ctx) => { await ctx.SignOutAsync(); return TypedResults.Ok(); }).RequireAuthorization();
 
 var api = app.MapGroup("/api").RequireAuthorization();
@@ -745,6 +852,23 @@ api.MapPost("/mfa/step-up/totp", (MfaStepUpInput input, MfaSecurityService mfa, 
         throw new UnauthorizedAccessException(FormatMfaFailure(mfaRes).UserMessage);
     return TypedResults.Ok(new MfaStepUpResult(mfa.IssueStepUpToken(ClientIp(ctx)), 120));
 })).RequireRateLimiting("login");
+api.MapGet("/push-approve/capability", (PushApprovalService pushApprove) => TypedResults.Ok(pushApprove.GetCapability()));
+api.MapPost("/push-approve/step-up/start", async (PushApproveStartInput input, PushApprovalService pushApprove, HttpContext ctx, CancellationToken ct) => await SafeAsync(async () =>
+{
+    var ip = ClientIp(ctx);
+    var baseUrl = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+    var title = string.IsNullOrWhiteSpace(input.ActionTitle) ? "高安全敏感操作确认" : input.ActionTitle.Trim();
+    var detail = string.IsNullOrWhiteSpace(input.ActionDetail) ? $"来源 IP：{ip}\n时间：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}" : input.ActionDetail.Trim();
+    var res = await pushApprove.StartApprovalAsync("step_up", title, detail, ip, baseUrl, channelOverride: input.Channel, ct: ct);
+    return TypedResults.Ok(res);
+})).RequireRateLimiting("login");
+api.MapGet("/push-approve/step-up/{id}/status", (string id, PushApprovalService pushApprove, HttpContext ctx) => Safe(() =>
+    TypedResults.Ok(pushApprove.GetStatusForRequester(id, ClientIp(ctx)))));
+api.MapPost("/mfa/trusted-device/revoke", (HttpContext ctx) =>
+{
+    ctx.Response.Cookies.Delete(MfaSecurityService.TrustedDeviceCookieName);
+    return TypedResults.Ok(new OkResponse(true));
+});
 api.MapPost("/mfa/step-up/webauthn/options", (MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
     TypedResults.Ok(mfa.BeginPasskeyAssertion(ctx.Request.Host.Host))));
 api.MapPost("/mfa/step-up/webauthn/verify", (WebAuthnAssertFinishInput input, MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
@@ -1025,6 +1149,12 @@ api.MapPost("/servers/{id}/rotate-unique-key", async (string id, RotateUniqueKey
         mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ClientIp(ctx), "转为一机一密");
         return TypedResults.Ok(await ssh.RotateServerToUniqueKeyAsync(id, input, "web", ct));
     }));
+api.MapPost("/servers/batch-rotate-unique-key", async (BatchRotateUniqueKeyInput input, SshOperations ssh, MfaSecurityService mfa, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () =>
+    {
+        mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ClientIp(ctx), "批量转为一机一密");
+        return TypedResults.Ok(await ssh.BatchRotateServersToUniqueKeyAsync(input, "web", ct));
+    }));
 api.MapPost("/keys/{id}/deploy", async (string id, DeployKeyInput input, SshOperations ssh, CancellationToken ct) =>
     await SafeAsync(async () => TypedResults.Ok(await ssh.DeploySharedKey(id, input.ServerIds, input.BindAfterDeploy, "web", ct, input.RestrictFromIp, input.DisableForwarding))));
 
@@ -1152,11 +1282,27 @@ foreach (var spaRoute in new[] { "/servers", "/workspace", "/keys", "/batch", "/
 
 app.Lifetime.ApplicationStopping.Register(() =>
 {
+    app.Services.GetRequiredService<PushApprovalService>().Dispose();
     app.Services.GetRequiredService<TerminalSessionManager>().Dispose();
     app.Services.GetRequiredService<TierVaultManager>().Dispose();
     app.Services.GetRequiredService<VaultKeyManager>().Dispose();
 });
 app.Run();
+
+static void SetTrustedDeviceCookie(HttpContext ctx, MfaSecurityService mfa, ServerStore store, string ua)
+{
+    var days = store.GetTrustedDeviceDays();
+    if (days <= 0) return;
+    var token = mfa.IssueTrustedDeviceToken(store.GetSessionEpoch(), ua, days);
+    ctx.Response.Cookies.Append(MfaSecurityService.TrustedDeviceCookieName, token, new CookieOptions
+    {
+        HttpOnly = true,
+        SameSite = SameSiteMode.Lax,
+        Secure = ctx.Request.IsHttps,
+        MaxAge = TimeSpan.FromDays(days),
+        IsEssential = true
+    });
+}
 
 static (string ReasonLabel, string UserMessage) FormatMfaFailure(MfaVerifyResult res) => res.Status switch
 {

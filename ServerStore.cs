@@ -45,6 +45,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
     public void Initialize()
     {
         using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
+        cmd.ExecuteNonQuery();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS servers(
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, host TEXT NOT NULL,
@@ -2478,6 +2480,13 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         return raw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
     }
 
+    public bool IsKnownLoginIp(string? ip)
+    {
+        var clean = (ip ?? "").Trim();
+        if (string.IsNullOrEmpty(clean) || clean == "unknown") return false;
+        return GetKnownLoginIps().Any(x => string.Equals(x, clean, StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>
     /// Records a successful web login IP and returns true when it is a brand-new IP (and at least one previous login IP existed).
     /// </summary>
@@ -2517,6 +2526,10 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
     public int GetAnomalyThresholdPerMin() =>
         int.TryParse(GetSetting("anomaly_threshold_per_min"), out var v) ? Math.Clamp(v, 5, 200) : 15;
     public bool GetCanaryAutoSealTiers() => GetSetting("canary_autoseal_tiers") != "0";
+    public string GetPushApproveChannel() => PushApprovalService.NormalizeChannelPref(GetSetting("push_approve_channel"));
+    public string GetPushApproveBaseUrl() => (GetSetting("push_approve_base_url") ?? "").Trim();
+    public int GetTrustedDeviceDays() =>
+        int.TryParse(GetSetting("trusted_device_days"), out var v) ? Math.Clamp(v, 0, 30) : 7;
 
     public SystemSettingsView GetSystemSettings()
     {
@@ -2532,7 +2545,10 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             GetStagingRetentionHours(),
             GetAnomalyAutoSealTiers(),
             GetAnomalyThresholdPerMin(),
-            GetCanaryAutoSealTiers());
+            GetCanaryAutoSealTiers(),
+            GetPushApproveChannel(),
+            GetPushApproveBaseUrl(),
+            GetTrustedDeviceDays());
     }
 
     public SystemSettingsView SaveSystemSettings(SystemSettingsInput input)
@@ -2558,6 +2574,21 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             SetSetting("anomaly_threshold_per_min", aThresh.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (input.CanaryAutoSealTiers is { } cAuto)
             SetSetting("canary_autoseal_tiers", cAuto ? "1" : "0");
+        if (input.PushApproveChannel is not null)
+            SetSetting("push_approve_channel", PushApprovalService.NormalizeChannelPref(input.PushApproveChannel));
+        if (input.PushApproveBaseUrl is not null)
+        {
+            var baseUrl = input.PushApproveBaseUrl.Trim().TrimEnd('/');
+            if (!string.IsNullOrEmpty(baseUrl) && (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var bu) || bu.Scheme is not ("http" or "https")))
+                throw new ArgumentException("推送审批面板访问地址必须以 http:// 或 https:// 开头。");
+            SetSetting("push_approve_base_url", baseUrl);
+        }
+        if (input.TrustedDeviceDays is { } tdDays)
+        {
+            if (tdDays is < 0 or > 30)
+                throw new ArgumentException("信任设备免动态码天数应在 0–30 天之间（0 表示关闭）。");
+            SetSetting("trusted_device_days", tdDays.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
         if (input.StagingRetentionHours is { } validRetention)
             SetSetting("staging_retention_hours", validRetention.ToString(System.Globalization.CultureInfo.InvariantCulture));
         if (input.CommandGuardCustomRules is not null)
@@ -2579,7 +2610,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
                     throw new ArgumentException("Webhook 地址必须以 http:// 或 https:// 开头。");
             }
             var tgToken = string.IsNullOrWhiteSpace(input.Notifications.TelegramBotToken) ? prev.TelegramBotToken : input.Notifications.TelegramBotToken.Trim();
-            var tgChatId = (input.Notifications.TelegramChatId ?? "").Trim();
+            var tgChatId = input.Notifications.TelegramChatId is null ? prev.TelegramChatId : input.Notifications.TelegramChatId.Trim();
             var gotifyUrl = input.Notifications.GotifyUrl is null ? (prev.GotifyUrl ?? "") : input.Notifications.GotifyUrl.Trim().TrimEnd('/');
             if (!string.IsNullOrEmpty(gotifyUrl))
             {
@@ -3093,22 +3124,32 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             updated += upd.ExecuteNonQuery();
         }
 
-        // 5. server_snapshots — skip isolated Tier 1/2 rows
-        foreach (var (sid, payloadRaw, _) in ReadRows(c, tx, "SELECT server_id, payload FROM server_snapshots", twoCols: false))
+        // 5. server_snapshots — skip isolated Tier 1/2 rows; self-heal if cache table B-tree was corrupted
+        try
         {
-            if (string.IsNullOrEmpty(payloadRaw) || TierVaultManager.TryGetCipherTier(payloadRaw) is not null) continue;
-            var plain = payloadRaw.StartsWith("v2:", StringComparison.Ordinal)
-                ? VaultKeyManager.DecryptAnyWithKey(readKey, payloadRaw, Encoding.UTF8.GetBytes($"server_snapshots:{sid}"))
-                : Encoding.UTF8.GetBytes(payloadRaw);
-            string nextPayload;
-            try { nextPayload = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"server_snapshots:{sid}")); }
-            finally { CryptographicOperations.ZeroMemory(plain); }
-            using var upd = c.CreateCommand();
-            upd.Transaction = tx;
-            upd.CommandText = "UPDATE server_snapshots SET payload=$p WHERE server_id=$id";
-            upd.Parameters.AddWithValue("$p", nextPayload);
-            upd.Parameters.AddWithValue("$id", sid);
-            updated += upd.ExecuteNonQuery();
+            foreach (var (sid, payloadRaw, _) in ReadRows(c, tx, "SELECT server_id, payload FROM server_snapshots", twoCols: false))
+            {
+                if (string.IsNullOrEmpty(payloadRaw) || TierVaultManager.TryGetCipherTier(payloadRaw) is not null) continue;
+                var plain = payloadRaw.StartsWith("v2:", StringComparison.Ordinal)
+                    ? VaultKeyManager.DecryptAnyWithKey(readKey, payloadRaw, Encoding.UTF8.GetBytes($"server_snapshots:{sid}"))
+                    : Encoding.UTF8.GetBytes(payloadRaw);
+                string nextPayload;
+                try { nextPayload = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"server_snapshots:{sid}")); }
+                finally { CryptographicOperations.ZeroMemory(plain); }
+                using var upd = c.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE server_snapshots SET payload=$p WHERE server_id=$id";
+                upd.Parameters.AddWithValue("$p", nextPayload);
+                upd.Parameters.AddWithValue("$id", sid);
+                updated += upd.ExecuteNonQuery();
+            }
+        }
+        catch (SqliteException)
+        {
+            using var heal = c.CreateCommand();
+            heal.Transaction = tx;
+            heal.CommandText = "DROP TABLE IF EXISTS server_snapshots; CREATE TABLE server_snapshots(server_id TEXT PRIMARY KEY, payload TEXT NOT NULL, checked_at TEXT NOT NULL);";
+            heal.ExecuteNonQuery();
         }
 
         // 6. settings:notification_config_enc
@@ -3135,6 +3176,13 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
 
         persistBeforeCommit?.Invoke();
         tx.Commit();
+        try
+        {
+            using var ckpt = c.CreateCommand();
+            ckpt.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            ckpt.ExecuteNonQuery();
+        }
+        catch { /* Best-effort WAL flush so secure_delete takes effect immediately on main DB file */ }
         return updated;
     }
 

@@ -494,10 +494,18 @@ $('#login-form').addEventListener('submit', async e => {
       $('#login-form').classList.add('hidden');
       $('#login-mfa-box')?.classList.remove('hidden');
       $('#login-mfa-error').textContent = '';
+      if ($('#login-push-status')) { $('#login-push-status').textContent = ''; $('#login-push-status').classList.add('hidden'); }
+      const canPush = !!res.pushApproveEnabled;
+      $('#login-push-wrap')?.classList.toggle('hidden', !canPush);
+      if (canPush && $('#login-push-btn')) {
+        const chNames = (res.pushApproveChannels || []).map(c => c === 'telegram' ? 'Telegram' : 'Gotify').join(' + ');
+        $('#login-push-btn').textContent = `📲 一键推送审批登录（${chNames || 'Telegram / Gotify'}）`;
+        $('#login-push-btn').disabled = false;
+      }
       const canPasskey = !!(res.passkeyEnabled && window.isSecureContext && navigator.credentials?.get);
       $('#login-passkey-btn')?.classList.toggle('hidden', !canPasskey);
       $('#login-mfa-form')?.classList.toggle('hidden', !res.totpEnabled);
-      if (res.passkeyEnabled && !window.isSecureContext) {
+      if (res.passkeyEnabled && !window.isSecureContext && !canPush) {
         $('#login-mfa-error').textContent = '当前为非 HTTPS 页面，浏览器已禁用 Passkey 指纹确认；请使用 6 位动态验证码或切换至 HTTPS/localhost。';
       }
       if (res.totpEnabled) setTimeout(() => $('#login-mfa-code')?.focus(), 40);
@@ -512,11 +520,66 @@ $('#login-form').addEventListener('submit', async e => {
   } finally { b.disabled = false; }
 });
 
+let loginPushPollAbort = null;
+function stopLoginPushPoll() {
+  if (loginPushPollAbort) { loginPushPollAbort.aborted = true; loginPushPollAbort = null; }
+}
+
 $('#login-mfa-back')?.addEventListener('click', () => {
+  stopLoginPushPoll();
   pendingLoginMfaToken = '';
   $('#login-mfa-box')?.classList.add('hidden');
   $('#login-form').classList.remove('hidden');
   $('#login-mfa-error').textContent = '';
+});
+
+$('#login-push-btn')?.addEventListener('click', async e => {
+  const b = e.currentTarget;
+  const stEl = $('#login-push-status');
+  $('#login-mfa-error').textContent = '';
+  stopLoginPushPoll();
+  b.disabled = true;
+  try {
+    const start = await api('/api/push-approve/login/start', { method: 'POST', body: { mfaToken: pendingLoginMfaToken } });
+    const chNames = (start.sentChannels || []).map(c => c === 'telegram' ? 'Telegram' : 'Gotify').join(' / ');
+    if (stEl) {
+      stEl.textContent = `已发送至 ${chNames}，请在手机或 Gotify 弹窗中点击批准（剩余 ${start.expiresInSeconds}s）…`;
+      stEl.classList.remove('hidden');
+    }
+    const token = { aborted: false };
+    loginPushPollAbort = token;
+    while (!token.aborted) {
+      await new Promise(r => setTimeout(r, 1200));
+      if (token.aborted) return;
+      const st = await api(`/api/push-approve/login/${encodeURIComponent(start.ticketId)}/status?mfaToken=${encodeURIComponent(pendingLoginMfaToken)}`);
+      if (st.status === 'approved') {
+        await api('/api/push-approve/login/complete', {
+          method: 'POST',
+          body: { mfaToken: pendingLoginMfaToken, ticketId: start.ticketId, trustDevice: !!$('#login-trust-device')?.checked }
+        });
+        stopLoginPushPoll();
+        pendingLoginMfaToken = '';
+        const session = await api('/api/session');
+        if (session?.vaultSealed) showVaultLock();
+        else await showApp();
+        return;
+      }
+      if (st.status === 'rejected') {
+        $('#login-mfa-error').textContent = '本次登录审批已被拒绝。';
+        break;
+      }
+      if (st.status === 'expired' || st.remainingSeconds <= 0) {
+        $('#login-mfa-error').textContent = '推送审批已超时，请重新点击发起或改用 6 位动态码。';
+        break;
+      }
+      if (stEl) stEl.textContent = `已发送至 ${chNames}，等待您点击批准（剩余 ${st.remainingSeconds}s）…`;
+    }
+  } catch (err) {
+    $('#login-mfa-error').textContent = err.message;
+  } finally {
+    if (stEl && $('#login-mfa-error').textContent) stEl.classList.add('hidden');
+    b.disabled = false;
+  }
 });
 
 $('#login-mfa-form')?.addEventListener('submit', async e => {
@@ -525,7 +588,11 @@ $('#login-mfa-form')?.addEventListener('submit', async e => {
   if (b) b.disabled = true;
   $('#login-mfa-error').textContent = '';
   try {
-    await api('/api/login/mfa', { method: 'POST', body: { mfaToken: pendingLoginMfaToken, code: $('#login-mfa-code')?.value || '' } });
+    await api('/api/login/mfa', {
+      method: 'POST',
+      body: { mfaToken: pendingLoginMfaToken, code: $('#login-mfa-code')?.value || '', trustDevice: !!$('#login-trust-device')?.checked }
+    });
+    stopLoginPushPoll();
     pendingLoginMfaToken = '';
     const session = await api('/api/session');
     if (session?.vaultSealed) showVaultLock();
@@ -542,7 +609,8 @@ $('#login-passkey-btn')?.addEventListener('click', async e => {
   try {
     const opts = await api('/api/mfa/webauthn/login/options', { method: 'POST', body: { mfaToken: pendingLoginMfaToken } });
     const cred = await performWebAuthnGet(opts);
-    await api('/api/mfa/webauthn/login/verify', { method: 'POST', body: { ...cred, mfaToken: pendingLoginMfaToken } });
+    await api('/api/mfa/webauthn/login/verify', { method: 'POST', body: { ...cred, mfaToken: pendingLoginMfaToken, trustDevice: !!$('#login-trust-device')?.checked } });
+    stopLoginPushPoll();
     pendingLoginMfaToken = '';
     const session = await api('/api/session');
     if (session?.vaultSealed) showVaultLock();
@@ -3612,7 +3680,25 @@ async function loadSettings() {
     if ($('#set-anomaly-autoseal')) $('#set-anomaly-autoseal').checked = s.anomalyAutoSealTiers ?? true;
     if ($('#set-anomaly-threshold')) $('#set-anomaly-threshold').value = s.anomalyThresholdPerMin ?? 15;
     if ($('#set-canary-autoseal')) $('#set-canary-autoseal').checked = s.canaryAutoSealTiers ?? true;
+    if ($('#set-push-approve-channel')) $('#set-push-approve-channel').value = s.pushApproveChannel || 'auto';
+    if ($('#set-push-approve-baseurl')) $('#set-push-approve-baseurl').value = s.pushApproveBaseUrl || '';
+    if ($('#set-trusted-device-days')) $('#set-trusted-device-days').value = s.trustedDeviceDays ?? 7;
     const n = s.notifications;
+    const capBadges = $('#push-cap-badges');
+    if (capBadges) {
+      capBadges.innerHTML = `
+        <span class="badge ${n.hasTelegramToken && n.telegramChatId ? 'ok' : ''}">Telegram ${n.hasTelegramToken && n.telegramChatId ? '已配置' : '未配置'}</span>
+        <span class="badge ${n.gotifyUrl && n.hasGotifyToken ? 'ok' : ''}">Gotify ${n.gotifyUrl && n.hasGotifyToken ? '已配置' : '未配置'}</span>`;
+    }
+    try {
+      const sess = await api('/api/session');
+      const tdBadge = $('#trusted-device-status-badge');
+      if (tdBadge) {
+        tdBadge.className = `badge ${sess?.deviceTrusted ? 'ok' : ''}`;
+        tdBadge.textContent = sess?.deviceTrusted ? `当前浏览器已信任（最长 ${sess.trustedDeviceDays} 天）` : '当前浏览器未信任（下次登录需二次验证）';
+      }
+      $('#revoke-trusted-device-btn')?.classList.toggle('hidden', !sess?.deviceTrusted);
+    } catch {}
     $('#set-notify-enabled').checked = n.enabled;
     const notifyPill = $('#stab-badge-notify');
     if (notifyPill) {
@@ -4023,26 +4109,79 @@ async function requestStepUpTokenIfNeeded(actionLabel = '执行高安全操作')
     try { mfa = await api('/api/mfa/status'); } catch { mfa = null; }
   }
   if (!mfa || !mfa.mfaEnabled) return null;
+  let pushCap = null;
+  try { pushCap = await api('/api/push-approve/capability'); } catch { pushCap = null; }
   return new Promise((resolve, reject) => {
     const dlg = $('#mfa-stepup-dialog');
     if (!dlg) return reject(new Error('缺少 MFA 确认弹窗'));
-    $('#mfa-stepup-desc').textContent = `「${actionLabel}」需要完成 Passkey 指纹或 TOTP 动态码确认。`;
+    $('#mfa-stepup-desc').textContent = `「${actionLabel}」需要完成二次确认。`;
     $('#mfa-stepup-error').textContent = '';
+    const pushStEl = $('#mfa-stepup-push-status');
+    if (pushStEl) { pushStEl.textContent = ''; pushStEl.classList.add('hidden'); }
+    const canPush = !!pushCap?.enabled;
+    $('#mfa-stepup-push-wrap')?.classList.toggle('hidden', !canPush);
+    const pushBtn = $('#mfa-stepup-push-btn');
+    if (canPush && pushBtn) {
+      const chNames = (pushCap.activeChannels || []).map(c => c === 'telegram' ? 'Telegram' : 'Gotify').join(' + ');
+      pushBtn.textContent = `📲 一键推送审批（${chNames || 'Telegram / Gotify'}）`;
+      pushBtn.disabled = false;
+    }
     const canPasskey = !!(mfa.passkeys?.length > 0 && window.isSecureContext && navigator.credentials?.get);
     $('#mfa-stepup-passkey-btn')?.classList.toggle('hidden', !canPasskey);
     $('#mfa-stepup-totp-form')?.classList.toggle('hidden', !mfa.totpEnabled);
     if ($('#mfa-stepup-code')) $('#mfa-stepup-code').value = '';
 
     let settled = false;
+    const pollState = { aborted: false };
     const finish = (ok, val) => {
       if (settled) return;
       settled = true;
+      pollState.aborted = true;
       dlg.close();
       if (ok) resolve(val); else reject(val);
     };
     const cancelBtn = $('#mfa-stepup-cancel-x');
     if (cancelBtn) cancelBtn.onclick = () => finish(false, new Error('已取消二次确认'));
     dlg.oncancel = () => finish(false, new Error('已取消二次确认'));
+
+    if (pushBtn) pushBtn.onclick = async () => {
+      pushBtn.disabled = true;
+      $('#mfa-stepup-error').textContent = '';
+      try {
+        const start = await api('/api/push-approve/step-up/start', {
+          method: 'POST',
+          body: { actionTitle: actionLabel }
+        });
+        const chNames = (start.sentChannels || []).map(c => c === 'telegram' ? 'Telegram' : 'Gotify').join(' / ');
+        if (pushStEl) {
+          pushStEl.textContent = `已推送至 ${chNames}，请点击批准（剩余 ${start.expiresInSeconds}s）…`;
+          pushStEl.classList.remove('hidden');
+        }
+        while (!pollState.aborted && !settled) {
+          await new Promise(r => setTimeout(r, 1200));
+          if (pollState.aborted || settled) return;
+          const st = await api(`/api/push-approve/step-up/${encodeURIComponent(start.ticketId)}/status`);
+          if (st.status === 'approved' && st.stepUpToken) {
+            finish(true, st.stepUpToken);
+            return;
+          }
+          if (st.status === 'rejected') {
+            $('#mfa-stepup-error').textContent = '推送审批已被拒绝。';
+            break;
+          }
+          if (st.status === 'expired' || st.remainingSeconds <= 0) {
+            $('#mfa-stepup-error').textContent = '推送审批已超时，请重试或改用 6 位动态码。';
+            break;
+          }
+          if (pushStEl) pushStEl.textContent = `已推送至 ${chNames}，等待您点击批准（剩余 ${st.remainingSeconds}s）…`;
+        }
+      } catch (err) {
+        $('#mfa-stepup-error').textContent = err.message;
+      } finally {
+        if (pushStEl && $('#mfa-stepup-error').textContent) pushStEl.classList.add('hidden');
+        pushBtn.disabled = false;
+      }
+    };
 
     const pkBtn = $('#mfa-stepup-passkey-btn');
     if (pkBtn) pkBtn.onclick = async () => {
@@ -4092,6 +4231,11 @@ function renderZeroTrustCards() {
   if (vaultPill) {
     vaultPill.className = `settings-tab-pill ${zt.level === 'high' ? 'ok' : (zt.level === 'medium' ? 'warn' : 'danger')}`;
     vaultPill.textContent = `${zt.score}分`;
+  }
+  const batchUkBtn = $('#zt-batch-unique-btn');
+  if (batchUkBtn) {
+    batchUkBtn.classList.toggle('hidden', !(zt.sharedKeyServerCount > 0));
+    batchUkBtn.textContent = `🔑 一键批量转为一机一密（${zt.sharedKeyServerCount} 台）`;
   }
   const metrics = $('#zt-metrics-row');
   if (metrics) {
@@ -4546,6 +4690,9 @@ async function saveSystemSettings(e) {
         anomalyAutoSealTiers: $('#set-anomaly-autoseal')?.checked ?? true,
         anomalyThresholdPerMin: Number($('#set-anomaly-threshold')?.value ?? 15),
         canaryAutoSealTiers: $('#set-canary-autoseal')?.checked ?? true,
+        pushApproveChannel: $('#set-push-approve-channel')?.value ?? 'auto',
+        pushApproveBaseUrl: ($('#set-push-approve-baseurl')?.value ?? '').trim(),
+        trustedDeviceDays: Number($('#set-trusted-device-days')?.value ?? 7),
         notifications: {
           enabled: $('#set-notify-enabled').checked,
           channel: $('#set-notify-channel').value,
@@ -4571,6 +4718,68 @@ async function saveSystemSettings(e) {
 }
 $('#settings-form').onsubmit = saveSystemSettings;
 if ($('#settings-notify-form')) $('#settings-notify-form').onsubmit = saveSystemSettings;
+if ($('#settings-push-form')) $('#settings-push-form').onsubmit = saveSystemSettings;
+
+$('#push-goto-notify-btn')?.addEventListener('click', () => activateSettingsTab('notifications'));
+$('#revoke-trusted-device-btn')?.addEventListener('click', async () => {
+  try {
+    await api('/api/mfa/trusted-device/revoke', { method: 'POST', body: {} });
+    toast('已取消当前浏览器设备信任，下次登录将重新要求二次验证');
+    await loadSettings();
+  } catch (err) { toast(err.message); }
+});
+
+$('#zt-batch-unique-btn')?.addEventListener('click', () => {
+  const sharedServers = (servers || []).filter(s => !s.disabled && !s.isCanary && !s.tierLocked && s.sharedKeyId);
+  const listEl = $('#batch-uk-server-list');
+  if (listEl) {
+    listEl.innerHTML = sharedServers.length
+      ? sharedServers.map(s => `<label class="check-line" style="margin:4px 0"><input type="checkbox" class="batch-uk-chk" value="${escapeHtml(s.id)}" checked> <strong>${escapeHtml(s.name)}</strong> <span class="footnote mono">(${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</span></label>`).join('')
+      : '<p class="footnote">当前没有在线的共享密钥主机可转换。</p>';
+  }
+  if ($('#batch-uk-results')) { $('#batch-uk-results').innerHTML = ''; $('#batch-uk-results').classList.add('hidden'); }
+  if ($('#batch-uk-error')) $('#batch-uk-error').textContent = '';
+  $('#batch-unique-key-dialog')?.showModal();
+});
+
+$('#batch-unique-key-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  const ids = [...document.querySelectorAll('.batch-uk-chk:checked')].map(el => el.value);
+  if (!ids.length) { $('#batch-uk-error').textContent = '请至少选择 1 台主机。'; return; }
+  if (b) b.disabled = true;
+  $('#batch-uk-error').textContent = '';
+  try {
+    const stepUpToken = await requestStepUpTokenIfNeeded(`批量将 ${ids.length} 台主机转为一机一密`);
+    const res = await api('/api/servers/batch-rotate-unique-key', {
+      method: 'POST',
+      body: {
+        serverIds: ids,
+        autoGeneratePassphrase: !!$('#batch-uk-auto-pass')?.checked,
+        restrictFromIp: ($('#batch-uk-restrict-from')?.value || '').trim() || null,
+        disableForwarding: !!$('#batch-uk-disable-fwd')?.checked,
+        removePreviousKey: !!$('#batch-uk-remove-old')?.checked,
+        stepUpToken
+      }
+    });
+    const out = $('#batch-uk-results');
+    if (out) {
+      out.classList.remove('hidden');
+      out.innerHTML = (res.results || []).map(r => `
+        <div style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;background:var(--bg-soft,#f8fafc)">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+            <strong>${escapeHtml(r.serverName)}</strong>
+            <span class="badge ${r.success ? 'ok' : 'danger'}">${r.success ? '✅ 实测已切换' : '❌ 已回滚/失败'}</span>
+          </div>
+          <div class="footnote" style="margin:3px 0 0">${escapeHtml(r.message)}</div>
+        </div>`).join('');
+    }
+    toast(`批量转换完成：成功 ${res.succeeded} 台${res.failed ? `，失败 ${res.failed} 台` : ''}`);
+    await Promise.all([loadZeroTrustStatus(), loadServers(), loadSharedKeys()]);
+  } catch (err) {
+    $('#batch-uk-error').textContent = err.message;
+  } finally { if (b) b.disabled = false; }
+});
 
 $('#test-notify-btn').onclick = async e => {
   e.target.disabled = true;
