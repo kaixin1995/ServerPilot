@@ -820,37 +820,37 @@
             <button type="button" id="vault-external-rekey-btn" class="button secondary hidden">🔄 轮换独立密钥文件 (DEK)</button>
           </div>
 
-          <div id="vault-zg-kms-section" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
-            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px">
-              <div>
-                <div class="field-title" style="margin:0 0 3px">🛡️ ZeroGate 远程 KMS 托管解封（防整盘拖库 · 方案 A）</div>
-                <p class="footnote" style="margin:0;line-height:1.55">主加密密钥 (DEK) 由异地 ZeroGate 的独立 KEK 封装，本机磁盘不存明文主密钥；即使 ServerPilot 整盘被窃取也无法离线解密，且支持 ZeroGate 手机端远程一键冻结自锁。同时保留离线恢复密钥，断网永不失联。</p>
+          <details id="vault-zg-kms-fold" class="sp-advanced-fold" style="margin-top:14px">
+            <summary>
+              <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> 🛡️ 进阶可选：对接外置 ZeroGate 远程 KMS 托管（防整盘拖库）</span>
+              <span id="vault-zg-kms-badge" class="badge">可选进阶 · 未启用</span>
+            </summary>
+            <div id="vault-zg-kms-section" class="sp-fold-body">
+              <p class="footnote" style="margin:0 0 10px;line-height:1.55">可选终极防拖库方案（无需 ZeroGate 时，上方内置 Vault 密封已可独立保护数据）：启用后主加密密钥 (DEK) 由异地 ZeroGate 独立 KEK 封装，重启解封走手机审批并支持远程一键冻结自锁，同时保留离线恢复密钥确保断网永不失联。</p>
+              <div id="vault-zg-kms-env-warn" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px solid rgba(217,119,6,.38);background:rgba(217,119,6,.08);color:#92400e;font-size:12.5px;line-height:1.55;margin-bottom:10px">
+                ⚠️ <strong>检测到旧环境变量 <code>SERVERPILOT_ENCRYPTION_KEY</code> 仍存在！</strong> 在确认您已妥善离线保存 <code>SPVR-...</code> 恢复密钥后，请从部署脚本/<code>runtime.env</code> 移除该环境变量并重启服务，即可彻底消除本机残留密钥。
               </div>
-              <span id="vault-zg-kms-badge" class="badge">检测中…</span>
-            </div>
-            <div id="vault-zg-kms-env-warn" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px solid rgba(217,119,6,.38);background:rgba(217,119,6,.08);color:#92400e;font-size:12.5px;line-height:1.55;margin-bottom:10px">
-              ⚠️ <strong>检测到旧环境变量 <code>SERVERPILOT_ENCRYPTION_KEY</code> 仍存在！</strong> 在确认您已妥善离线保存 <code>SPVR-...</code> 恢复密钥后，请从部署脚本/<code>runtime.env</code> 移除该环境变量并重启服务，即可彻底消除本机残留密钥。
-            </div>
-            <div id="vault-zg-kms-meta" class="toolbar" style="margin-bottom:10px;flex-wrap:wrap;gap:6px"></div>
-            <div id="vault-zg-kms-need-ext" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px dashed var(--line);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-              <span>请先在「身份验证与防入侵」中启用并保存 ZeroGate 地址、Client ID 与 Client Secret，再开启远程 KMS 托管。</span>
-              <button type="button" id="vault-kms-goto-ext-btn" class="button secondary sm">前往配置 ZeroGate →</button>
-            </div>
-            <form id="vault-zg-kms-form" class="hidden" style="max-width:720px;margin-top:8px">
-              <div class="form-grid">
-                <label>设置断网应急解封口令 <span class="label-hint">（10–1024 位）</span>
-                  <input id="vault-kms-pass" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="至少 10 位独立强口令（仅断网应急用）">
-                  <small>须与管理员登录密码不同；平时走 ZeroGate 手机审批，断网时可用此口令或恢复密钥破窗解封。</small>
-                </label>
-                <label>确认断网应急口令
-                  <input id="vault-kms-confirm" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="再次输入应急口令">
-                </label>
+              <div id="vault-zg-kms-meta" class="toolbar" style="margin-bottom:10px;flex-wrap:wrap;gap:6px"></div>
+              <div id="vault-zg-kms-need-ext" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px dashed var(--line);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <span>如需启用此可选扩展，请先在「身份验证与防入侵」中启用并保存外置 ZeroGate 连接。</span>
+                <button type="button" id="vault-kms-goto-ext-btn" class="button secondary sm">前往配置 ZeroGate →</button>
               </div>
-              <label class="check-line" style="margin:6px 0 8px"><input id="vault-kms-req-approval" type="checkbox" checked> 每次重启解封需经 ZeroGate 手机审批确认（强零信任推荐；关闭则自动无感解封）</label>
-              <p id="vault-kms-error" class="error"></p>
-              <button type="submit" id="vault-kms-submit-btn" class="button primary">🛡️ 启用 ZeroGate 远程 KMS 托管</button>
-            </form>
-          </div>
+              <form id="vault-zg-kms-form" class="hidden" style="max-width:720px;margin-top:8px">
+                <div class="form-grid">
+                  <label>设置断网应急解封口令 <span class="label-hint">（10–1024 位）</span>
+                    <input id="vault-kms-pass" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="至少 10 位独立强口令（仅断网应急用）">
+                    <small>须与管理员登录密码不同；平时走 ZeroGate 手机审批，断网时可用此口令或恢复密钥破窗解封。</small>
+                  </label>
+                  <label>确认断网应急口令
+                    <input id="vault-kms-confirm" type="password" minlength="10" maxlength="1024" autocomplete="new-password" required placeholder="再次输入应急口令">
+                  </label>
+                </div>
+                <label class="check-line" style="margin:6px 0 8px"><input id="vault-kms-req-approval" type="checkbox" checked> 每次重启解封需经 ZeroGate 手机审批确认（强零信任推荐；关闭则自动无感解封）</label>
+                <p id="vault-kms-error" class="error"></p>
+                <button type="submit" id="vault-kms-submit-btn" class="button primary">🛡️ 启用 ZeroGate 远程 KMS 托管</button>
+              </form>
+            </div>
+          </details>
 
           <div id="vault-upgrade-legacy-box" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
             <span id="vault-legacy-note" class="footnote" style="margin:0"></span>
@@ -873,20 +873,22 @@
           <div id="zt-metrics-row" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap;gap:6px"></div>
           <div id="zt-recommendations" class="footnote" style="line-height:1.65;margin-bottom:14px"></div>
 
-          <div id="zt-sshca-box" style="padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--bg-soft,#f8fafc);margin-bottom:14px">
-            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px">
-              <div>
-                <strong style="font-size:13.5px">🎫 ZeroGate OpenSSH 短期证书 CA（零静态私钥 · 方案 B）</strong>
-                <div class="footnote" style="margin:3px 0 0;line-height:1.5">服务器信任 ZeroGate CA 公钥后，每次连接在内存中动态生成临时密钥并申请 15 分钟短期证书，SQLite 数据库不再保存任何静态私钥或密码。</div>
+          <details id="zt-sshca-fold" class="sp-advanced-fold" style="margin-bottom:12px">
+            <summary>
+              <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> 🎫 进阶可选：对接外置 ZeroGate OpenSSH 短期证书 CA（零静态私钥）</span>
+              <span id="zt-sshca-badge" class="badge">可选进阶 · 未启用</span>
+            </summary>
+            <div id="zt-sshca-box" class="sp-fold-body">
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+                <div class="footnote" style="margin:0;line-height:1.55;flex:1;min-width:240px">可选零静态私钥方案（不使用 ZeroGate 时，内置「一机一密 Ed25519 私钥」已足够安全）：启用后服务器信任 ZeroGate CA 公钥，每次连接在内存签发 15 分钟短期证书，SQLite 不再存放任何静态私钥或密码。</div>
+                <div class="toolbar" style="gap:6px">
+                  <button type="button" id="zt-sshca-batch-btn" class="button primary sm hidden">🎫 一键下发 CA 并切换短期证书</button>
+                  <button type="button" id="zt-sshca-refresh-btn" class="button secondary sm" title="刷新 SSH CA 状态">↻ 刷新</button>
+                </div>
               </div>
-              <div class="toolbar" style="gap:6px">
-                <span id="zt-sshca-badge" class="badge">检测中…</span>
-                <button type="button" id="zt-sshca-batch-btn" class="button primary sm hidden">🎫 一键下发 CA 并切换短期证书</button>
-                <button type="button" id="zt-sshca-refresh-btn" class="button secondary sm" title="刷新 SSH CA 状态">↻</button>
-              </div>
+              <div id="zt-sshca-meta" class="footnote" style="margin:0;line-height:1.6">正在查询 ZeroGate SSH CA 状态…</div>
             </div>
-            <div id="zt-sshca-meta" class="footnote" style="margin:0;line-height:1.6">正在查询 ZeroGate SSH CA 状态…</div>
-          </div>
+          </details>
 
           <details id="zt-tier-fold" class="sp-advanced-fold">
             <summary>
@@ -901,68 +903,75 @@
         </div>
       </div>
 
-      <!-- TAB 3: MFA & Intrusion Protection (ZeroGate First!) -->
+      <!-- TAB 3: MFA & Intrusion Protection (Standalone Complete + Optional ZeroGate) -->
       <div class="settings-tab-pane hidden" id="settings-pane-mfa" data-settings-pane="mfa" role="tabpanel" aria-labelledby="settings-tab-mfa">
-        <form id="external-auth-form" class="panel padded" style="margin-bottom:18px">
-          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
-            <div>
-              <h2>🛡️ 外置零信任认证与审批中心（ZeroGate / OIDC）</h2>
-              <p>首选统一入口：对接独立部署在公网 HTTPS 的 ZeroGate（或任意标准 OIDC 1.0 IdP），集中管理 Passkey 指纹、手机扫码登录与多通道高危审批，避免在每台内网面板重复维护。</p>
-            </div>
-            <div class="toolbar">
-              <span id="ext-auth-status-badge" class="badge">未启用</span>
-              <button type="button" id="ext-auth-test-btn" class="button secondary sm">测试连通性</button>
-              <button type="submit" class="button primary sm">保存外置认证设置</button>
-            </div>
-          </div>
-          <div id="ext-auth-active-banner" class="ext-auth-banner hidden">
-            <span>✅ <strong>已由外置零信任中心统一托管：</strong>日常登录与高危操作审批均走 ZeroGate；下方本地 MFA 与本地推送审批已自动退居「局域网应急破窗兜底」，无需重复配置。</span>
-          </div>
-          <div class="two-col-equal" style="gap:16px">
-            <div>
-              <label class="check-line" style="display:flex;align-items:flex-start;gap:8px"><input id="ext-auth-enabled" type="checkbox" style="margin-top:3px;flex:none"><span>启用外置零信任中心登录（OIDC 1.0 + PKCE + RS256 验签）</span></label>
-              <label class="check-line" style="display:flex;align-items:flex-start;gap:8px;margin-top:8px"><input id="ext-auth-approvals" type="checkbox" checked style="margin-top:3px;flex:none"><span>接入 ZeroGate 统一审批中心（用于 Step-Up 与 AI 高危命令审批，外置离线时自动回退本机通道）</span></label>
-              <div class="form-grid" style="margin-top:10px">
-                <label>登录按钮显示名称
-                  <input id="ext-auth-name" type="text" maxlength="64" placeholder="ZeroGate 零信任中心">
-                </label>
-                <label>认证中心地址（Issuer URL）
-                  <input id="ext-auth-issuer" type="url" placeholder="https://auth.example.com">
-                </label>
+        <details id="ext-auth-fold" class="sp-advanced-fold sp-fold-panel" style="margin-bottom:18px">
+          <summary>
+            <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> 🛡️ 进阶可选：外置零信任认证与审批中心（ZeroGate / OIDC）</span>
+            <span id="ext-auth-status-badge" class="badge">可选进阶 · 未启用</span>
+          </summary>
+          <div class="sp-fold-body">
+            <form id="external-auth-form" class="panel padded" style="margin-bottom:0;box-shadow:none">
+              <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+                <div>
+                  <h2>🛡️ 外置零信任认证与审批中心（ZeroGate / OIDC）</h2>
+                  <p>可选终极扩展：ServerPilot 内置的 Passkey / TOTP / 推送审批已可独立提供完整安全防护；如需多套系统统一单点登录、手机端集中审批或远程 KMS/SSH CA，可按需对接 ZeroGate（或任意标准 OIDC 1.0 IdP）。</p>
+                </div>
+                <div class="toolbar">
+                  <button type="button" id="ext-auth-test-btn" class="button secondary sm">测试连通性</button>
+                  <button type="submit" class="button primary sm">保存外置认证设置</button>
+                </div>
               </div>
-            </div>
-            <div>
-              <div class="form-grid">
-                <label>Client ID
-                  <input id="ext-auth-client-id" type="text" autocomplete="off" placeholder="例如 serverpilot">
-                </label>
-                <label>Client Secret
-                  <input id="ext-auth-client-secret" type="password" autocomplete="new-password" placeholder="留空表示保留原密钥">
-                </label>
+              <div id="ext-auth-active-banner" class="ext-auth-banner hidden">
+                <span>✅ <strong>已由外置零信任中心统一托管：</strong>日常登录与高危操作审批均走 ZeroGate；下方内置 MFA 与推送审批已自动退居「局域网应急破窗兜底」，无需重复配置。</span>
               </div>
-              <label style="margin-top:8px">允许登录的账号白名单（可选，逗号分隔用户名 / 邮箱 / sub）
-                <input id="ext-auth-allowed-subjects" type="text" placeholder="留空允许该 OIDC 应用下所有授权账号（建议填自己的用户名）">
-              </label>
-            </div>
+              <div class="two-col-equal" style="gap:16px">
+                <div>
+                  <label class="check-line" style="display:flex;align-items:flex-start;gap:8px"><input id="ext-auth-enabled" type="checkbox" style="margin-top:3px;flex:none"><span>启用外置零信任中心登录（OIDC 1.0 + PKCE + RS256 验签）</span></label>
+                  <label class="check-line" style="display:flex;align-items:flex-start;gap:8px;margin-top:8px"><input id="ext-auth-approvals" type="checkbox" checked style="margin-top:3px;flex:none"><span>接入 ZeroGate 统一审批中心（用于 Step-Up 与 AI 高危命令审批，外置离线时自动回退本机通道）</span></label>
+                  <div class="form-grid" style="margin-top:10px">
+                    <label>登录按钮显示名称
+                      <input id="ext-auth-name" type="text" maxlength="64" placeholder="ZeroGate 零信任中心">
+                    </label>
+                    <label>认证中心地址（Issuer URL）
+                      <input id="ext-auth-issuer" type="url" placeholder="https://auth.example.com">
+                    </label>
+                  </div>
+                </div>
+                <div>
+                  <div class="form-grid">
+                    <label>Client ID
+                      <input id="ext-auth-client-id" type="text" autocomplete="off" placeholder="例如 serverpilot">
+                    </label>
+                    <label>Client Secret
+                      <input id="ext-auth-client-secret" type="password" autocomplete="new-password" placeholder="留空表示保留原密钥">
+                    </label>
+                  </div>
+                  <label style="margin-top:8px">允许登录的账号白名单（可选，逗号分隔用户名 / 邮箱 / sub）
+                    <input id="ext-auth-allowed-subjects" type="text" placeholder="留空允许该 OIDC 应用下所有授权账号（建议填自己的用户名）">
+                  </label>
+                </div>
+              </div>
+              <div style="margin-top:10px">
+                <div class="footnote" style="margin:0 0 4px">在 ZeroGate「接入应用」中填写此 OIDC 回调地址（Redirect URI）：</div>
+                <div class="copyline"><code id="ext-auth-callback-uri" class="mono"></code><button type="button" id="ext-auth-copy-cb" class="button secondary sm">复制回调地址</button></div>
+                <p id="ext-auth-test-result" class="footnote" style="margin:8px 0 0"></p>
+              </div>
+            </form>
           </div>
-          <div style="margin-top:10px">
-            <div class="footnote" style="margin:0 0 4px">在 ZeroGate「接入应用」中填写此 OIDC 回调地址（Redirect URI）：</div>
-            <div class="copyline"><code id="ext-auth-callback-uri" class="mono"></code><button type="button" id="ext-auth-copy-cb" class="button secondary sm">复制回调地址</button></div>
-            <p id="ext-auth-test-result" class="footnote" style="margin:8px 0 0"></p>
-          </div>
-        </form>
+        </details>
 
         <details id="mfa-local-fallback-fold" class="sp-advanced-fold sp-fold-panel" open>
           <summary>
-            <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> 🧰 本地应急认证与备用推送审批（Passkey / TOTP / Telegram &amp; Gotify）</span>
-            <span id="local-mfa-fold-pill" class="badge">本地主认证</span>
+            <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> <span id="local-mfa-fold-title">🔐 内置多因素认证与推送审批（Passkey / TOTP / Telegram &amp; Gotify）</span></span>
+            <span id="local-mfa-fold-pill" class="badge ok">内置主认证</span>
           </summary>
           <div class="sp-fold-body">
             <div class="panel padded" id="mfa-panel" style="margin-bottom:16px;box-shadow:none">
               <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
                 <div>
-                  <h2>📱 本地指纹 / Passkey &amp; 手机验证器（破窗应急 MFA）</h2>
-                  <p>仅用于本机直连登录或外置 ZeroGate 不可用时的应急二次确认。局域网 HTTP 环境下建议仅保留 TOTP 作为离线兜底。</p>
+                  <h2 id="mfa-panel-heading">📱 指纹 / Passkey &amp; 手机验证器（MFA 二次确认）</h2>
+                  <p id="mfa-panel-desc">独立完整的本地二次验证体系：启用后登录面板与敏感操作均需二次确认，无需依赖任何第三方公网服务即可安全运行。</p>
                 </div>
                 <div class="toolbar">
                   <span id="mfa-status-badge" class="badge">未启用</span>
@@ -1013,18 +1022,18 @@
             <form id="settings-push-form" class="panel padded" style="margin-bottom:0;box-shadow:none">
               <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
                 <div>
-                  <h2>📲 本地备用一键推送审批（Telegram / Gotify）与信任设备</h2>
-                  <p>已启用 ZeroGate 统一审批时，此项仅作 ZeroGate 不可达时的本地降级备用，无需重复维护。</p>
+                  <h2>📲 一键推送审批（Telegram / Gotify）与信任设备</h2>
+                  <p>无需任何外置中心即可直接通过 Telegram Bot 或 Gotify 一键批准登录与高危操作；若后续启用外置 ZeroGate，将自动作为离线降级备用。</p>
                 </div>
                 <div class="toolbar">
                   <span id="push-cap-badges" class="toolbar" style="gap:6px"></span>
                   <button type="button" id="push-goto-notify-btn" class="button secondary sm">配置 Telegram / Gotify →</button>
-                  <button type="submit" class="button primary sm">保存备用审批设置</button>
+                  <button type="submit" class="button primary sm">保存审批与信任设置</button>
                 </div>
               </div>
               <div class="two-col-equal" style="gap:16px">
                 <div>
-                  <label>本地备用审批通道（Telegram / Gotify）
+                  <label>一键推送审批通道（Telegram / Gotify）
                     <select id="set-push-approve-channel">
                       <option value="auto">自动选择（已配 Telegram 优先，否则用 Gotify）</option>
                       <option value="telegram">仅 Telegram Bot（直接点「✅ 批准 / ❌ 拒绝」按钮）</option>
@@ -1564,8 +1573,8 @@
         <label>认证方式 <em>*</em>
           <select name="authType">
             <option value="privateKey">SSH 私钥</option>
-            <option value="sshCert">ZeroGate SSH CA 短期证书（零静态私钥）</option>
             <option value="password">SSH 密码</option>
+            <option value="sshCert">ZeroGate SSH CA 短期证书（可选外置）</option>
           </select>
         </label>
       </div>

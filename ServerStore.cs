@@ -3508,36 +3508,36 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
 
         var score = 0;
         var recs = new List<string>();
-        // 1. 防扒库主加密 (30 分)
+        // 1. 防扒库主加密 (30 分) — 原生 Vault 密封、独立密钥文件与可选 ZeroGate KMS 同享满分
         if (mainVault.KeyMode == "zerogate_kms" && !mainVault.EnvKeyStillPresent) score += 30;
         else if (mainVault.KeyMode == "zerogate_kms") { score += 26; recs.Add("已启用 ZeroGate 远程 KMS 托管！请从 runtime.env 删除旧环境变量 SERVERPILOT_ENCRYPTION_KEY 并重启，实现磁盘 0 明文密钥。"); }
         else if (mainVault.KeyMode is "vault_sealed" or "external_key_file") score += 30;
-        else if (mainVault.KeyMode == "external_env") { score += 24; recs.Add("推荐升级为「ZeroGate 远程 KMS 托管解封」，彻底移除本机 runtime.env 明文主密钥，实现整盘被拖仍 100% 不可解。"); }
-        else recs.Add("高危：当前主密钥文件与 SQLite 同目录，建议立即启用 ZeroGate 远程 KMS 托管或 Vault 主口令密封。");
+        else if (mainVault.KeyMode == "external_env") { score += 24; recs.Add("当前通过环境变量注入主密钥；可切换为本地「Vault 主口令密封」或独立密钥文件（亦可选配外置 ZeroGate 远程 KMS），进一步消除环境变量残留。"); }
+        else recs.Add("高危：当前主密钥文件与 SQLite 同目录，建议立即启用内置「Vault 主口令密封」（亦可选配外置 ZeroGate 远程 KMS）。");
 
-        // 2. 身份强认证与统一审批 (35 分)
+        // 2. 身份强认证与审批 (35 分) — 内置 Passkey 与可选 ZeroGate 统一认证审批同享满分
         if (zeroGateLogin && zeroGateApprovals) score += 35;
         else if (zeroGateLogin)
         {
             score += 28;
-            recs.Add("已启用 ZeroGate 统一登录；建议同时勾选「接入 ZeroGate 统一审批中心」收口高危操作审批。");
+            recs.Add("已启用外置零信任登录；建议同时勾选「接入统一审批中心」收口高危操作审批。");
         }
         else if (mfaStatus.Passkeys.Count > 0) score += 35;
         else if (mfaStatus.TotpEnabled)
         {
-            score += 25;
-            recs.Add("已启用本地 TOTP 动态口令；推荐接入公网 HTTPS 的 ZeroGate 获取 Passkey 指纹与统一推送审批能力。");
+            score += 30;
+            recs.Add("已启用内置 TOTP 动态口令；在 HTTPS 环境下可进一步绑定本地 Passkey 指纹（如需多系统统一审批，亦可选配外置 ZeroGate）。");
         }
-        else recs.Add("建议接入外置零信任认证中心（ZeroGate）或开启本地 TOTP 动态口令，防止密码撞库风险。");
+        else recs.Add("建议开启内置 TOTP 动态口令或 Passkey 指纹确认（亦可选配外置 OIDC / ZeroGate 认证中心），防止密码撞库风险。");
 
-        // 3. SSH 短期证书 / 一机一密与主机凭证隔离 (35 分)
+        // 3. 主机凭证隔离 (35 分) — 一机一密独立私钥与可选 SSH CA 短期证书同享满分
         if (total == 0 || (sharedCount == 0 && passCount == 0)) score += 35;
         else
         {
             var ratio = total > 0 ? (double)uniqueCount / total : 0;
             score += (int)Math.Round(ratio * 28);
-            if (sharedCount > 0) recs.Add($"仍有 {sharedCount} 台服务器共用共享私钥，建议转为 ZeroGate SSH CA 短期证书或一机一密。");
-            if (passCount > 0) recs.Add($"仍有 {passCount} 台服务器使用 SSH 密码登录，建议升级为 ZeroGate SSH CA 短期证书或 Ed25519 私钥。");
+            if (sharedCount > 0) recs.Add($"仍有 {sharedCount} 台服务器共用共享私钥，建议一键转为「一机一密」（亦可选配 ZeroGate SSH CA 短期证书）。");
+            if (passCount > 0) recs.Add($"仍有 {passCount} 台服务器使用 SSH 密码登录，建议升级为「一机一密」Ed25519 私钥（亦可选配 ZeroGate SSH CA 短期证书）。");
         }
 
         score = Math.Clamp(score, 0, 100);

@@ -2015,7 +2015,8 @@ function editServer(s, prefill = null) {
   if (x.namedItem('securityTier')) x.namedItem('securityTier').value = s?.securityTier || 'standard';
   if (x.namedItem('isCanary')) x.namedItem('isCanary').checked = !!s?.isCanary;
   $('#server-rotate-unique-wrap')?.classList.toggle('hidden', !s || !!s.tierLocked);
-  $('#server-enable-sshca-btn')?.classList.toggle('hidden', !s || !!s.tierLocked || s.authType === 'sshCert');
+  const canSshCa = !!(currentSessionMeta?.externalAuthEnabled || currentSshCaStatus?.appEnabled);
+  $('#server-enable-sshca-btn')?.classList.toggle('hidden', !s || !!s.tierLocked || s.authType === 'sshCert' || !canSshCa);
   $('#server-dialog-title').textContent = s ? '编辑服务器' : '添加服务器';
   $('#server-error').textContent = '';
   x.namedItem('privateKey').placeholder = s ? '留空以保留原私钥' : '粘贴私钥内容，仅在服务器端加密保存';
@@ -4184,6 +4185,7 @@ async function loadZeroGateKmsStatus() {
   const warnEl = $('#vault-zg-kms-env-warn');
   const needExtEl = $('#vault-zg-kms-need-ext');
   const formEl = $('#vault-zg-kms-form');
+  const foldEl = $('#vault-zg-kms-fold');
   if (!badge || !metaEl) return;
   try {
     const k = await api('/api/vault/zerogate-kms/status');
@@ -4194,10 +4196,13 @@ async function loadZeroGateKmsStatus() {
       badge.textContent = k.remoteFrozen ? 'ZeroGate 已远程冻结' : (k.envKeyStillPresent ? '已托管（待删旧环境变量）' : '已启用 KMS 托管');
     } else if (!k.zeroGateConfigured) {
       badge.className = 'badge';
-      badge.textContent = '未连接 ZeroGate';
+      badge.textContent = '可选进阶 · 未启用';
     } else {
       badge.className = 'badge blue';
-      badge.textContent = '可立即启用';
+      badge.textContent = 'ZeroGate 已连 · 可启用';
+    }
+    if (foldEl && !foldEl.dataset.userToggled) {
+      foldEl.open = localEnabled || !!k.zeroGateConfigured;
     }
     warnEl?.classList.toggle('hidden', !(localEnabled && k.envKeyStillPresent));
     const pills = [];
@@ -4216,8 +4221,13 @@ async function loadZeroGateKmsStatus() {
     metaEl.innerHTML = `<span class="footnote">${escapeHtml(err.message)}</span>`;
   }
 }
+$('#vault-zg-kms-fold > summary')?.addEventListener('click', () => { const el = $('#vault-zg-kms-fold'); if (el) el.dataset.userToggled = '1'; });
 
-$('#vault-kms-goto-ext-btn')?.addEventListener('click', () => activateSettingsTab('mfa'));
+$('#vault-kms-goto-ext-btn')?.addEventListener('click', () => {
+  activateSettingsTab('mfa');
+  const ef = $('#ext-auth-fold');
+  if (ef) { ef.open = true; ef.dataset.userToggled = '1'; }
+});
 
 $('#vault-zg-kms-form')?.addEventListener('submit', async e => {
   e.preventDefault();
@@ -4743,15 +4753,19 @@ async function loadSshCaStatus() {
   const badge = $('#zt-sshca-badge');
   const metaEl = $('#zt-sshca-meta');
   const batchBtn = $('#zt-sshca-batch-btn');
+  const foldEl = $('#zt-sshca-fold');
   if (!badge || !metaEl) return;
   try {
     const ca = await api('/api/ssh-ca/status');
     currentSshCaStatus = ca;
+    if (foldEl && !foldEl.dataset.userToggled) {
+      foldEl.open = !!(ca.zeroGateConfigured || ca.sshCertServerCount > 0);
+    }
     if (!ca.zeroGateConfigured) {
       badge.className = 'badge';
-      badge.textContent = '未连接 ZeroGate';
+      badge.textContent = '可选进阶 · 未启用';
       batchBtn?.classList.add('hidden');
-      metaEl.textContent = '请先在「身份验证与防入侵」中启用并配置 ZeroGate 后，再开启 OpenSSH 短期证书。';
+      metaEl.textContent = '此为可选外置增强：如需启用短期证书，请先在「身份验证与防入侵」中启用并配置 ZeroGate。';
       return;
     }
     if (ca.error) {
@@ -4785,6 +4799,7 @@ async function loadSshCaStatus() {
 }
 
 $('#zt-sshca-refresh-btn')?.addEventListener('click', loadSshCaStatus);
+$('#zt-sshca-fold > summary')?.addEventListener('click', () => { const el = $('#zt-sshca-fold'); if (el) el.dataset.userToggled = '1'; });
 
 $('#zt-sshca-batch-btn')?.addEventListener('click', () => {
   const eligible = (servers || []).filter(s => !s.disabled && !s.isCanary && !s.tierLocked && s.authType !== 'sshCert');
@@ -5398,15 +5413,35 @@ async function loadExternalAuthConfig() {
       badge.className = `badge ${c.enabled ? 'ok' : ''}`;
       badge.textContent = c.enabled
         ? (c.useForApprovals ? '已启用（OIDC + 统一审批）' : '已启用（仅 OIDC 登录）')
-        : '未启用';
+        : '可选进阶 · 未启用';
+    }
+    const extFold = $('#ext-auth-fold');
+    if (extFold && !extFold.dataset.userToggled) {
+      extFold.open = !!c.enabled;
     }
     const banner = $('#ext-auth-active-banner');
     if (banner) banner.classList.toggle('hidden', !c.enabled);
     const localFold = $('#mfa-local-fallback-fold');
     const localFoldPill = $('#local-mfa-fold-pill');
+    const localFoldTitle = $('#local-mfa-fold-title');
+    if (localFoldTitle) {
+      localFoldTitle.textContent = c.enabled
+        ? '🧰 本地应急认证与备用推送审批（Passkey / TOTP / Telegram & Gotify）'
+        : '🔐 内置多因素认证与推送审批（Passkey / TOTP / Telegram & Gotify）';
+    }
     if (localFoldPill) {
-      localFoldPill.className = `badge ${c.enabled ? 'ok' : 'warn'}`;
-      localFoldPill.textContent = c.enabled ? '已由 ZeroGate 托管 · 仅作破窗兜底' : '本地主认证';
+      localFoldPill.className = `badge ${c.enabled ? 'blue' : 'ok'}`;
+      localFoldPill.textContent = c.enabled ? '已由 ZeroGate 托管 · 破窗兜底' : '内置主认证';
+    }
+    if ($('#mfa-panel-heading')) {
+      $('#mfa-panel-heading').textContent = c.enabled
+        ? '📱 本地指纹 / Passkey & 手机验证器（破窗应急 MFA）'
+        : '📱 指纹 / Passkey & 手机验证器（MFA 二次确认）';
+    }
+    if ($('#mfa-panel-desc')) {
+      $('#mfa-panel-desc').textContent = c.enabled
+        ? '已开启外置 ZeroGate 统一认证；此处本地 MFA 仅作为本机直连或外置离线时的破窗应急兜底。'
+        : '独立完整的本地二次验证体系：启用后登录面板与敏感操作均需二次确认，无需依赖任何第三方公网服务即可安全运行。';
     }
     if (localFold && !localFold.dataset.userToggled) {
       localFold.open = !c.enabled;
@@ -5415,6 +5450,7 @@ async function loadExternalAuthConfig() {
   } catch {}
 }
 $('#zt-tier-fold > summary')?.addEventListener('click', () => { const el = $('#zt-tier-fold'); if (el) el.dataset.userToggled = '1'; });
+$('#ext-auth-fold > summary')?.addEventListener('click', () => { const el = $('#ext-auth-fold'); if (el) el.dataset.userToggled = '1'; });
 $('#mfa-local-fallback-fold > summary')?.addEventListener('click', () => { const el = $('#mfa-local-fallback-fold'); if (el) el.dataset.userToggled = '1'; });
 
 $('#ext-auth-copy-cb')?.addEventListener('click', () => {

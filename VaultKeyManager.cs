@@ -271,11 +271,11 @@ public sealed class VaultKeyManager : IDisposable
                 "external_env" => (
                     "环境变量注入 (SERVERPILOT_ENCRYPTION_KEY)",
                     "medium",
-                    "主密钥通过环境变量/配置注入；推荐进一步升级为「ZeroGate 远程 KMS 托管解封」，彻底消除本机整盘拖库风险。"),
+                    "主密钥通过环境变量/配置注入，与 data 目录分离；可保持当前方式，或进一步切换为本地「Vault 主口令密封」/ 可选外置「ZeroGate 远程 KMS 托管」。"),
                 _ => (
                     "本地密钥文件（data/.encryption-key · 同目录高风险）",
                     "high",
-                    "风险提示：当前主加密密钥文件 (data/.encryption-key) 与 SQLite 数据库位于同一目录。若攻击者打包窃取整个 data 目录，将可直接解密所有服务器密码与私钥！请立即启用「ZeroGate 远程 KMS 托管」或「保险库主口令密封」。")
+                    "风险提示：当前主加密密钥文件 (data/.encryption-key) 与 SQLite 数据库位于同一目录。若攻击者打包窃取整个 data 目录，将可直接解密所有服务器密码与私钥！请立即启用内置「Vault 主口令密封」（亦可选配外置 ZeroGate 远程 KMS）。")
             };
             return (
                 _keyMode,
