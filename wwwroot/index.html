@@ -979,6 +979,57 @@
 
       <!-- TAB 5: Account Password & Encrypted Backup -->
       <div class="settings-tab-pane hidden" data-settings-pane="account" role="tabpanel">
+        <form id="auto-backup-form" class="panel padded" style="margin-bottom:18px">
+          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+            <div>
+              <h2>🛡️ 自动定时加密备份（登录密码加密 · 支持 Telegram 异地容灾）</h2>
+              <p>采用 RSA-2048 + AES-256-GCM 混合加密：服务器<strong>绝不明文保存您的登录密码</strong>，定时备份自动用登录密码对应的公钥加密，随时可直接用<strong>管理员登录密码</strong>在任意新实例一键恢复全部主机与私钥。</p>
+            </div>
+            <div class="toolbar">
+              <button type="button" id="ab-run-now-btn" class="button secondary sm">💾 立即备份一次</button>
+              <button type="submit" class="button primary sm">保存备份策略</button>
+            </div>
+          </div>
+          <div id="ab-status-badges" class="toolbar" style="margin-bottom:12px;flex-wrap:wrap;gap:6px"></div>
+          <div id="ab-arm-box" class="hidden" style="padding:10px 12px;border-radius:10px;border:1px solid rgba(217,119,6,.35);background:rgba(217,119,6,.08);margin-bottom:14px">
+            <div class="footnote" style="margin:0 0 8px;color:#b45309;font-weight:600">自动加密备份尚未绑定当前登录密码（下次登录会自动激活，也可在此输入一次当前登录密码立即激活）：</div>
+            <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+              <input id="ab-arm-password" type="password" autocomplete="current-password" placeholder="输入当前管理员登录密码" style="max-width:240px;margin:0">
+              <button type="button" id="ab-arm-btn" class="button primary sm">立即激活</button>
+            </div>
+          </div>
+          <div class="two-col-equal" style="gap:16px">
+            <div>
+              <label class="check-line"><input id="ab-enabled" type="checkbox" checked> 启用自动定时加密备份</label>
+              <div class="form-grid" style="margin-top:8px">
+                <label>备份频率
+                  <select id="ab-interval">
+                    <option value="6">每 6 小时</option>
+                    <option value="12">每 12 小时</option>
+                    <option value="24" selected>每天一次（24 小时）</option>
+                    <option value="72">每 3 天（72 小时）</option>
+                    <option value="168">每周一次（7 天）</option>
+                  </select>
+                </label>
+                <label>本地保留份数（1–90）
+                  <input id="ab-retention" type="number" min="1" max="90" value="14">
+                </label>
+              </div>
+            </div>
+            <div>
+              <label class="check-line"><input id="ab-send-tg" type="checkbox" checked> 自动将加密备份文件发送至 Telegram Bot（异地容灾，防整机损坏）</label>
+              <label style="margin-top:8px">可选：额外同步备份目录（如宿主机挂载的 NAS 路径）
+                <input id="ab-extra-dir" type="text" placeholder="留空仅存本地 data/auto-backups/（例：/mnt/nas/serverpilot）">
+              </label>
+            </div>
+          </div>
+          <p id="ab-last-result" class="footnote" style="margin:10px 0 0"></p>
+          <div style="margin-top:12px">
+            <div class="field-title" style="margin-top:0">本地加密备份历史（解密口令：生成备份时的管理员登录密码）</div>
+            <div id="ab-file-list"><p class="footnote">暂无自动备份记录，点击右上角「立即备份一次」即可生成首份加密备份。</p></div>
+          </div>
+        </form>
+
         <div class="settings-bottom-grid">
           <div class="panel padded">
             <h2>修改管理员密码</h2>

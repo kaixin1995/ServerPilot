@@ -66,6 +66,7 @@ builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddSingleton<CommandApprovalService>();
 builder.Services.AddSingleton<PushApprovalService>();
+builder.Services.AddSingleton<AutoBackupService>();
 builder.Services.AddSingleton<PanelSecurityService>();
 builder.Services.AddHostedService<AuditCleanupService>();
 builder.Services.AddSingleton<StagingDownloadTokenService>();
@@ -75,6 +76,7 @@ builder.Services.AddSingleton<JobService>();
 builder.Services.AddHostedService<DirectLeaseCleanupService>();
 builder.Services.AddHostedService<StagingCleanupService>();
 builder.Services.AddHostedService<TierAutoSealService>();
+builder.Services.AddHostedService<AutoBackupHostedService>();
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
     o.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -319,7 +321,7 @@ app.Use(async (ctx, next) =>
 app.UseDefaultFiles();
 app.UseStaticFiles();
 
-app.MapPost("/api/setup", async Task<IResult> (PasswordSetupInput input, AdminPasswordStore passwords, ServerStore store, HttpContext ctx) =>
+app.MapPost("/api/setup", async Task<IResult> (PasswordSetupInput input, AdminPasswordStore passwords, ServerStore store, AutoBackupService autoBackup, HttpContext ctx) =>
 {
     var ip = ClientIp(ctx);
     var error = ValidatePassword(input.NewPassword, input.ConfirmPassword);
@@ -333,6 +335,7 @@ app.MapPost("/api/setup", async Task<IResult> (PasswordSetupInput input, AdminPa
         store.Audit("web", "-", "auth.setup", "blocked", "尝试重复初始化管理员密码（已拒绝）", clientIp: ip, alwaysRecordDetail: true);
         return TypedResults.BadRequest(new ErrorResponse("管理员密码已设置，请直接登录。"));
     }
+    try { autoBackup.EnsureArmedWithLoginPassword(input.NewPassword!, version); } catch { }
     var epoch = store.GetSessionEpoch();
     store.RecordKnownLoginIp(ip);
     var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version), new Claim("session-epoch", epoch)], CookieAuthenticationDefaults.AuthenticationScheme);
@@ -341,7 +344,7 @@ app.MapPost("/api/setup", async Task<IResult> (PasswordSetupInput input, AdminPa
     return TypedResults.Ok(new OkResponse(true));
 }).RequireRateLimiting("login");
 
-app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, MfaSecurityService mfa, PushApprovalService pushApprove, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordStore passwords, ServerStore store, MfaSecurityService mfa, PushApprovalService pushApprove, AutoBackupService autoBackup, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
 {
     if (!passwords.IsConfigured) return TypedResults.BadRequest(new ErrorResponse("尚未设置管理员密码，请先完成首次设置。"));
     var ip = ClientIp(ctx);
@@ -374,6 +377,8 @@ app.MapPost("/api/login", async Task<IResult> (LoginInput input, AdminPasswordSt
         }
         return TypedResults.Unauthorized();
     }
+
+    try { autoBackup.EnsureArmedWithLoginPassword(input.Password ?? "", version); } catch { }
 
     if (mfa.IsEnabled)
     {
@@ -880,7 +885,7 @@ api.MapPost("/mfa/step-up/webauthn/verify", (WebAuthnAssertFinishInput input, Mf
 })).RequireRateLimiting("login");
 
 // --- Account & Settings ---
-api.MapPost("/password", async Task<IResult> (PasswordChangeInput input, AdminPasswordStore passwords, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
+api.MapPost("/password", async Task<IResult> (PasswordChangeInput input, AdminPasswordStore passwords, ServerStore store, AutoBackupService autoBackup, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
 {
     var ip = ClientIp(ctx);
     var ua = ctx.Request.Headers.UserAgent.ToString();
@@ -903,6 +908,12 @@ api.MapPost("/password", async Task<IResult> (PasswordChangeInput input, AdminPa
     }
     catch (IOException) { return ServerError("密码保存失败，请检查数据目录权限。"); }
     catch (UnauthorizedAccessException) { return ServerError("密码保存失败，请检查数据目录权限。"); }
+    try
+    {
+        var nextVer = passwords.Authenticate(input.NewPassword!) ?? "";
+        autoBackup.EnsureArmedWithLoginPassword(input.NewPassword!, nextVer, forceRotate: true);
+    }
+    catch { }
     store.RotateSessionEpoch();
     store.Audit("web", "-", "auth.password_change", "success", "管理员密码已修改，全部旧会话已失效", clientIp: ip, alwaysRecordDetail: true);
     notifications.Fire("password", "敏感操作：ServerPilot 管理员密码已修改", $"来源 IP：{ip}\n所有旧会话已强制失效。", highPriority: true);
@@ -947,6 +958,36 @@ api.MapPost("/backup/export", (BackupExportInput input, ServerStore store, Notif
     return TypedResults.Ok(env);
 })).RequireRateLimiting("login");
 api.MapPost("/backup/import", (BackupImportInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.ImportBackup(input.Passphrase ?? "", input.Payload ?? "", input.OverwriteExisting)))).RequireRateLimiting("login");
+
+// --- Scheduled Encrypted Auto-Backup (RSA-2048 hybrid wrapped to admin login password) ---
+api.MapGet("/backups/auto", (AutoBackupService autoBackup) => Safe(() => TypedResults.Ok(autoBackup.GetStatus())));
+api.MapPut("/backups/auto/config", (AutoBackupConfigInput input, AutoBackupService autoBackup) => Safe(() => TypedResults.Ok(autoBackup.UpdateConfig(input))));
+api.MapPost("/backups/auto/arm", (LoginInput input, AdminPasswordStore passwords, AutoBackupService autoBackup) => Safe(() =>
+{
+    var ver = passwords.Authenticate(input.Password ?? "");
+    if (ver is null) throw new UnauthorizedAccessException("管理员登录密码不正确，无法激活自动加密备份。");
+    autoBackup.EnsureArmedWithLoginPassword(input.Password!, ver, forceRotate: true);
+    return TypedResults.Ok(autoBackup.GetStatus());
+})).RequireRateLimiting("login");
+api.MapPost("/backups/auto/run", async (AutoBackupService autoBackup, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await autoBackup.RunNowAsync("manual", ct)))).RequireRateLimiting("login");
+api.MapGet("/backups/auto/{fileName}/download", (string fileName, AutoBackupService autoBackup, HttpContext ctx) => Safe(() =>
+{
+    var (bytes, safeName) = autoBackup.ReadBackupFile(fileName);
+    ctx.Response.Headers.CacheControl = "no-store";
+    return TypedResults.File(bytes, "application/json", safeName);
+}));
+api.MapPost("/backups/auto/{fileName}/restore", (string fileName, AutoBackupRestoreInput input, AutoBackupService autoBackup, ServerStore store) => Safe(() =>
+{
+    var (bytes, _) = autoBackup.ReadBackupFile(fileName);
+    var json = Encoding.UTF8.GetString(bytes);
+    return TypedResults.Ok(store.ImportBackup(input.Passphrase ?? "", json, input.OverwriteExisting));
+})).RequireRateLimiting("login");
+api.MapDelete("/backups/auto/{fileName}", (string fileName, AutoBackupService autoBackup) => Safe(() =>
+{
+    autoBackup.DeleteBackupFile(fileName);
+    return TypedResults.Ok(autoBackup.GetStatus());
+}));
 
 // --- Servers, Snapshots, Import, Batch ---
 api.MapGet("/servers", (ServerStore store) => TypedResults.Ok(store.List()));
@@ -1282,6 +1323,7 @@ foreach (var spaRoute in new[] { "/servers", "/workspace", "/keys", "/batch", "/
 
 app.Lifetime.ApplicationStopping.Register(() =>
 {
+    app.Services.GetRequiredService<AutoBackupService>().Dispose();
     app.Services.GetRequiredService<PushApprovalService>().Dispose();
     app.Services.GetRequiredService<TerminalSessionManager>().Dispose();
     app.Services.GetRequiredService<TierVaultManager>().Dispose();

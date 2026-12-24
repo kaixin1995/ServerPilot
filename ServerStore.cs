@@ -2408,7 +2408,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
     }
 
     // --- System Settings & Notifications ---
-    private string? GetSetting(string key)
+    internal string? GetSetting(string key)
     {
         using var c = Open(); using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT value FROM settings WHERE key=$k";
@@ -2416,7 +2416,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         return cmd.ExecuteScalar() as string;
     }
 
-    private void SetSetting(string key, string value)
+    internal void SetSetting(string key, string value)
     {
         using var c = Open(); using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES($k,$v,$at)";
@@ -2702,6 +2702,56 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
     }
 
     // --- Encrypted Backup Export & Import ---
+    public (BackupBundle Bundle, List<string> SkippedLockedTiers) BuildBackupBundleForAutoBackup()
+    {
+        var servers = new List<BackupServerRecord>();
+        var skippedTiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var prevBatch = BatchDecryptScope.Value;
+        BatchDecryptScope.Value = true;
+        try
+        {
+            foreach (var view in List())
+            {
+                if (view.TierLocked)
+                {
+                    skippedTiers.Add(TierVaultManager.GetTierLabel(view.SecurityTier));
+                    continue;
+                }
+                var stored = Get(view.Id);
+                servers.Add(new(stored.View, stored.Credential));
+            }
+        }
+        finally { BatchDecryptScope.Value = prevBatch; }
+
+        var sharedKeys = new List<BackupSharedKeyRecord>();
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id,name,credential,created_at,algorithm,fingerprint,public_key,has_passphrase,notes,updated_at FROM shared_keys ORDER BY name";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var kid = r.GetString(0);
+                sharedKeys.Add(new(kid, r.GetString(1), Decrypt(r.GetString(2), $"shared_keys.cred:{kid}"), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetInt32(7) != 0, r.GetString(8), r.GetString(9)));
+            }
+        }
+
+        var bundle = new BackupBundle(
+            1,
+            DateTimeOffset.UtcNow.ToString("O"),
+            servers,
+            sharedKeys,
+            ListSnippets(),
+            GetAuditRecordDetails(),
+            GetAllowAdminPasswordForMcp(),
+            GetCommandGuardEnabled(),
+            GetCommandGuardBlockMcpHighRisk(),
+            GetCommandGuardCustomRules(),
+            GetAllowDirectConnect(),
+            GetStagingRetentionHours());
+        return (bundle, skippedTiers.ToList());
+    }
+
     public BackupEnvelope ExportBackup(string passphrase)
     {
         if (string.IsNullOrWhiteSpace(passphrase) || passphrase.Length is < 8 or > 1024)
@@ -2777,32 +2827,44 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         BackupEnvelope envelope;
         try { envelope = JsonSerializer.Deserialize(envelopeJson, StorageJsonContext.Default.BackupEnvelope) ?? throw new ArgumentException("备份文件格式无效。"); }
         catch { throw new ArgumentException("备份文件 JSON 格式无效。"); }
-        if (envelope.Version != 1) throw new ArgumentException("不支持的备份版本。");
+        if (envelope.Version is not (1 or 2)) throw new ArgumentException("不支持的备份版本。");
 
-        byte[] salt, nonce, tag, cipher;
-        try
-        {
-            salt = Convert.FromBase64String(envelope.Salt);
-            nonce = Convert.FromBase64String(envelope.Nonce);
-            tag = Convert.FromBase64String(envelope.Tag);
-            cipher = Convert.FromBase64String(envelope.Ciphertext);
-        }
-        catch { throw new ArgumentException("备份文件数据损坏。"); }
-
-        var derivedKey = DeriveBackupKey(passphrase, salt);
-        var plain = new byte[cipher.Length];
         BackupBundle bundle;
-        try
+        if (envelope.Version == 2)
         {
-            using var aes = new AesGcm(derivedKey, 16);
-            aes.Decrypt(nonce, cipher, tag, plain);
-            bundle = JsonSerializer.Deserialize(plain, StorageJsonContext.Default.BackupBundle) ?? throw new ArgumentException("备份内容无效。");
+            var plainV2 = AutoBackupService.DecryptEnvelopeV2(envelope, passphrase);
+            try
+            {
+                bundle = JsonSerializer.Deserialize(plainV2, StorageJsonContext.Default.BackupBundle) ?? throw new ArgumentException("备份内容无效。");
+            }
+            finally { CryptographicOperations.ZeroMemory(plainV2); }
         }
-        catch (CryptographicException) { throw new ArgumentException("备份口令不正确或备份文件已损坏。"); }
-        finally
+        else
         {
-            CryptographicOperations.ZeroMemory(plain);
-            CryptographicOperations.ZeroMemory(derivedKey);
+            byte[] salt, nonce, tag, cipher;
+            try
+            {
+                salt = Convert.FromBase64String(envelope.Salt);
+                nonce = Convert.FromBase64String(envelope.Nonce);
+                tag = Convert.FromBase64String(envelope.Tag);
+                cipher = Convert.FromBase64String(envelope.Ciphertext);
+            }
+            catch { throw new ArgumentException("备份文件数据损坏。"); }
+
+            var derivedKey = DeriveBackupKey(passphrase, salt);
+            var plain = new byte[cipher.Length];
+            try
+            {
+                using var aes = new AesGcm(derivedKey, 16);
+                aes.Decrypt(nonce, cipher, tag, plain);
+                bundle = JsonSerializer.Deserialize(plain, StorageJsonContext.Default.BackupBundle) ?? throw new ArgumentException("备份内容无效。");
+            }
+            catch (CryptographicException) { throw new ArgumentException("备份口令不正确或备份文件已损坏。"); }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plain);
+                CryptographicOperations.ZeroMemory(derivedKey);
+            }
         }
 
         int serversImported = 0, serversSkipped = 0, keysImported = 0, snippetsImported = 0;

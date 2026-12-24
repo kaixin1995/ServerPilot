@@ -280,7 +280,52 @@ public sealed record UnblockIpInput(string? Ip, string? Scope = null);
 
 public sealed record BackupExportInput(string? Passphrase);
 public sealed record BackupImportInput(string? Passphrase, string? Payload, bool OverwriteExisting = false);
-public sealed record BackupEnvelope(int Version, string CreatedAt, string Salt, string Nonce, string Tag, string Ciphertext);
+public sealed record BackupEnvelope(
+    int Version,
+    string CreatedAt,
+    string Salt,
+    string Nonce,
+    string Tag,
+    string Ciphertext,
+    string? WrappedDek = null,
+    SealedKeySlot? WrappedPrivKey = null,
+    string? KeyHint = null);
+internal sealed record AutoBackupKeyPairFile(
+    int Version,
+    string PublicKeySpkiB64,
+    SealedKeySlot WrappedPrivKey,
+    string PasswordVersion,
+    string CreatedAt,
+    string UpdatedAt);
+public sealed record AutoBackupConfig(bool Enabled, int IntervalHours, int MaxRetention, bool SendToTelegram, string ExtraDirectory, string? LastRunAt, string LastResult);
+public sealed record AutoBackupConfigInput(bool Enabled, int IntervalHours = 24, int MaxRetention = 14, bool SendToTelegram = true, string? ExtraDirectory = null);
+public sealed record AutoBackupFileView(string FileName, long Size, string CreatedAt);
+public sealed record AutoBackupStatusView(
+    bool Enabled,
+    bool Armed,
+    int IntervalHours,
+    int MaxRetention,
+    bool SendToTelegram,
+    bool TelegramReady,
+    string ExtraDirectory,
+    string? LastRunAt,
+    string LastResult,
+    string? NextRunAt,
+    int BackupCount,
+    List<AutoBackupFileView> Files);
+public sealed record AutoBackupRunResult(
+    bool Ok,
+    string FileName,
+    long Size,
+    int ServerCount,
+    int SharedKeyCount,
+    int SnippetCount,
+    bool TelegramSent,
+    bool ExtraCopied,
+    List<string> SkippedLockedTiers,
+    string Summary,
+    AutoBackupStatusView Status);
+public sealed record AutoBackupRestoreInput(string? Passphrase, bool OverwriteExisting = false);
 public sealed record BackupServerRecord(ServerView View, Credential Credential);
 public sealed record BackupSharedKeyRecord(string Id, string Name, Credential Credential, string CreatedAt, string Algorithm = "", string Fingerprint = "", string PublicKey = "", bool HasPassphrase = false, string Notes = "", string UpdatedAt = "");
 public sealed record BackupBundle(
@@ -367,7 +412,7 @@ public sealed record PushApproveCompleteLoginInput(string? MfaToken, string? Tic
 
 // --- Internal Storage Records ---
 internal sealed record PasswordFile(string Salt, string Hash, int Iterations = 150_000);
-internal sealed record SealedKeySlot(string Salt, string Nonce, string Tag, string Ciphertext, int Iterations);
+public sealed record SealedKeySlot(string Salt, string Nonce, string Tag, string Ciphertext, int Iterations);
 internal sealed record SealedVaultFile(int Version, string CreatedAt, string UpdatedAt, string KeyId, int KdfIterations, SealedKeySlot PrimarySlot, SealedKeySlot RecoverySlot);
 public sealed record VaultStatusView(string KeyMode, string KeyModeLabel, string RiskLevel, string RiskSummary, bool SealEnabled, bool IsSealed, string KeyId, int KdfIterations, int EncryptedCredentialCount, int EncryptedNotesCount, int EncryptedSnapshotCount, int LegacyPlaintextCount, string? UpdatedAt, string? UnsealedAt, string? LastAutoBackupAt, bool ExternalKeyConfigured);
 public sealed record VaultEnableSealInput(string? MasterPassphrase, string? ConfirmPassphrase);
@@ -426,6 +471,7 @@ public sealed record KeyVaultManifest(int Version, string ExportedAt, string Cip
 [JsonSerializable(typeof(NotificationConfig))]
 [JsonSerializable(typeof(BackupBundle))]
 [JsonSerializable(typeof(BackupEnvelope))]
+[JsonSerializable(typeof(AutoBackupKeyPairFile))]
 [JsonSerializable(typeof(KeyVaultBackupBundle))]
 [JsonSerializable(typeof(KeyVaultManifest))]
 internal sealed partial class StorageJsonContext : JsonSerializerContext;
@@ -610,6 +656,12 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(PushApproveDecideInput))]
 [JsonSerializable(typeof(PushApproveDecideResult))]
 [JsonSerializable(typeof(PushApproveCompleteLoginInput))]
+[JsonSerializable(typeof(AutoBackupConfigInput))]
+[JsonSerializable(typeof(AutoBackupFileView))]
+[JsonSerializable(typeof(List<AutoBackupFileView>))]
+[JsonSerializable(typeof(AutoBackupStatusView))]
+[JsonSerializable(typeof(AutoBackupRunResult))]
+[JsonSerializable(typeof(AutoBackupRestoreInput))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]

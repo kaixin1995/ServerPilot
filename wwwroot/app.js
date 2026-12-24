@@ -3699,6 +3699,7 @@ async function loadSettings() {
       }
       $('#revoke-trusted-device-btn')?.classList.toggle('hidden', !sess?.deviceTrusted);
     } catch {}
+    await loadAutoBackupStatus();
     $('#set-notify-enabled').checked = n.enabled;
     const notifyPill = $('#stab-badge-notify');
     if (notifyPill) {
@@ -4824,6 +4825,149 @@ $('#test-notify-btn').onclick = async e => {
   } catch (err) { toast(err.message); }
   finally { e.target.disabled = false; }
 };
+
+async function loadAutoBackupStatus() {
+  if (!$('#auto-backup-form')) return;
+  try {
+    const st = await api('/api/backups/auto');
+    renderAutoBackupStatus(st);
+  } catch {}
+}
+
+function renderAutoBackupStatus(st) {
+  if (!st) return;
+  if ($('#ab-enabled')) $('#ab-enabled').checked = !!st.enabled;
+  if ($('#ab-interval')) {
+    const sel = $('#ab-interval');
+    const val = String(st.intervalHours || 24);
+    if (![...sel.options].some(o => o.value === val)) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = `每 ${val} 小时`;
+      sel.appendChild(opt);
+    }
+    sel.value = val;
+  }
+  if ($('#ab-retention')) $('#ab-retention').value = st.maxRetention || 14;
+  if ($('#ab-send-tg')) $('#ab-send-tg').checked = !!st.sendToTelegram;
+  if ($('#ab-extra-dir')) $('#ab-extra-dir').value = st.extraDirectory || '';
+  $('#ab-arm-box')?.classList.toggle('hidden', !!st.armed);
+
+  const badges = $('#ab-status-badges');
+  if (badges) {
+    badges.innerHTML = `
+      <span class="badge ${st.enabled ? 'ok' : ''}">${st.enabled ? '定时备份已启用' : '定时备份已暂停'}</span>
+      <span class="badge ${st.armed ? 'ok' : 'warn'}">${st.armed ? '登录密码公钥已就绪' : '待激活（重新登录或下方激活）'}</span>
+      <span class="badge blue">本地保留：${st.backupCount || 0} / ${st.maxRetention || 14} 份</span>
+      <span class="badge ${st.sendToTelegram && st.telegramReady ? 'ok' : ''}">Telegram 异地：${st.sendToTelegram ? (st.telegramReady ? '已就绪' : '需先配置 Telegram') : '未开启'}</span>
+      ${st.nextRunAt ? `<span class="badge">下次计划：${escapeHtml(fmtDate(st.nextRunAt))}</span>` : ''}`;
+  }
+  if ($('#ab-last-result')) {
+    $('#ab-last-result').textContent = st.lastRunAt
+      ? `最近备份：${fmtDate(st.lastRunAt)} · ${st.lastResult || '成功'}`
+      : '尚未执行过自动备份。';
+  }
+  const listEl = $('#ab-file-list');
+  if (listEl) {
+    const files = st.files || [];
+    listEl.innerHTML = files.length
+      ? `<div class="table-wrap" style="max-height:220px;overflow-y:auto;border:1px solid var(--line);border-radius:10px">
+          <table>
+            <thead><tr><th>备份文件名</th><th style="width:90px">大小</th><th style="width:170px">生成时间</th><th style="width:165px;text-align:right">操作</th></tr></thead>
+            <tbody>${files.map(f => `<tr>
+              <td class="mono" style="font-size:12px">${escapeHtml(f.fileName)}</td>
+              <td class="mono" style="font-size:12px;white-space:nowrap">${fmtBytes(f.size)}</td>
+              <td style="font-size:12px;white-space:nowrap">${escapeHtml(fmtDate(f.createdAt))}</td>
+              <td style="text-align:right;white-space:nowrap">
+                <a class="link-button" href="/api/backups/auto/${encodeURIComponent(f.fileName)}/download" style="margin-right:8px">下载</a>
+                <button type="button" class="link-button" data-ab-restore="${escapeHtml(f.fileName)}" style="margin-right:8px">恢复</button>
+                <button type="button" class="link-button danger" data-ab-delete="${escapeHtml(f.fileName)}">删除</button>
+              </td>
+            </tr>`).join('')}</tbody>
+          </table>
+        </div>`
+      : '<p class="footnote">暂无本地自动备份记录，点击右上角「立即备份一次」即可生成首份加密备份。</p>';
+  }
+}
+
+$('#auto-backup-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  try {
+    const st = await api('/api/backups/auto/config', {
+      method: 'PUT',
+      body: {
+        enabled: !!$('#ab-enabled')?.checked,
+        intervalHours: Number($('#ab-interval')?.value || 24),
+        maxRetention: Number($('#ab-retention')?.value || 14),
+        sendToTelegram: !!$('#ab-send-tg')?.checked,
+        extraDirectory: ($('#ab-extra-dir')?.value || '').trim()
+      }
+    });
+    renderAutoBackupStatus(st);
+    toast('自动定时加密备份策略已保存');
+  } catch (err) { toast(err.message); }
+  finally { if (b) b.disabled = false; }
+});
+
+$('#ab-arm-btn')?.addEventListener('click', async e => {
+  const b = e.currentTarget;
+  const pwd = $('#ab-arm-password')?.value || '';
+  if (!pwd) return toast('请输入当前管理员登录密码');
+  b.disabled = true;
+  try {
+    const st = await api('/api/backups/auto/arm', { method: 'POST', body: { password: pwd } });
+    if ($('#ab-arm-password')) $('#ab-arm-password').value = '';
+    renderAutoBackupStatus(st);
+    toast('已绑定登录密码公钥，自动加密备份已激活！');
+  } catch (err) { toast(err.message); }
+  finally { b.disabled = false; }
+});
+
+$('#ab-run-now-btn')?.addEventListener('click', async e => {
+  const b = e.currentTarget;
+  b.disabled = true;
+  b.textContent = '⏳ 正在加密备份…';
+  try {
+    const res = await api('/api/backups/auto/run', { method: 'POST', body: {} });
+    renderAutoBackupStatus(res.status);
+    toast(`已生成加密备份：${res.fileName}${res.telegramSent ? '（已同步发至 Telegram）' : ''}`);
+  } catch (err) { toast(err.message); }
+  finally {
+    b.disabled = false;
+    b.textContent = '💾 立即备份一次';
+  }
+});
+
+$('#ab-file-list')?.addEventListener('click', async e => {
+  const delBtn = e.target.closest('[data-ab-delete]');
+  if (delBtn) {
+    const fn = delBtn.dataset.abDelete;
+    if (!confirm(`确认删除本地备份文件「${fn}」？`)) return;
+    try {
+      const st = await api(`/api/backups/auto/${encodeURIComponent(fn)}`, { method: 'DELETE' });
+      renderAutoBackupStatus(st);
+      toast(`已删除备份：${fn}`);
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  const restBtn = e.target.closest('[data-ab-restore]');
+  if (restBtn) {
+    const fn = restBtn.dataset.abRestore;
+    const pwd = prompt(`输入生成备份「${fn}」时的管理员登录密码以解密恢复：`);
+    if (!pwd) return;
+    const overwrite = confirm('是否覆盖同名的现有服务器、密钥与片段？（点「取消」仅补齐缺失项）');
+    try {
+      const r = await api(`/api/backups/auto/${encodeURIComponent(fn)}/restore`, {
+        method: 'POST',
+        body: { passphrase: pwd, overwriteExisting: overwrite }
+      });
+      await Promise.all([loadSharedKeys(), loadServers(), loadSnippets(), loadSettings()]);
+      toast(`恢复完成：服务器 ${r.serversImported} 台（跳过 ${r.serversSkipped} 台）、共享密钥 ${r.sharedKeysImported} 个`);
+    } catch (err) { toast(err.message); }
+  }
+});
 
 $('#backup-export-form').onsubmit = async e => {
   e.preventDefault();
