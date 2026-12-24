@@ -238,6 +238,33 @@ public sealed class VaultKeyManager : IDisposable
         lock (_lock) _activeKmsLeaseId = leaseId;
     }
 
+    public void SyncZeroGateCredentialsIfKmsMode(string issuerUrl, string clientId, string clientSecret)
+    {
+        if (string.IsNullOrWhiteSpace(issuerUrl) || string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
+            return;
+        lock (_lock)
+        {
+            if (_keyMode != "zerogate_kms" || _sealedMeta is null) return;
+            var normIssuer = issuerUrl.Trim().TrimEnd('/');
+            var normCid = clientId.Trim();
+            var normSec = clientSecret.Trim();
+            if (string.Equals(_sealedMeta.ZeroGateIssuerUrl, normIssuer, StringComparison.Ordinal)
+                && string.Equals(_sealedMeta.ZeroGateClientId, normCid, StringComparison.Ordinal)
+                && string.Equals(_sealedMeta.ZeroGateClientSecret, normSec, StringComparison.Ordinal))
+                return;
+
+            var nextFile = _sealedMeta with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow.ToString("O"),
+                ZeroGateIssuerUrl = normIssuer,
+                ZeroGateClientId = normCid,
+                ZeroGateClientSecret = normSec
+            };
+            WriteSealedFileAtomic(nextFile);
+            _sealedMeta = nextFile;
+        }
+    }
+
     public (string KeyMode, string KeyModeLabel, string RiskLevel, string RiskSummary, bool SealEnabled, bool IsSealed, string KeyId, int KdfIterations, string? UpdatedAt, string? UnsealedAt, bool ExternalKeyConfigured, bool ZeroGateKmsEnabled, string? ZeroGateKmsKeyId, string? ZeroGateKmsLeaseId, bool EnvKeyStillPresent) GetSnapshot()
     {
         lock (_lock)

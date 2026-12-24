@@ -1049,10 +1049,13 @@ api.MapPost("/mfa/step-up/webauthn/verify", (WebAuthnAssertFinishInput input, Mf
 
 // --- External Zero-Trust OIDC & Approval Center (ZeroGate) ---
 api.MapGet("/external-auth/config", (ServerStore store) => Safe(() => TypedResults.Ok(store.GetExternalAuthConfigView())));
-api.MapPut("/external-auth/config", (ExternalAuthConfigInput input, ServerStore store, ExternalAuthService externalAuth) => Safe(() =>
+api.MapPut("/external-auth/config", (ExternalAuthConfigInput input, ServerStore store, ExternalAuthService externalAuth, VaultKeyManager vault) => Safe(() =>
 {
     var res = store.SaveExternalAuthConfig(input);
     externalAuth.InvalidateCache();
+    var fullCfg = store.GetExternalAuthConfig();
+    if (fullCfg.Enabled && vault.IsZeroGateKmsMode)
+        vault.SyncZeroGateCredentialsIfKmsMode(fullCfg.IssuerUrl, fullCfg.ClientId, fullCfg.ClientSecret);
     return TypedResults.Ok(res);
 }));
 api.MapPost("/external-auth/test", async (ExternalAuthService externalAuth, CancellationToken ct) =>

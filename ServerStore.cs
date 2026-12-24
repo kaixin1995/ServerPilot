@@ -487,7 +487,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         tx.Commit();
         var detail = $"已切换为 ZeroGate SSH CA 短期证书认证（零静态私钥 · CA {caFingerprint}）{(clearHistory ? " · 已清除旧静态凭证历史" : " · 旧凭证已归档可回滚")}";
         Audit(actor, server.View.Name, "server.enable_ssh_ca", "success", detail, alwaysRecordDetail: true);
-        ServerChanged?.Invoke(server.View.Id);
+        try { ServerChanged?.Invoke(server.View.Id); } catch { }
     }
 
     public void ApplyUniqueKeyRotation(string serverId, string privateKeyPem, string? passphrase, string fingerprint, bool restrictedFromIp, bool removedOldKey, string actor)
@@ -509,7 +509,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         tx.Commit();
         var detail = $"已切换为一机一密（Ed25519 · {fingerprint}）{(string.IsNullOrEmpty(passphrase) ? "" : " · 含私钥口令")}{(restrictedFromIp ? " · 已绑定来源 IP" : "")}{(removedOldKey ? " · 已移除旧公钥" : " · 保留旧登录方式防失联")}（原凭证已归档可回滚）";
         Audit(actor, server.View.Name, "server.rotate_unique_key", "success", detail, alwaysRecordDetail: true);
-        ServerChanged?.Invoke(server.View.Id);
+        try { ServerChanged?.Invoke(server.View.Id); } catch { }
     }
 
     private void ArchiveServerCredential(SqliteConnection c, StoredServer prev, string reason, string? targetTier = null, SqliteTransaction? tx = null)
@@ -573,11 +573,13 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             var authType = r.GetString(3);
             var skid = r.GetString(4);
             var skname = r.GetString(5);
-            var summary = authType == "password"
-                ? "SSH 密码认证"
-                : !string.IsNullOrEmpty(skid)
-                    ? $"共享密钥：{(string.IsNullOrEmpty(skname) ? skid : skname)}"
-                    : "服务器独立私钥";
+            var summary = authType == "sshCert"
+                ? "ZeroGate SSH CA 短期证书（零静态私钥）"
+                : authType == "password"
+                    ? "SSH 密码认证"
+                    : !string.IsNullOrEmpty(skid)
+                        ? $"共享密钥：{(string.IsNullOrEmpty(skname) ? skid : skname)}"
+                        : "服务器独立私钥";
             list.Add(new(r.GetString(0), r.GetString(1), r.GetString(2), authType, skid, skname, summary, r.GetString(6), r.GetString(7)));
         }
         return list;
