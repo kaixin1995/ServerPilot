@@ -63,6 +63,7 @@ public sealed class SshOperations : IDisposable
     private readonly NotificationService notifications;
     private readonly CommandApprovalService approvals;
     private readonly PushApprovalService pushApprovals;
+    private readonly ExternalAuthService externalAuth;
     private readonly StagingDownloadTokenService downloadTokens;
     private readonly ILogger<SshOperations> logger;
 
@@ -80,7 +81,7 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, PushApprovalService pushApprovals, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, PushApprovalService pushApprovals, ExternalAuthService externalAuth, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
@@ -90,6 +91,7 @@ public sealed class SshOperations : IDisposable
         this.notifications = notifications;
         this.approvals = approvals;
         this.pushApprovals = pushApprovals;
+        this.externalAuth = externalAuth;
         this.downloadTokens = downloadTokens;
         this.logger = logger;
         ReloadSnapshotsFromStore();
@@ -806,18 +808,24 @@ public sealed class SshOperations : IDisposable
                 return;
             }
 
-            var (pendingId, _, _) = approvals.CreateOrAttachPending(
+            var (pendingId, waitTask, _) = approvals.CreateOrAttachPending(
                 actor, clientName, clientIp, serverLabel, match.Level, match.Rule, match.Reason, analysis.Summary, analysis.Impact, command);
 
-            if (pushApprovals.GetCapability().Enabled)
+            var externalBridged = await externalAuth.TryBridgeCommandApprovalAsync(
+                pendingId, waitTask, serverLabel, actor, clientName, clientIp, match.Rule, analysis.Summary, analysis.Impact, command, approvals, ct);
+
+            if (!externalBridged)
             {
-                pushApprovals.TryFireForCommandApproval(
-                    pendingId, serverLabel, actor, clientName, clientIp, match.Rule, analysis.Summary, analysis.Impact, command, ambient?.BaseUrl);
-            }
-            else
-            {
-                notifications.Fire("guard", $"AI 高危命令等待审批（{serverLabel}）",
-                    $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n含义：{analysis.Summary}\n影响：{analysis.Impact}\n命中规则：{match.Rule}\n原命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。", highPriority: true);
+                if (pushApprovals.GetCapability().Enabled)
+                {
+                    pushApprovals.TryFireForCommandApproval(
+                        pendingId, serverLabel, actor, clientName, clientIp, match.Rule, analysis.Summary, analysis.Impact, command, ambient?.BaseUrl);
+                }
+                else
+                {
+                    notifications.Fire("guard", $"AI 高危命令等待审批（{serverLabel}）",
+                        $"客户端：{(string.IsNullOrEmpty(clientName) ? actor : clientName)} ({clientIp})\n含义：{analysis.Summary}\n影响：{analysis.Impact}\n命中规则：{match.Rule}\n原命令：{ServerStore.RedactDetail(command)}\n请在 ServerPilot Web 控制台点击「批准」或「拒绝」（90 秒内有效）。", highPriority: true);
+                }
             }
 
             var (outcome, approvalId) = await approvals.WaitForApprovalAsync(

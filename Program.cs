@@ -66,6 +66,7 @@ builder.Services.AddSingleton<ServerStore>();
 builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddSingleton<CommandApprovalService>();
 builder.Services.AddSingleton<PushApprovalService>();
+builder.Services.AddSingleton<ExternalAuthService>();
 builder.Services.AddSingleton<AutoBackupService>();
 builder.Services.AddSingleton<PanelSecurityService>();
 builder.Services.AddHostedService<AuditCleanupService>();
@@ -300,6 +301,7 @@ app.Use(async (ctx, next) =>
             || ctx.Request.Path.Equals("/api/login/mfa", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.StartsWithSegments("/api/mfa/webauthn/login", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.StartsWithSegments("/api/push-approve", StringComparison.OrdinalIgnoreCase)
+            || ctx.Request.Path.StartsWithSegments("/api/auth/oidc", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/logout", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/setup", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/vault/status", StringComparison.OrdinalIgnoreCase)
@@ -565,12 +567,71 @@ app.MapPost("/api/mfa/webauthn/login/verify", async Task<IResult> (WebAuthnAsser
     return TypedResults.Ok(new LoginResponse(true));
 }).RequireRateLimiting("login");
 
-app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, MfaSecurityService mfa, PushApprovalService pushApprove, ServerStore store, HttpContext ctx) =>
+app.MapGet("/api/auth/oidc/login", async Task<IResult> (AdminPasswordStore passwords, ExternalAuthService externalAuth, PanelSecurityService security, HttpContext ctx, CancellationToken ct) =>
+{
+    var ip = ClientIp(ctx);
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString(locked.Reason));
+    if (!passwords.IsConfigured)
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString("请先完成首次管理员密码设置后再使用外置认证登录。"));
+    try
+    {
+        var callbackUrl = $"{ctx.Request.Scheme}://{ctx.Request.Host}/api/auth/oidc/callback";
+        var authUrl = await externalAuth.BeginOidcLoginAsync(ip, callbackUrl, ct);
+        return TypedResults.Redirect(authUrl);
+    }
+    catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+    {
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString(ex.Message));
+    }
+    catch (Exception ex)
+    {
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString(Errors.Public(ex)));
+    }
+}).RequireRateLimiting("login");
+
+app.MapGet("/api/auth/oidc/callback", async Task<IResult> (string? code, string? state, string? error, string? error_description, AdminPasswordStore passwords, ExternalAuthService externalAuth, ServerStore store, NotificationService notifications, PanelSecurityService security, HttpContext ctx, CancellationToken ct) =>
+{
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip);
+    if (locked.IsLocked)
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString(locked.Reason));
+    if (!string.IsNullOrWhiteSpace(error))
+    {
+        var detail = string.IsNullOrWhiteSpace(error_description) ? error : $"{error}: {error_description}";
+        store.Audit("web", "-", "auth.oidc", "failed", $"外置零信任中心拒绝登录：{detail}", clientIp: ip, alwaysRecordDetail: true);
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString($"外置认证未通过：{detail}"));
+    }
+    var version = passwords.Version;
+    if (string.IsNullOrEmpty(version))
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString("请先完成首次管理员密码设置。"));
+    try
+    {
+        var user = await externalAuth.CompleteOidcCallbackAsync(code ?? "", state ?? "", ip, ct);
+        var cfg = externalAuth.GetConfigSafe();
+        var providerName = string.IsNullOrWhiteSpace(cfg.DisplayName) ? "外置零信任中心" : cfg.DisplayName;
+        await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, $"{providerName} OIDC ({user.Username})");
+        return TypedResults.Redirect("/");
+    }
+    catch (Exception ex)
+    {
+        var msg = ex is UnauthorizedAccessException or InvalidOperationException or ArgumentException ? ex.Message : Errors.Public(ex);
+        store.Audit("web", "-", "auth.oidc", "failed", $"外置 OIDC 回调校验失败：{msg} · UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+        return TypedResults.Redirect("/?oidc_error=" + Uri.EscapeDataString(msg));
+    }
+}).RequireRateLimiting("login");
+
+app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, MfaSecurityService mfa, PushApprovalService pushApprove, ExternalAuthService externalAuth, ServerStore store, HttpContext ctx) =>
 {
     var pushCap = pushApprove.GetCapability();
     var ua = ctx.Request.Headers.UserAgent.ToString();
     var trustedDays = store.GetTrustedDeviceDays();
     var deviceTrusted = trustedDays > 0 && mfa.VerifyTrustedDeviceToken(ctx.Request.Cookies[MfaSecurityService.TrustedDeviceCookieName], store.GetSessionEpoch(), ua);
+    var extCfg = externalAuth.GetConfigSafe();
+    var extEnabled = !vault.IsSealed && externalAuth.IsOidcLoginEnabled;
+    var extApprovals = !vault.IsSealed && externalAuth.IsApprovalHubEnabled;
     return TypedResults.Ok(new SessionResponse(
         ctx.User.Identity?.IsAuthenticated == true,
         !passwords.IsConfigured,
@@ -583,7 +644,10 @@ app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault,
         pushCap.Enabled,
         pushCap.ActiveChannels,
         deviceTrusted,
-        trustedDays));
+        trustedDays,
+        extEnabled,
+        extEnabled ? (string.IsNullOrWhiteSpace(extCfg.DisplayName) ? "ZeroGate 零信任中心" : extCfg.DisplayName) : "",
+        extApprovals));
 });
 app.MapPost("/api/logout", async (HttpContext ctx) => { await ctx.SignOutAsync(); return TypedResults.Ok(); }).RequireAuthorization();
 
@@ -883,6 +947,21 @@ api.MapPost("/mfa/step-up/webauthn/verify", (WebAuthnAssertFinishInput input, Mf
     mfa.FinishPasskeyAssertion(input.ChallengeId ?? "", input.CredentialId ?? "", input.ClientDataJson ?? "", input.AuthenticatorData ?? "", input.Signature ?? "", origin, rpId);
     return TypedResults.Ok(new MfaStepUpResult(mfa.IssueStepUpToken(ClientIp(ctx)), 120));
 })).RequireRateLimiting("login");
+
+// --- External Zero-Trust OIDC & Approval Center (ZeroGate) ---
+api.MapGet("/external-auth/config", (ServerStore store) => Safe(() => TypedResults.Ok(store.GetExternalAuthConfigView())));
+api.MapPut("/external-auth/config", (ExternalAuthConfigInput input, ServerStore store, ExternalAuthService externalAuth) => Safe(() =>
+{
+    var res = store.SaveExternalAuthConfig(input);
+    externalAuth.InvalidateCache();
+    return TypedResults.Ok(res);
+}));
+api.MapPost("/external-auth/test", async (ExternalAuthService externalAuth, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await externalAuth.TestConnectionAsync(ct))));
+api.MapPost("/external-auth/step-up/start", async (ExternalStepUpStartInput input, ExternalAuthService externalAuth, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await externalAuth.StartStepUpAsync(input.ActionTitle ?? "", input.ActionDetail ?? "", ClientIp(ctx), ct)))).RequireRateLimiting("login");
+api.MapGet("/external-auth/step-up/{id}/status", async (string id, ExternalAuthService externalAuth, MfaSecurityService mfa, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await externalAuth.CheckStepUpStatusAsync(id, ClientIp(ctx), mfa, ct))));
 
 // --- Account & Settings ---
 api.MapPost("/password", async Task<IResult> (PasswordChangeInput input, AdminPasswordStore passwords, ServerStore store, AutoBackupService autoBackup, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
@@ -1324,6 +1403,7 @@ foreach (var spaRoute in new[] { "/servers", "/workspace", "/keys", "/batch", "/
 app.Lifetime.ApplicationStopping.Register(() =>
 {
     app.Services.GetRequiredService<AutoBackupService>().Dispose();
+    app.Services.GetRequiredService<ExternalAuthService>().Dispose();
     app.Services.GetRequiredService<PushApprovalService>().Dispose();
     app.Services.GetRequiredService<TerminalSessionManager>().Dispose();
     app.Services.GetRequiredService<TierVaultManager>().Dispose();

@@ -12,7 +12,7 @@ public sealed record PasswordSetupInput(string? NewPassword, string? ConfirmPass
 public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPassword, string? ConfirmPassword);
 public sealed record OkResponse(bool Ok);
 public sealed record LoginResponse(bool Ok, bool MfaRequired = false, string? MfaToken = null, bool TotpEnabled = false, bool PasskeyEnabled = false, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool TrustedDeviceUsed = false);
-public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool DeviceTrusted = false, int TrustedDeviceDays = 7);
+public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool DeviceTrusted = false, int TrustedDeviceDays = 7, bool ExternalAuthEnabled = false, string ExternalAuthName = "", bool ExternalAuthApprovals = false);
 public sealed record PasswordChangedResponse(bool Changed);
 public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null, bool VaultSealed = false, string? LockedTier = null, bool MfaRequired = false);
 
@@ -410,6 +410,19 @@ public sealed record PushApproveDecideInput(string? Token, bool Approve);
 public sealed record PushApproveDecideResult(bool Ok, string Status, string Message);
 public sealed record PushApproveCompleteLoginInput(string? MfaToken, string? TicketId, bool TrustDevice = false);
 
+// --- External Zero-Trust OIDC & Approval Center (ZeroGate) ---
+public sealed record ExternalAuthConfig(bool Enabled, string DisplayName, string IssuerUrl, string ClientId, string ClientSecret, string AllowedSubjects, bool UseForApprovals)
+{
+    public static readonly ExternalAuthConfig Disabled = new(false, "ZeroGate 零信任中心", "", "", "", "", true);
+}
+public sealed record ExternalAuthConfigView(bool Enabled, string DisplayName, string IssuerUrl, string ClientId, bool HasClientSecret, string AllowedSubjects, bool UseForApprovals);
+public sealed record ExternalAuthConfigInput(bool Enabled, string? DisplayName, string? IssuerUrl, string? ClientId, string? ClientSecret, string? AllowedSubjects, bool UseForApprovals = true);
+public sealed record ExternalAuthTestResult(bool Ok, string Message, string? Issuer = null, string? AuthorizationEndpoint = null, string? TokenEndpoint = null, string? JwksUri = null, int JwksKeyCount = 0);
+public sealed record ExternalStepUpStartInput(string? ActionTitle = null, string? ActionDetail = null);
+public sealed record ExternalStepUpStartResult(string TicketId, List<string> ChannelsSent, string ApprovePageUrl, int ExpiresInSeconds, string ExpiresAt);
+public sealed record ExternalStepUpStatusView(string TicketId, string Status, List<string> ChannelsSent, string DecidedBy, string DecidedVia, string? StepUpToken, int RemainingSeconds, string ApprovePageUrl);
+internal sealed record ZeroGateApprovalCreatePayload(string ActionTitle, string ActionDetail, string RiskLevel, string SourceIp, string Actor, string TargetResource, int TtlSeconds, string Channel);
+
 // --- Internal Storage Records ---
 internal sealed record PasswordFile(string Salt, string Hash, int Iterations = 150_000);
 public sealed record SealedKeySlot(string Salt, string Nonce, string Tag, string Ciphertext, int Iterations);
@@ -469,6 +482,7 @@ public sealed record KeyVaultManifest(int Version, string ExportedAt, string Cip
 [JsonSerializable(typeof(MfaConfigFile))]
 [JsonSerializable(typeof(Credential))]
 [JsonSerializable(typeof(NotificationConfig))]
+[JsonSerializable(typeof(ExternalAuthConfig))]
 [JsonSerializable(typeof(BackupBundle))]
 [JsonSerializable(typeof(BackupEnvelope))]
 [JsonSerializable(typeof(AutoBackupKeyPairFile))]
@@ -662,6 +676,13 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(AutoBackupStatusView))]
 [JsonSerializable(typeof(AutoBackupRunResult))]
 [JsonSerializable(typeof(AutoBackupRestoreInput))]
+[JsonSerializable(typeof(ExternalAuthConfigView))]
+[JsonSerializable(typeof(ExternalAuthConfigInput))]
+[JsonSerializable(typeof(ExternalAuthTestResult))]
+[JsonSerializable(typeof(ExternalStepUpStartInput))]
+[JsonSerializable(typeof(ExternalStepUpStartResult))]
+[JsonSerializable(typeof(ExternalStepUpStatusView))]
+[JsonSerializable(typeof(ZeroGateApprovalCreatePayload))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]

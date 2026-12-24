@@ -24,6 +24,10 @@
       <button class="button primary wide" type="submit">进入管理后台 <span>→</span></button>
       <p id="login-error" class="error"></p>
     </form>
+    <div id="login-oidc-wrap" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
+      <a id="login-oidc-btn" href="/api/auth/oidc/login" class="button secondary wide" style="text-decoration:none;justify-content:center">🛡️ 使用 ZeroGate 零信任中心登录</a>
+      <p class="footnote" style="margin:6px 0 0;text-align:center">上方管理员密码始终作为应急逃生舱（Break-Glass）保留</p>
+    </div>
     <div id="login-mfa-box" class="hidden">
       <p class="footnote" style="margin-bottom:10px">已通过密码校验，请完成二次身份确认：</p>
       <div id="login-push-wrap" class="hidden" style="margin-bottom:10px">
@@ -876,6 +880,52 @@
               </div>
               <p class="footnote" style="margin-top:6px">信任凭证与当前浏览器及已知 IP 绑定；换设备或新 IP 仍强制二次验证；点击下方「强制所有会话下线」会立即失效全部信任设备。</p>
             </div>
+          </div>
+        </form>
+
+        <form id="external-auth-form" class="panel padded" style="margin-bottom:18px">
+          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+            <div>
+              <h2>🛡️ 外置零信任认证与审批中心（ZeroGate / OIDC）</h2>
+              <p>对接独立部署在公网 VPS 的 ZeroGate（或任意标准 OIDC 1.0 IdP），支持 Passkey / 飞书扫码统一登录与跨应用统一高危审批。本地密码与 TOTP 始终作为应急逃生舱（Break-Glass）保留。</p>
+            </div>
+            <div class="toolbar">
+              <span id="ext-auth-status-badge" class="badge">未启用</span>
+              <button type="button" id="ext-auth-test-btn" class="button secondary sm">测试连通性</button>
+              <button type="submit" class="button primary sm">保存外置认证设置</button>
+            </div>
+          </div>
+          <div class="two-col-equal" style="gap:16px">
+            <div>
+              <label class="check-line"><input id="ext-auth-enabled" type="checkbox"> 启用外置零信任中心登录（OIDC 1.0 + PKCE + RS256 验签）</label>
+              <label class="check-line" style="margin-top:6px"><input id="ext-auth-approvals" type="checkbox" checked> 接入 ZeroGate 统一审批中心（用于 Step-Up 与 AI 高危命令审批，外置离线时自动回退本机通道）</label>
+              <div class="form-grid" style="margin-top:10px">
+                <label>登录按钮显示名称
+                  <input id="ext-auth-name" type="text" maxlength="64" placeholder="ZeroGate 零信任中心">
+                </label>
+                <label>认证中心地址（Issuer URL）
+                  <input id="ext-auth-issuer" type="url" placeholder="https://auth.example.com">
+                </label>
+              </div>
+            </div>
+            <div>
+              <div class="form-grid">
+                <label>Client ID
+                  <input id="ext-auth-client-id" type="text" autocomplete="off" placeholder="例如 serverpilot">
+                </label>
+                <label>Client Secret
+                  <input id="ext-auth-client-secret" type="password" autocomplete="new-password" placeholder="留空表示保留原密钥">
+                </label>
+              </div>
+              <label style="margin-top:8px">允许登录的账号白名单（可选，逗号分隔用户名 / 邮箱 / sub）
+                <input id="ext-auth-allowed-subjects" type="text" placeholder="留空允许该 OIDC 应用下所有授权账号（建议填自己的用户名）">
+              </label>
+            </div>
+          </div>
+          <div style="margin-top:10px">
+            <div class="footnote" style="margin:0 0 4px">在 ZeroGate「接入应用」中填写此 OIDC 回调地址（Redirect URI）：</div>
+            <div class="copyline"><code id="ext-auth-callback-uri" class="mono"></code><button type="button" id="ext-auth-copy-cb" class="button secondary sm">复制回调地址</button></div>
+            <p id="ext-auth-test-result" class="footnote" style="margin:8px 0 0"></p>
           </div>
         </form>
 
@@ -2635,6 +2685,10 @@
   <div class="dialog-header">
     <div><h2>👆 敏感操作二次确认</h2><p id="mfa-stepup-desc">请使用一键推送审批、指纹/Passkey 或 6 位动态码确认本次高安全操作。</p></div>
     <button type="button" class="close" id="mfa-stepup-cancel-x"></button>
+  </div>
+  <div id="mfa-stepup-ext-wrap" class="hidden" style="margin-bottom:12px">
+    <button type="button" id="mfa-stepup-ext-btn" class="button primary wide">🛡️ 通过 ZeroGate 中心一键审批</button>
+    <p id="mfa-stepup-ext-status" class="footnote hidden" style="margin:6px 0 0;color:var(--accent)"></p>
   </div>
   <div id="mfa-stepup-push-wrap" class="hidden" style="margin-bottom:12px">
     <button type="button" id="mfa-stepup-push-btn" class="button primary wide">📲 一键推送审批（Telegram / Gotify）</button>

@@ -429,6 +429,20 @@ function startApprovalPolling() {
 window.addEventListener('focus', () => { if (approvalPollTimer) pollPendingApprovals(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && approvalPollTimer) pollPendingApprovals(); });
 
+let currentSessionMeta = { externalAuthEnabled: false, externalAuthName: '', externalAuthApprovals: false };
+
+function syncLoginOidcButton() {
+  const wrap = $('#login-oidc-wrap');
+  const btn = $('#login-oidc-btn');
+  if (!wrap || !btn) return;
+  const show = !$('#login-form')?.classList.contains('hidden') && !!currentSessionMeta.externalAuthEnabled;
+  wrap.classList.toggle('hidden', !show);
+  if (show) {
+    const label = currentSessionMeta.externalAuthName || 'ZeroGate 零信任中心';
+    btn.textContent = `🛡️ 使用 ${label} 登录`;
+  }
+}
+
 // --- Auth & Navigation ---
 function showAuthPanel(isSetup) {
   $('#password-form').reset();
@@ -453,6 +467,7 @@ function showAuthPanel(isSetup) {
   $('#auth-desc').textContent = isSetup
     ? '此密码用于登录网页后台（后续可在 MCP 接入页签发独立 AI 令牌），需 8–1024 个非空白 ASCII 字符。'
     : '登录管理后台，配置 SSH 连接并为 AI 提供安全的调用入口。';
+  syncLoginOidcButton();
 }
 const showLogin = () => showAuthPanel(false);
 const showSetup = () => showAuthPanel(true);
@@ -492,6 +507,7 @@ $('#login-form').addEventListener('submit', async e => {
       pendingLoginMfaToken = res.mfaToken;
       e.target.reset();
       $('#login-form').classList.add('hidden');
+      $('#login-oidc-wrap')?.classList.add('hidden');
       $('#login-mfa-box')?.classList.remove('hidden');
       $('#login-mfa-error').textContent = '';
       if ($('#login-push-status')) { $('#login-push-status').textContent = ''; $('#login-push-status').classList.add('hidden'); }
@@ -531,6 +547,7 @@ $('#login-mfa-back')?.addEventListener('click', () => {
   $('#login-mfa-box')?.classList.add('hidden');
   $('#login-form').classList.remove('hidden');
   $('#login-mfa-error').textContent = '';
+  syncLoginOidcButton();
 });
 
 $('#login-push-btn')?.addEventListener('click', async e => {
@@ -3692,6 +3709,13 @@ async function loadSettings() {
     }
     try {
       const sess = await api('/api/session');
+      if (sess) {
+        currentSessionMeta = {
+          externalAuthEnabled: !!sess.externalAuthEnabled,
+          externalAuthName: sess.externalAuthName || '',
+          externalAuthApprovals: !!sess.externalAuthApprovals
+        };
+      }
       const tdBadge = $('#trusted-device-status-badge');
       if (tdBadge) {
         tdBadge.className = `badge ${sess?.deviceTrusted ? 'ok' : ''}`;
@@ -3699,6 +3723,7 @@ async function loadSettings() {
       }
       $('#revoke-trusted-device-btn')?.classList.toggle('hidden', !sess?.deviceTrusted);
     } catch {}
+    await loadExternalAuthConfig();
     await loadAutoBackupStatus();
     $('#set-notify-enabled').checked = n.enabled;
     const notifyPill = $('#stab-badge-notify');
@@ -4112,11 +4137,32 @@ async function requestStepUpTokenIfNeeded(actionLabel = '执行高安全操作')
   if (!mfa || !mfa.mfaEnabled) return null;
   let pushCap = null;
   try { pushCap = await api('/api/push-approve/capability'); } catch { pushCap = null; }
+  let extSession = currentSessionMeta;
+  try {
+    const sess = await api('/api/session');
+    if (sess) {
+      extSession = {
+        externalAuthEnabled: !!sess.externalAuthEnabled,
+        externalAuthName: sess.externalAuthName || '',
+        externalAuthApprovals: !!sess.externalAuthApprovals
+      };
+      currentSessionMeta = extSession;
+    }
+  } catch {}
   return new Promise((resolve, reject) => {
     const dlg = $('#mfa-stepup-dialog');
     if (!dlg) return reject(new Error('缺少 MFA 确认弹窗'));
     $('#mfa-stepup-desc').textContent = `「${actionLabel}」需要完成二次确认。`;
     $('#mfa-stepup-error').textContent = '';
+    const extStEl = $('#mfa-stepup-ext-status');
+    if (extStEl) { extStEl.textContent = ''; extStEl.classList.add('hidden'); }
+    const canExt = !!extSession?.externalAuthApprovals;
+    $('#mfa-stepup-ext-wrap')?.classList.toggle('hidden', !canExt);
+    const extBtn = $('#mfa-stepup-ext-btn');
+    if (canExt && extBtn) {
+      extBtn.textContent = `🛡️ 通过 ${extSession.externalAuthName || 'ZeroGate 中心'} 一键审批`;
+      extBtn.disabled = false;
+    }
     const pushStEl = $('#mfa-stepup-push-status');
     if (pushStEl) { pushStEl.textContent = ''; pushStEl.classList.add('hidden'); }
     const canPush = !!pushCap?.enabled;
@@ -4144,6 +4190,45 @@ async function requestStepUpTokenIfNeeded(actionLabel = '执行高安全操作')
     const cancelBtn = $('#mfa-stepup-cancel-x');
     if (cancelBtn) cancelBtn.onclick = () => finish(false, new Error('已取消二次确认'));
     dlg.oncancel = () => finish(false, new Error('已取消二次确认'));
+
+    if (extBtn) extBtn.onclick = async () => {
+      extBtn.disabled = true;
+      $('#mfa-stepup-error').textContent = '';
+      try {
+        const start = await api('/api/external-auth/step-up/start', {
+          method: 'POST',
+          body: { actionTitle: actionLabel }
+        });
+        const chText = (start.channelsSent || []).length ? start.channelsSent.join(' / ') : 'ZeroGate 审批队列';
+        if (extStEl) {
+          extStEl.textContent = `已推送至 ${chText}，等待您的审批（剩余 ${start.expiresInSeconds}s）…`;
+          extStEl.classList.remove('hidden');
+        }
+        while (!pollState.aborted && !settled) {
+          await new Promise(r => setTimeout(r, 1200));
+          if (pollState.aborted || settled) return;
+          const st = await api(`/api/external-auth/step-up/${encodeURIComponent(start.ticketId)}/status`);
+          if (st.status === 'approved' && st.stepUpToken) {
+            finish(true, st.stepUpToken);
+            return;
+          }
+          if (st.status === 'rejected') {
+            $('#mfa-stepup-error').textContent = '外置 ZeroGate 审批单已被拒绝。';
+            break;
+          }
+          if (st.status === 'expired' || st.status === 'canceled' || st.remainingSeconds <= 0) {
+            $('#mfa-stepup-error').textContent = '外置审批已超时，请重试或改用本机动态码。';
+            break;
+          }
+          if (extStEl) extStEl.textContent = `已推送至 ${chText}，等待审批（剩余 ${st.remainingSeconds}s）…`;
+        }
+      } catch (err) {
+        $('#mfa-stepup-error').textContent = err.message;
+      } finally {
+        if (extStEl && $('#mfa-stepup-error').textContent) extStEl.classList.add('hidden');
+        extBtn.disabled = false;
+      }
+    };
 
     if (pushBtn) pushBtn.onclick = async () => {
       pushBtn.disabled = true;
@@ -4826,6 +4911,88 @@ $('#test-notify-btn').onclick = async e => {
   finally { e.target.disabled = false; }
 };
 
+async function loadExternalAuthConfig() {
+  if (!$('#external-auth-form')) return;
+  const cbEl = $('#ext-auth-callback-uri');
+  if (cbEl) cbEl.textContent = `${location.origin}/api/auth/oidc/callback`;
+  try {
+    const c = await api('/api/external-auth/config');
+    if ($('#ext-auth-enabled')) $('#ext-auth-enabled').checked = !!c.enabled;
+    if ($('#ext-auth-approvals')) $('#ext-auth-approvals').checked = !!c.useForApprovals;
+    if ($('#ext-auth-name')) $('#ext-auth-name').value = c.displayName || 'ZeroGate 零信任中心';
+    if ($('#ext-auth-issuer')) $('#ext-auth-issuer').value = c.issuerUrl || '';
+    if ($('#ext-auth-client-id')) $('#ext-auth-client-id').value = c.clientId || '';
+    if ($('#ext-auth-client-secret')) {
+      $('#ext-auth-client-secret').value = '';
+      $('#ext-auth-client-secret').placeholder = c.hasClientSecret ? '已加密保存（留空保留原 Secret）' : '输入 ZeroGate 生成的 Client Secret';
+    }
+    if ($('#ext-auth-allowed-subjects')) $('#ext-auth-allowed-subjects').value = c.allowedSubjects || '';
+    const badge = $('#ext-auth-status-badge');
+    if (badge) {
+      badge.className = `badge ${c.enabled ? 'ok' : ''}`;
+      badge.textContent = c.enabled
+        ? (c.useForApprovals ? '已启用（OIDC + 统一审批）' : '已启用（仅 OIDC 登录）')
+        : '未启用';
+    }
+  } catch {}
+}
+
+$('#ext-auth-copy-cb')?.addEventListener('click', () => {
+  copyText($('#ext-auth-callback-uri')?.textContent || `${location.origin}/api/auth/oidc/callback`, '已复制 OIDC 回调地址');
+});
+
+$('#external-auth-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = e.submitter;
+  if (b) b.disabled = true;
+  if ($('#ext-auth-test-result')) $('#ext-auth-test-result').textContent = '';
+  try {
+    await api('/api/external-auth/config', {
+      method: 'PUT',
+      body: {
+        enabled: !!$('#ext-auth-enabled')?.checked,
+        displayName: ($('#ext-auth-name')?.value || '').trim(),
+        issuerUrl: ($('#ext-auth-issuer')?.value || '').trim(),
+        clientId: ($('#ext-auth-client-id')?.value || '').trim(),
+        clientSecret: ($('#ext-auth-client-secret')?.value || '').trim() || null,
+        allowedSubjects: ($('#ext-auth-allowed-subjects')?.value || '').trim(),
+        useForApprovals: !!$('#ext-auth-approvals')?.checked
+      }
+    });
+    await loadExternalAuthConfig();
+    try {
+      const sess = await api('/api/session');
+      if (sess) {
+        currentSessionMeta = {
+          externalAuthEnabled: !!sess.externalAuthEnabled,
+          externalAuthName: sess.externalAuthName || '',
+          externalAuthApprovals: !!sess.externalAuthApprovals
+        };
+      }
+    } catch {}
+    toast('外置零信任认证与审批设置已保存');
+  } catch (err) { toast(err.message); }
+  finally { if (b) b.disabled = false; }
+});
+
+$('#ext-auth-test-btn')?.addEventListener('click', async e => {
+  const b = e.currentTarget;
+  b.disabled = true;
+  const out = $('#ext-auth-test-result');
+  if (out) { out.style.color = 'var(--muted)'; out.textContent = '正在探测 OIDC 发现文档与 JWKS 公钥…'; }
+  try {
+    const r = await api('/api/external-auth/test', { method: 'POST', body: {} });
+    if (out) {
+      out.style.color = r.ok ? 'var(--ok, #16a34a)' : 'var(--danger, #dc2626)';
+      out.textContent = r.message;
+    }
+    toast(r.ok ? '外置零信任中心连通测试通过' : r.message);
+  } catch (err) {
+    if (out) { out.style.color = 'var(--danger, #dc2626)'; out.textContent = err.message; }
+    toast(err.message);
+  } finally { b.disabled = false; }
+});
+
 async function loadAutoBackupStatus() {
   if (!$('#auto-backup-form')) return;
   try {
@@ -5445,15 +5612,33 @@ window.SPCore = {
 
 // --- Bootstrap ---
 (async () => {
+  const params = new URLSearchParams(location.search);
+  const oidcErr = params.get('oidc_error');
+  if (oidcErr) {
+    params.delete('oidc_error');
+    const clean = location.pathname + (params.toString() ? '?' + params.toString() : '') + location.hash;
+    history.replaceState(null, '', clean);
+  }
   try {
     const session = await api('/api/session');
+    if (session) {
+      currentSessionMeta = {
+        externalAuthEnabled: !!session.externalAuthEnabled,
+        externalAuthName: session.externalAuthName || '',
+        externalAuthApprovals: !!session.externalAuthApprovals
+      };
+    }
     if (session.authenticated) {
       if (session.vaultSealed) showVaultLock();
       else await showApp();
     }
     else if (session.needsSetup) showSetup();
-    else showLogin();
+    else {
+      showLogin();
+      if (oidcErr && $('#login-error')) $('#login-error').textContent = oidcErr;
+    }
   } catch {
     showLogin();
+    if (oidcErr && $('#login-error')) $('#login-error').textContent = oidcErr;
   }
 })();

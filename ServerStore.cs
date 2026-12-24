@@ -2522,6 +2522,71 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         catch { return new(false, "generic", "", "", "", true, true, true, false); }
     }
 
+    public ExternalAuthConfig GetExternalAuthConfig()
+    {
+        var raw = GetSetting("external_auth_config_enc");
+        if (string.IsNullOrWhiteSpace(raw))
+            return ExternalAuthConfig.Disabled;
+        try
+        {
+            var plain = DecryptRaw(raw, "settings:external_auth");
+            try { return JsonSerializer.Deserialize(plain, StorageJsonContext.Default.ExternalAuthConfig) ?? ExternalAuthConfig.Disabled; }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+        catch (VaultSealedException) { throw; }
+        catch { return ExternalAuthConfig.Disabled; }
+    }
+
+    public ExternalAuthConfigView GetExternalAuthConfigView()
+    {
+        var c = GetExternalAuthConfig();
+        return new ExternalAuthConfigView(
+            c.Enabled,
+            string.IsNullOrWhiteSpace(c.DisplayName) ? "ZeroGate 零信任中心" : c.DisplayName,
+            c.IssuerUrl,
+            c.ClientId,
+            !string.IsNullOrEmpty(c.ClientSecret),
+            c.AllowedSubjects,
+            c.UseForApprovals);
+    }
+
+    public ExternalAuthConfigView SaveExternalAuthConfig(ExternalAuthConfigInput input)
+    {
+        var prev = GetExternalAuthConfig();
+        var displayName = string.IsNullOrWhiteSpace(input.DisplayName) ? "ZeroGate 零信任中心" : input.DisplayName.Trim();
+        if (displayName.Length > 64) displayName = displayName[..64];
+        var issuerUrl = (input.IssuerUrl ?? "").Trim().TrimEnd('/');
+        var clientId = (input.ClientId ?? "").Trim();
+        var clientSecret = string.IsNullOrWhiteSpace(input.ClientSecret) ? prev.ClientSecret : input.ClientSecret.Trim();
+        var allowedSubjects = (input.AllowedSubjects ?? "").Trim();
+        if (allowedSubjects.Length > 1000) allowedSubjects = allowedSubjects[..1000];
+
+        if (!string.IsNullOrEmpty(issuerUrl))
+        {
+            if (!Uri.TryCreate(issuerUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+                throw new ArgumentException("外置认证中心地址（Issuer URL）必须以 http:// 或 https:// 开头。");
+        }
+        if (input.Enabled)
+        {
+            if (string.IsNullOrEmpty(issuerUrl))
+                throw new ArgumentException("启用外置零信任认证前，请填写认证中心地址（Issuer URL）。");
+            if (string.IsNullOrEmpty(clientId))
+                throw new ArgumentException("启用外置零信任认证前，请填写 Client ID。");
+        }
+
+        var next = new ExternalAuthConfig(input.Enabled, displayName, issuerUrl, clientId, clientSecret, allowedSubjects, input.UseForApprovals);
+        var plain = JsonSerializer.SerializeToUtf8Bytes(next, StorageJsonContext.Default.ExternalAuthConfig);
+        try { SetSetting("external_auth_config_enc", EncryptRaw(plain, "settings:external_auth")); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+
+        Audit("web", "-", "settings.external_auth", "success",
+            input.Enabled
+                ? $"已启用外置零信任中心「{displayName}」({issuerUrl} · 统一审批={(input.UseForApprovals ? "开" : "关")})"
+                : "已关闭外置零信任中心接入",
+            alwaysRecordDetail: true);
+        return GetExternalAuthConfigView();
+    }
+
     public bool GetAnomalyAutoSealTiers() => GetSetting("anomaly_autoseal_tiers") != "0";
     public int GetAnomalyThresholdPerMin() =>
         int.TryParse(GetSetting("anomaly_threshold_per_min"), out var v) ? Math.Clamp(v, 5, 200) : 15;
@@ -3032,7 +3097,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             var skHistCred = ScalarInt(c, "SELECT COUNT(*) FROM shared_key_history WHERE credential != ''");
             var srvHistCred = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != ''");
             var hasNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != ''");
-            credCount = srvCred + skCred + skHistCred + srvHistCred + hasNotif;
+            var hasExtAuth = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='external_auth_config_enc' AND value != ''");
+            credCount = srvCred + skCred + skHistCred + srvHistCred + hasNotif + hasExtAuth;
 
             encNotesCount = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes LIKE 'v2:%' OR notes LIKE 't1:%' OR notes LIKE 't2:%'");
             encSnapCount = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload LIKE 'v2:%' OR payload LIKE 't1:%' OR payload LIKE 't2:%'");
@@ -3044,7 +3110,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             var legSkHist = ScalarInt(c, "SELECT COUNT(*) FROM shared_key_history WHERE credential != '' AND credential NOT LIKE 'v2:%'");
             var legSrvHist = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != '' AND credential NOT LIKE 'v2:%' AND credential NOT LIKE 't1:%' AND credential NOT LIKE 't2:%'");
             var legNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != '' AND value NOT LIKE 'v2:%'");
-            legacyCount = legNotes + legSnap + legSrvCred + legSkCred + legSkHist + legSrvHist + legNotif;
+            var legExtAuth = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='external_auth_config_enc' AND value != '' AND value NOT LIKE 'v2:%'");
+            legacyCount = legNotes + legSnap + legSrvCred + legSkCred + legSkHist + legSrvHist + legNotif + legExtAuth;
         }
 
         var autoBackup = GetKeyBackupStatus();
@@ -3232,6 +3299,28 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             upd.Transaction = tx;
             upd.CommandText = "UPDATE settings SET value=$v, updated_at=$at WHERE key='notification_config_enc'";
             upd.Parameters.AddWithValue("$v", nextNotif);
+            upd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
+            updated += upd.ExecuteNonQuery();
+        }
+
+        // 7. settings:external_auth_config_enc
+        string? extAuthRaw = null;
+        using (var sel = c.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT value FROM settings WHERE key='external_auth_config_enc'";
+            extAuthRaw = sel.ExecuteScalar() as string;
+        }
+        if (!string.IsNullOrEmpty(extAuthRaw))
+        {
+            var plain = VaultKeyManager.DecryptAnyWithKey(readKey, extAuthRaw, Encoding.UTF8.GetBytes("settings:external_auth"));
+            string nextExt;
+            try { nextExt = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes("settings:external_auth")); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE settings SET value=$v, updated_at=$at WHERE key='external_auth_config_enc'";
+            upd.Parameters.AddWithValue("$v", nextExt);
             upd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
             updated += upd.ExecuteNonQuery();
         }
