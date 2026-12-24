@@ -3665,6 +3665,11 @@ function updateMfaTabBadge() {
     pill.textContent = `封禁 ${lastBlockedIpCount}`;
     return;
   }
+  if (currentSessionMeta?.externalAuthEnabled || currentZeroTrust?.externalAuthEnabled) {
+    pill.className = 'settings-tab-pill ok';
+    pill.textContent = 'ZeroGate';
+    return;
+  }
   const mfa = currentZeroTrust?.mfa;
   if (!mfa) return;
   pill.className = `settings-tab-pill ${mfa.mfaEnabled ? 'ok' : 'warn'}`;
@@ -4323,17 +4328,28 @@ function renderZeroTrustCards() {
     batchUkBtn.classList.toggle('hidden', !(zt.sharedKeyServerCount > 0));
     batchUkBtn.textContent = `🔑 一键批量转为一机一密（${zt.sharedKeyServerCount} 台）`;
   }
+  const isolatedCount = (zt.productionServerCount || 0) + (zt.coreServerCount || 0);
   const metrics = $('#zt-metrics-row');
   if (metrics) {
     metrics.innerHTML = `
       <span class="badge blue">总主机：${zt.totalServers} 台</span>
-      <span class="badge">日常域 (Tier 0)：${zt.standardServerCount}</span>
-      <span class="badge">生产域 (Tier 1)：${zt.productionServerCount}</span>
-      <span class="badge">核心域 (Tier 2)：${zt.coreServerCount}</span>
-      ${zt.canaryServerCount ? `<span class="badge warn">🪤 诱饵主机：${zt.canaryServerCount}</span>` : ''}
-      <span class="badge ${zt.sharedKeyServerCount > 0 ? 'warn' : 'ok'}">共享密钥主机：${zt.sharedKeyServerCount}</span>
       <span class="badge ok">一机一密/独立私钥：${zt.uniqueKeyServerCount}</span>
-      ${zt.passwordServerCount > 0 ? `<span class="badge warn">密码认证主机：${zt.passwordServerCount}</span>` : ''}`;
+      <span class="badge ${zt.sharedKeyServerCount > 0 ? 'warn' : 'ok'}">共享密钥主机：${zt.sharedKeyServerCount}</span>
+      ${zt.passwordServerCount > 0 ? `<span class="badge warn">密码认证主机：${zt.passwordServerCount}</span>` : ''}
+      ${zt.externalAuthEnabled ? `<span class="badge ok">🛡️ ${zt.externalApprovalsEnabled ? 'ZeroGate 统一认证 + 审批' : 'ZeroGate 统一登录'}</span>` : ''}
+      ${isolatedCount > 0 ? `<span class="badge blue">分域隔离：Tier 1 (${zt.productionServerCount}) / Tier 2 (${zt.coreServerCount})</span>` : ''}
+      ${zt.canaryServerCount ? `<span class="badge warn">🪤 诱饵主机：${zt.canaryServerCount}</span>` : ''}`;
+  }
+  const tierFold = $('#zt-tier-fold');
+  const tierFoldBadge = $('#zt-tier-fold-badge');
+  if (tierFoldBadge) {
+    tierFoldBadge.className = `badge ${isolatedCount > 0 ? 'blue' : ''}`;
+    tierFoldBadge.textContent = isolatedCount > 0
+      ? `已隔离 ${isolatedCount} 台主机（Tier 1: ${zt.productionServerCount} · Tier 2: ${zt.coreServerCount}）`
+      : '当前 0 台隔离主机 · 默认折叠';
+  }
+  if (tierFold && !tierFold.dataset.userToggled) {
+    tierFold.open = isolatedCount > 0;
   }
   const wrap = $('#zt-tier-cards');
   if (wrap) {
@@ -4934,8 +4950,22 @@ async function loadExternalAuthConfig() {
         ? (c.useForApprovals ? '已启用（OIDC + 统一审批）' : '已启用（仅 OIDC 登录）')
         : '未启用';
     }
+    const banner = $('#ext-auth-active-banner');
+    if (banner) banner.classList.toggle('hidden', !c.enabled);
+    const localFold = $('#mfa-local-fallback-fold');
+    const localFoldPill = $('#local-mfa-fold-pill');
+    if (localFoldPill) {
+      localFoldPill.className = `badge ${c.enabled ? 'ok' : 'warn'}`;
+      localFoldPill.textContent = c.enabled ? '已由 ZeroGate 托管 · 仅作破窗兜底' : '本地主认证';
+    }
+    if (localFold && !localFold.dataset.userToggled) {
+      localFold.open = !c.enabled;
+    }
+    updateMfaTabBadge();
   } catch {}
 }
+$('#zt-tier-fold > summary')?.addEventListener('click', () => { const el = $('#zt-tier-fold'); if (el) el.dataset.userToggled = '1'; });
+$('#mfa-local-fallback-fold > summary')?.addEventListener('click', () => { const el = $('#mfa-local-fallback-fold'); if (el) el.dataset.userToggled = '1'; });
 
 $('#ext-auth-copy-cb')?.addEventListener('click', () => {
   copyText($('#ext-auth-callback-uri')?.textContent || `${location.origin}/api/auth/oidc/callback`, '已复制 OIDC 回调地址');
@@ -4959,7 +4989,9 @@ $('#external-auth-form')?.addEventListener('submit', async e => {
         useForApprovals: !!$('#ext-auth-approvals')?.checked
       }
     });
-    await loadExternalAuthConfig();
+    const localFold = $('#mfa-local-fallback-fold');
+    if (localFold) delete localFold.dataset.userToggled;
+    await Promise.all([loadExternalAuthConfig(), loadZeroTrustStatus()]);
     try {
       const sess = await api('/api/session');
       if (sess) {
@@ -4969,6 +5001,7 @@ $('#external-auth-form')?.addEventListener('submit', async e => {
           externalAuthApprovals: !!sess.externalAuthApprovals
         };
       }
+      updateMfaTabBadge();
     } catch {}
     toast('外置零信任认证与审批设置已保存');
   } catch (err) { toast(err.message); }

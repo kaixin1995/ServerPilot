@@ -3461,30 +3461,41 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         var coreStatus = tierVault.GetTierStatus("core", coreCount);
         var tiers = new List<TierVaultStatusView> { prodStatus, coreStatus };
 
+        var extAuth = GetExternalAuthConfig();
+        var zeroGateLogin = extAuth.Enabled && !string.IsNullOrWhiteSpace(extAuth.IssuerUrl) && !string.IsNullOrWhiteSpace(extAuth.ClientId);
+        var zeroGateApprovals = zeroGateLogin && extAuth.UseForApprovals && !string.IsNullOrWhiteSpace(extAuth.ClientSecret);
+
         var score = 0;
         var recs = new List<string>();
-        if (mainVault.KeyMode is "vault_sealed" or "external_key_file") score += 25;
-        else if (mainVault.KeyMode == "external_env") { score += 15; recs.Add("建议确认主密钥环境变量文件未与 data 目录同盘存放，或切换为 Vault 主口令密封。"); }
-        else recs.Add("高危：当前主密钥文件与 SQLite 同目录，建议立即启用 Vault 主口令密封。");
+        // 1. 防扒库主加密 (30 分)
+        if (mainVault.KeyMode is "vault_sealed" or "external_key_file") score += 30;
+        else if (mainVault.KeyMode == "external_env") { score += 25; recs.Add("主密钥已通过环境变量与数据库分离；进阶加固可确认密钥配置不与 data 目录同盘存放。"); }
+        else recs.Add("高危：当前主密钥文件与 SQLite 同目录，建议启用环境变量主密钥或 Vault 主口令密封。");
 
-        if (mfaStatus.Passkeys.Count > 0) score += 25;
-        else if (mfaStatus.TotpEnabled) { score += 18; recs.Add("已启用 TOTP 动态口令；建议再绑定指纹/FaceID/YubiKey Passkey 获得抗钓鱼确认。"); }
-        else recs.Add("建议启用 Passkey 指纹确认或 TOTP 动态口令，防止密码撞库/钓鱼接管。");
+        // 2. 身份强认证与统一审批 (35 分) — 已接入 ZeroGate 统一认证与审批直接计满分，不再催促局域网绑定本地 Passkey
+        if (zeroGateLogin && zeroGateApprovals) score += 35;
+        else if (zeroGateLogin)
+        {
+            score += 28;
+            recs.Add("已启用 ZeroGate 统一登录；建议同时勾选「接入 ZeroGate 统一审批中心」收口高危操作审批。");
+        }
+        else if (mfaStatus.Passkeys.Count > 0) score += 35;
+        else if (mfaStatus.TotpEnabled)
+        {
+            score += 25;
+            recs.Add("已启用本地 TOTP 动态口令；推荐接入公网 HTTPS 的 ZeroGate 获取 Passkey 指纹与统一推送审批能力。");
+        }
+        else recs.Add("建议接入外置零信任认证中心（ZeroGate）或开启本地 TOTP 动态口令，防止密码撞库风险。");
 
-        if (prodStatus.Initialized || coreStatus.Initialized) score += 20;
-        else recs.Add("建议初始化「生产安全域 (Tier 1)」或「核心资产域 (Tier 2)」，将重要服务器移出日常域 DEK。");
-
-        if (total == 0 || (sharedCount == 0 && passCount == 0)) score += 20;
+        // 3. SSH 一机一密与主机凭证隔离 (35 分)
+        if (total == 0 || (sharedCount == 0 && passCount == 0)) score += 35;
         else
         {
             var ratio = total > 0 ? (double)uniqueCount / total : 0;
-            score += (int)Math.Round(ratio * 15);
-            if (sharedCount > 0) recs.Add($"仍有 {sharedCount} 台服务器共用共享私钥，建议逐步使用「一键转为一机一密」消除横向移动风险。");
-            if (passCount > 0) recs.Add($"仍有 {passCount} 台服务器使用 SSH 密码登录，建议升级为一机一密 Ed25519 私钥。");
+            score += (int)Math.Round(ratio * 28);
+            if (sharedCount > 0) recs.Add($"仍有 {sharedCount} 台服务器共用共享私钥，建议点击「一键批量转为一机一密」消除单点横向移动风险。");
+            if (passCount > 0) recs.Add($"仍有 {passCount} 台服务器使用 SSH 密码登录，建议逐步升级为一机一密 Ed25519 私钥。");
         }
-
-        if (GetAnomalyAutoSealTiers() && GetCanaryAutoSealTiers()) score += 10;
-        if (canaryCount == 0) recs.Add("可选：添加 1 台指向蜜罐的诱饵主机并勾选 Canary，一旦库被解密探测即可自动熔断锁定高安全域。");
 
         score = Math.Clamp(score, 0, 100);
         var level = score >= 80 ? "high" : (score >= 50 ? "medium" : "low");
@@ -3492,7 +3503,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             score, level, mainVault, tiers, mfaStatus,
             total, stdCount, prodCount, coreCount, canaryCount,
             sharedCount, uniqueCount, passCount,
-            GetAnomalyAutoSealTiers(), GetAnomalyThresholdPerMin(), GetCanaryAutoSealTiers(), recs);
+            GetAnomalyAutoSealTiers(), GetAnomalyThresholdPerMin(), GetCanaryAutoSealTiers(), recs,
+            zeroGateLogin, zeroGateApprovals);
     }
 
     private string GetServerTierUnsafe(string serverId)

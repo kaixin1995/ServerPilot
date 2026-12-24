@@ -691,21 +691,26 @@
               <label style="margin-bottom:0">自定义拦截规则（每行一条关键词或 <code>/正则/</code>，可选 <code>L1:</code> 或 <code>L2:</code> 前缀，<code>#</code> 开头为注释）
                 <textarea id="set-guard-custom" rows="3" placeholder="# 示例（默认 L2 二次确认，前缀 L1: 为强制拦截）：&#10;DROP DATABASE&#10;L1: /rm\s+.*prod-data/i"></textarea>
               </label>
-              <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
-                <div class="field-title" style="margin-top:0">零信任异常熔断策略（防批量拖库探测）</div>
-                <label class="check-line">
-                  <input id="set-anomaly-autoseal" type="checkbox" checked>
-                  异常高频跨主机提取凭据时，自动密封锁定 Tier 1/2 高安全域
-                  <small>60 秒内访问超过阈值台不同服务器（不含面板批量探针刷新）时自动触发告警并擦除 Tier 1/2 内存 DEK。</small>
-                </label>
-                <label style="max-width:220px">60 秒异常触发阈值（台）
-                  <input id="set-anomaly-threshold" type="number" min="5" max="200" step="1" value="15">
-                </label>
-                <label class="check-line" style="margin-bottom:0">
-                  <input id="set-canary-autoseal" type="checkbox" checked>
-                  触发蜜罐诱饵主机 (Canary) 时，自动拦截并锁定 Tier 1/2 高安全域
-                </label>
-              </div>
+              <details class="sp-advanced-fold" style="margin-top:14px">
+                <summary>
+                  <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> 进阶：分域保险库异常熔断策略（可选）</span>
+                  <span class="badge">仅对 Tier 1/2 隔离主机生效</span>
+                </summary>
+                <div class="sp-fold-body">
+                  <label class="check-line">
+                    <input id="set-anomaly-autoseal" type="checkbox" checked>
+                    异常高频跨主机提取凭据时，自动密封锁定 Tier 1/2 高安全域
+                    <small>60 秒内访问超过阈值台不同服务器（不含面板批量探针刷新）时自动触发告警并擦除 Tier 1/2 内存 DEK。</small>
+                  </label>
+                  <label style="max-width:220px">60 秒异常触发阈值（台）
+                    <input id="set-anomaly-threshold" type="number" min="5" max="200" step="1" value="15">
+                  </label>
+                  <label class="check-line" style="margin-bottom:0">
+                    <input id="set-canary-autoseal" type="checkbox" checked>
+                    触发蜜罐诱饵主机 (Canary) 时，自动拦截并锁定 Tier 1/2 高安全域
+                  </label>
+                </div>
+              </details>
             </div>
           </div>
 
@@ -774,8 +779,8 @@
         <div class="panel padded" id="zero-trust-panel" style="margin-bottom:0">
           <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
             <div>
-              <h2>🔐 零信任分域保险库（爆炸半径隔离 · 默认 60 分钟自动重锁）</h2>
-              <p>将重要服务器迁出日常域，使用完全独立的 256-bit DEK 与口令加密（前缀 <code>t1:</code> / <code>t2:</code>）。日常 AI (MCP) 仅访问「日常域 (Tier 0)」，即使整库被拖或运行期内存失陷，未解锁的高安全域依然安全。<strong>所有现有服务器默认留在日常域，升级零中断、零失联。</strong></p>
+              <h2>🔑 SSH 凭证零信任健康度（一机一密 &amp; 密钥隔离）</h2>
+              <p>每台服务器使用独立 Ed25519 私钥，彻底消除单台失陷导致横向连坐的风险，且日常运维与 MCP 零额外操作成本。</p>
             </div>
             <div class="toolbar">
               <span id="zt-score-badge" class="badge">评估中…</span>
@@ -784,110 +789,28 @@
             </div>
           </div>
           <div id="zt-metrics-row" class="toolbar" style="margin-bottom:14px;flex-wrap:wrap;gap:6px"></div>
-          <div id="zt-tier-cards" class="two-col-equal" style="gap:14px;margin-bottom:12px"></div>
-          <div id="zt-recommendations" class="footnote" style="line-height:1.65"></div>
+          <div id="zt-recommendations" class="footnote" style="line-height:1.65;margin-bottom:14px"></div>
+
+          <details id="zt-tier-fold" class="sp-advanced-fold">
+            <summary>
+              <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> 进阶：分域隔离保险库（Tier 1 生产域 / Tier 2 核心域）</span>
+              <span id="zt-tier-fold-badge" class="badge">当前 0 台隔离主机 · 按需展开</span>
+            </summary>
+            <div class="sp-fold-body">
+              <p class="footnote" style="margin:0 0 12px">可选进阶隔离：将极高敏服务器迁出日常域，使用完全独立的 256-bit DEK 与口令加密（前缀 <code>t1:</code> / <code>t2:</code>），默认 60 分钟自动重锁并隔离 AI (MCP)。日常全部留在 Tier 0 时无需操作。</p>
+              <div id="zt-tier-cards" class="two-col-equal" style="gap:14px"></div>
+            </div>
+          </details>
         </div>
       </div>
 
-      <!-- TAB 3: MFA & Intrusion Protection -->
+      <!-- TAB 3: MFA & Intrusion Protection (ZeroGate First!) -->
       <div class="settings-tab-pane hidden" data-settings-pane="mfa" role="tabpanel">
-        <div class="panel padded" id="mfa-panel" style="margin-bottom:18px">
-          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
-            <div>
-              <h2>📱 指纹 / Passkey &amp; 手机验证器（MFA 二次确认）</h2>
-              <p>启用后，登录管理后台、初始化或临时解锁生产/核心安全域、转为一机一密等敏感操作，均需要点击手机/指纹/FaceID/YubiKey 或输入 6 位动态码确认。</p>
-            </div>
-            <div class="toolbar">
-              <span id="mfa-status-badge" class="badge">未启用</span>
-            </div>
-          </div>
-          <div class="two-col-equal" style="gap:20px">
-            <div>
-              <div class="field-title" style="margin-top:0">👆 Passkey 硬件密钥 / 指纹 / 面容（WebAuthn）</div>
-              <p id="mfa-webauthn-hint" class="footnote" style="margin-bottom:8px">支持 Windows Hello、Mac TouchID、手机指纹/面容与 YubiKey（需通过 HTTPS 或 localhost 访问）。</p>
-              <div id="mfa-passkey-list" style="margin-bottom:10px"><p class="footnote">尚未绑定 Passkey 设备。</p></div>
-              <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-                <input id="mfa-passkey-name" type="text" maxlength="60" placeholder="设备备注，如：主力手机 / Mac TouchID" style="max-width:220px;margin:0">
-                <input id="mfa-passkey-admin-pwd" type="password" autocomplete="current-password" placeholder="当前管理员密码" style="max-width:170px;margin:0">
-                <button type="button" id="mfa-add-passkey-btn" class="button primary">👆 绑定指纹 / Passkey</button>
-              </div>
-              <p id="mfa-passkey-error" class="error"></p>
-            </div>
-            <div>
-              <div class="field-title" style="margin-top:0">📲 手机验证器（TOTP 6 位动态口令 · HTTP 也可用）</div>
-              <div id="mfa-totp-disabled-box">
-                <p class="footnote" style="margin-bottom:8px">支持 Google Authenticator / Bitwarden / 1Password / 微软验证器。即使在局域网 HTTP 环境下也可立即使用。</p>
-                <button type="button" id="mfa-totp-start-btn" class="button secondary">开启 TOTP 动态口令</button>
-                <div id="mfa-totp-setup-box" class="hidden" style="margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--bg-soft,#f8fafc)">
-                  <div class="footnote" style="margin-bottom:4px">1. 在验证器 App 中手动添加密钥（Base32）：</div>
-                  <div class="copyline" style="margin-bottom:8px"><code id="mfa-totp-secret" class="mono"></code><button type="button" id="mfa-copy-totp-secret" class="button secondary sm">复制</button></div>
-                  <div class="footnote" style="margin-bottom:4px">2. 输入验证器显示的 6 位验证码及管理员密码确认启用：</div>
-                  <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-                    <input id="mfa-totp-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位验证码" style="max-width:120px;margin:0">
-                    <input id="mfa-totp-admin-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:160px;margin:0">
-                    <button type="button" id="mfa-totp-confirm-btn" class="button primary">确认启用</button>
-                  </div>
-                  <p id="mfa-totp-error" class="error"></p>
-                </div>
-              </div>
-              <div id="mfa-totp-enabled-box" class="hidden">
-                <p class="footnote" id="mfa-totp-meta" style="margin-bottom:8px"></p>
-                <div class="toolbar" style="gap:8px;flex-wrap:wrap">
-                  <input id="mfa-totp-disable-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:150px;margin:0">
-                  <input id="mfa-totp-disable-code" type="text" maxlength="16" placeholder="6 位动态码/恢复码" style="max-width:150px;margin:0">
-                  <button type="button" id="mfa-totp-disable-btn" class="button danger-btn">关闭 TOTP</button>
-                </div>
-                <p id="mfa-totp-disable-error" class="error"></p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <form id="settings-push-form" class="panel padded" style="margin-bottom:18px">
-          <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
-            <div>
-              <h2>📲 一键推送审批（Telegram / Gotify）与信任设备</h2>
-              <p>既安全又不防自己：常用电脑可按天免重复输入动态码；需要登录、解锁高安全域或 AI 执行高危命令时，在 Telegram 直接点「✅ 批准」或在 Gotify 弹窗点链接一键确认。</p>
-            </div>
-            <div class="toolbar">
-              <span id="push-cap-badges" class="toolbar" style="gap:6px"></span>
-              <button type="button" id="push-goto-notify-btn" class="button secondary sm">配置 Telegram / Gotify →</button>
-              <button type="submit" class="button primary sm">保存审批与信任设置</button>
-            </div>
-          </div>
-          <div class="two-col-equal" style="gap:16px">
-            <div>
-              <label>一键审批推送通道（Telegram / Gotify 二选一或同时）
-                <select id="set-push-approve-channel">
-                  <option value="auto">自动选择（已配 Telegram 优先，否则用 Gotify）</option>
-                  <option value="telegram">仅 Telegram Bot（手机/桌面直接点「✅ 批准 / ❌ 拒绝」按钮）</option>
-                  <option value="gotify">仅 Gotify（本地 Gotify 客户端弹窗 + 一键确认链接）</option>
-                  <option value="both">同时推送 Telegram + Gotify（两边谁先点谁生效）</option>
-                  <option value="off">关闭一键推送审批</option>
-                </select>
-              </label>
-              <label>审批确认回调地址（可选，供 Gotify 弹窗链接跳转）
-                <input id="set-push-approve-baseurl" type="text" placeholder="留空自动使用当前面板访问地址（如 http://192.168.3.115:18081）">
-              </label>
-            </div>
-            <div>
-              <label>信任设备免重复动态码天数（0–30 天，填 0 关闭）
-                <input id="set-trusted-device-days" type="number" min="0" max="30" value="7">
-              </label>
-              <div class="toolbar" style="margin-top:8px;gap:8px;flex-wrap:wrap">
-                <span id="trusted-device-status-badge" class="badge">检测中…</span>
-                <button type="button" id="revoke-trusted-device-btn" class="button secondary sm">取消本机信任</button>
-              </div>
-              <p class="footnote" style="margin-top:6px">信任凭证与当前浏览器及已知 IP 绑定；换设备或新 IP 仍强制二次验证；点击下方「强制所有会话下线」会立即失效全部信任设备。</p>
-            </div>
-          </div>
-        </form>
-
         <form id="external-auth-form" class="panel padded" style="margin-bottom:18px">
           <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
             <div>
               <h2>🛡️ 外置零信任认证与审批中心（ZeroGate / OIDC）</h2>
-              <p>对接独立部署在公网 VPS 的 ZeroGate（或任意标准 OIDC 1.0 IdP），支持 Passkey / 飞书扫码统一登录与跨应用统一高危审批。本地密码与 TOTP 始终作为应急逃生舱（Break-Glass）保留。</p>
+              <p>首选统一入口：对接独立部署在公网 HTTPS 的 ZeroGate（或任意标准 OIDC 1.0 IdP），集中管理 Passkey 指纹、手机扫码登录与多通道高危审批，避免在每台内网面板重复维护。</p>
             </div>
             <div class="toolbar">
               <span id="ext-auth-status-badge" class="badge">未启用</span>
@@ -895,10 +818,13 @@
               <button type="submit" class="button primary sm">保存外置认证设置</button>
             </div>
           </div>
+          <div id="ext-auth-active-banner" class="ext-auth-banner hidden">
+            <span>✅ <strong>已由外置零信任中心统一托管：</strong>日常登录与高危操作审批均走 ZeroGate；下方本地 MFA 与本地推送审批已自动退居「局域网应急破窗兜底」，无需重复配置。</span>
+          </div>
           <div class="two-col-equal" style="gap:16px">
             <div>
-              <label class="check-line"><input id="ext-auth-enabled" type="checkbox"> 启用外置零信任中心登录（OIDC 1.0 + PKCE + RS256 验签）</label>
-              <label class="check-line" style="margin-top:6px"><input id="ext-auth-approvals" type="checkbox" checked> 接入 ZeroGate 统一审批中心（用于 Step-Up 与 AI 高危命令审批，外置离线时自动回退本机通道）</label>
+              <label class="check-line" style="display:flex;align-items:flex-start;gap:8px"><input id="ext-auth-enabled" type="checkbox" style="margin-top:3px;flex:none"><span>启用外置零信任中心登录（OIDC 1.0 + PKCE + RS256 验签）</span></label>
+              <label class="check-line" style="display:flex;align-items:flex-start;gap:8px;margin-top:8px"><input id="ext-auth-approvals" type="checkbox" checked style="margin-top:3px;flex:none"><span>接入 ZeroGate 统一审批中心（用于 Step-Up 与 AI 高危命令审批，外置离线时自动回退本机通道）</span></label>
               <div class="form-grid" style="margin-top:10px">
                 <label>登录按钮显示名称
                   <input id="ext-auth-name" type="text" maxlength="64" placeholder="ZeroGate 零信任中心">
@@ -928,6 +854,106 @@
             <p id="ext-auth-test-result" class="footnote" style="margin:8px 0 0"></p>
           </div>
         </form>
+
+        <details id="mfa-local-fallback-fold" class="sp-advanced-fold sp-fold-panel" open>
+          <summary>
+            <span class="sp-fold-title"><span class="sp-fold-caret">▶</span> 🧰 本地应急认证与备用推送审批（Passkey / TOTP / Telegram &amp; Gotify）</span>
+            <span id="local-mfa-fold-pill" class="badge">本地主认证</span>
+          </summary>
+          <div class="sp-fold-body">
+            <div class="panel padded" id="mfa-panel" style="margin-bottom:16px;box-shadow:none">
+              <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+                <div>
+                  <h2>📱 本地指纹 / Passkey &amp; 手机验证器（破窗应急 MFA）</h2>
+                  <p>仅用于本机直连登录或外置 ZeroGate 不可用时的应急二次确认。局域网 HTTP 环境下建议仅保留 TOTP 作为离线兜底。</p>
+                </div>
+                <div class="toolbar">
+                  <span id="mfa-status-badge" class="badge">未启用</span>
+                </div>
+              </div>
+              <div class="two-col-equal" style="gap:20px">
+                <div>
+                  <div class="field-title" style="margin-top:0">👆 本地 Passkey 硬件密钥 / 指纹（需 HTTPS）</div>
+                  <p id="mfa-webauthn-hint" class="footnote" style="margin-bottom:8px">支持 Windows Hello、Mac TouchID、手机指纹/面容与 YubiKey（需通过 HTTPS 或 localhost 访问）。</p>
+                  <div id="mfa-passkey-list" style="margin-bottom:10px"><p class="footnote">尚未绑定 Passkey 设备。</p></div>
+                  <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                    <input id="mfa-passkey-name" type="text" maxlength="60" placeholder="设备备注，如：主力手机 / Mac TouchID" style="max-width:220px;margin:0">
+                    <input id="mfa-passkey-admin-pwd" type="password" autocomplete="current-password" placeholder="当前管理员密码" style="max-width:170px;margin:0">
+                    <button type="button" id="mfa-add-passkey-btn" class="button primary">👆 绑定指纹 / Passkey</button>
+                  </div>
+                  <p id="mfa-passkey-error" class="error"></p>
+                </div>
+                <div>
+                  <div class="field-title" style="margin-top:0">📲 手机验证器（TOTP 6 位动态口令 · HTTP 也可用）</div>
+                  <div id="mfa-totp-disabled-box">
+                    <p class="footnote" style="margin-bottom:8px">支持 Google Authenticator / Bitwarden / 1Password / 微软验证器。即使断网或局域网 HTTP 环境下也可立即使用。</p>
+                    <button type="button" id="mfa-totp-start-btn" class="button secondary">开启 TOTP 动态口令</button>
+                    <div id="mfa-totp-setup-box" class="hidden" style="margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--bg-soft,#f8fafc)">
+                      <div class="footnote" style="margin-bottom:4px">1. 在验证器 App 中手动添加密钥（Base32）：</div>
+                      <div class="copyline" style="margin-bottom:8px"><code id="mfa-totp-secret" class="mono"></code><button type="button" id="mfa-copy-totp-secret" class="button secondary sm">复制</button></div>
+                      <div class="footnote" style="margin-bottom:4px">2. 输入验证器显示的 6 位验证码及管理员密码确认启用：</div>
+                      <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                        <input id="mfa-totp-verify-code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位验证码" style="max-width:120px;margin:0">
+                        <input id="mfa-totp-admin-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:160px;margin:0">
+                        <button type="button" id="mfa-totp-confirm-btn" class="button primary">确认启用</button>
+                      </div>
+                      <p id="mfa-totp-error" class="error"></p>
+                    </div>
+                  </div>
+                  <div id="mfa-totp-enabled-box" class="hidden">
+                    <p class="footnote" id="mfa-totp-meta" style="margin-bottom:8px"></p>
+                    <div class="toolbar" style="gap:8px;flex-wrap:wrap">
+                      <input id="mfa-totp-disable-pwd" type="password" autocomplete="current-password" placeholder="管理员密码" style="max-width:150px;margin:0">
+                      <input id="mfa-totp-disable-code" type="text" maxlength="16" placeholder="6 位动态码/恢复码" style="max-width:150px;margin:0">
+                      <button type="button" id="mfa-totp-disable-btn" class="button danger-btn">关闭 TOTP</button>
+                    </div>
+                    <p id="mfa-totp-disable-error" class="error"></p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <form id="settings-push-form" class="panel padded" style="margin-bottom:0;box-shadow:none">
+              <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
+                <div>
+                  <h2>📲 本地备用一键推送审批（Telegram / Gotify）与信任设备</h2>
+                  <p>已启用 ZeroGate 统一审批时，此项仅作 ZeroGate 不可达时的本地降级备用，无需重复维护。</p>
+                </div>
+                <div class="toolbar">
+                  <span id="push-cap-badges" class="toolbar" style="gap:6px"></span>
+                  <button type="button" id="push-goto-notify-btn" class="button secondary sm">配置 Telegram / Gotify →</button>
+                  <button type="submit" class="button primary sm">保存备用审批设置</button>
+                </div>
+              </div>
+              <div class="two-col-equal" style="gap:16px">
+                <div>
+                  <label>本地备用审批通道（Telegram / Gotify）
+                    <select id="set-push-approve-channel">
+                      <option value="auto">自动选择（已配 Telegram 优先，否则用 Gotify）</option>
+                      <option value="telegram">仅 Telegram Bot（直接点「✅ 批准 / ❌ 拒绝」按钮）</option>
+                      <option value="gotify">仅 Gotify（本地客户端弹窗 + 一键确认链接）</option>
+                      <option value="both">同时推送 Telegram + Gotify</option>
+                      <option value="off">关闭本地推送审批</option>
+                    </select>
+                  </label>
+                  <label>审批确认回调地址（可选，供 Gotify 弹窗链接跳转）
+                    <input id="set-push-approve-baseurl" type="text" placeholder="留空自动使用当前面板访问地址（如 http://192.168.3.115:18081）">
+                  </label>
+                </div>
+                <div>
+                  <label>本机信任设备免重复动态码天数（0–30 天，填 0 关闭）
+                    <input id="set-trusted-device-days" type="number" min="0" max="30" value="7">
+                  </label>
+                  <div class="toolbar" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+                    <span id="trusted-device-status-badge" class="badge">检测中…</span>
+                    <button type="button" id="revoke-trusted-device-btn" class="button secondary sm">取消本机信任</button>
+                  </div>
+                  <p class="footnote" style="margin-top:6px">信任凭证与当前浏览器及已知 IP 绑定；点击下方「强制所有会话下线」会立即失效全部信任设备。</p>
+                </div>
+              </div>
+            </form>
+          </div>
+        </details>
 
         <div class="panel padded" id="intrusion-panel" style="margin-bottom:0">
           <div class="panel-heading" style="padding:0 0 12px 0;border-bottom:1px solid var(--line);margin-bottom:14px">
@@ -1021,7 +1047,7 @@
                 <label class="target-chip" title="内存或磁盘使用率首次 ≥90% 时推一次，回落至 <85% 恢复时推一次（默认关）"><input id="set-notify-resource" type="checkbox"> 资源超限（≥90%）</label>
                 <label class="target-chip" title="后台任务启动或终止通知（默认关）"><input id="set-notify-job" type="checkbox"> 后台任务事件</label>
               </div>
-              <p class="footnote" style="margin-top:12px">提示：修改通知参数或勾选事件范围后，点击右上角「保存通知设置」即可生效。Telegram 与 Gotify 凭证会各自独立加密保留，可在「身份验证与防入侵」中自由二选一或同时用于一键推送审批。</p>
+              <p class="footnote" style="margin-top:12px">提示：此处的通知主要用于服务器掉线告警、安全异常提醒及自动加密备份投递；如已接入 ZeroGate 统一审批，日常高危审批提醒可直接在 ZeroGate 侧集中配置，无需重复设置。</p>
             </div>
           </div>
         </form>
@@ -1082,8 +1108,8 @@
 
         <div class="settings-bottom-grid">
           <div class="panel padded">
-            <h2>修改管理员密码</h2>
-            <p class="footnote">密码需 8–1024 个非空白 ASCII 字符。修改后会立即使所有旧网页会话失效。</p>
+            <h2>修改本地管理员密码（局域网破窗应急）</h2>
+            <p class="footnote">密码需 8–1024 个非空白 ASCII 字符。外置 ZeroGate 不可用或断网时可凭此密码应急登录，同时也是解密定时加密备份的口令。</p>
             <form id="password-form">
               <label>当前密码<input name="currentPassword" type="password" autocomplete="current-password" required></label>
               <label>新密码<input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required></label>
