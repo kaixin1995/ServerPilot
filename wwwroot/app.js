@@ -388,7 +388,7 @@ $('#header-approval-pill')?.addEventListener('click', () => {
 });
 
 async function pollPendingApprovals() {
-  if (approvalPollingInFlight || $('#app')?.classList.contains('hidden')) return;
+  if (approvalPollingInFlight || document.hidden || $('#app')?.classList.contains('hidden')) return;
   approvalPollingInFlight = true;
   try {
     const res = await fetch('/api/approvals/pending', { credentials: 'same-origin', cache: 'no-store' });
@@ -445,6 +445,7 @@ function syncLoginOidcButton() {
 
 // --- Auth & Navigation ---
 function showAuthPanel(isSetup) {
+  setNavigationOpen(false, false);
   $('#password-form').reset();
   $('#login-form').reset();
   $('#setup-form').reset();
@@ -463,34 +464,47 @@ function showAuthPanel(isSetup) {
   $('#login-mfa-box')?.classList.add('hidden');
   pendingLoginMfaToken = '';
   $('#setup-form').classList.toggle('hidden', !isSetup);
-  $('#auth-title').innerHTML = isSetup ? '首次使用，<br>请设置管理员密码。' : '你的服务器，<br>一个入口管理。';
+  $('#auth-title').textContent = isSetup ? '设置管理员密码' : '登录管理控制台';
   $('#auth-desc').textContent = isSetup
     ? '此密码用于登录网页后台（后续可在 MCP 接入页签发独立 AI 令牌），需 8–1024 个非空白 ASCII 字符。'
-    : '登录管理后台，配置 SSH 连接并为 AI 提供安全的调用入口。';
+    : '使用管理员账号访问服务器、终端和安全设置。';
   syncLoginOidcButton();
 }
 const showLogin = () => showAuthPanel(false);
 const showSetup = () => showAuthPanel(true);
 
+let appStartup = null;
 async function showApp() {
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
   renderMcpSnippets();
   const initialView = viewFromPath(location.pathname);
-  await api('/api/settings').then(s => { allowDirectConnect = s.allowDirectConnect ?? false; stagingRetentionHours = s.stagingRetentionHours ?? 24; }).catch(() => {});
-  await Promise.all([
+  // Reveal the requested page immediately, but load its data only once.
+  await activateView(initialView, { push: false, replace: location.pathname !== VIEW_PATHS[initialView], load: false });
+  const settingsRequest = api('/api/settings').then(s => {
+    allowDirectConnect = s.allowDirectConnect ?? false;
+    stagingRetentionHours = s.stagingRetentionHours ?? 24;
+    return s;
+  }).catch(() => null);
+  appStartup = Promise.all([
+    settingsRequest,
     loadSharedKeys(),
     loadServers(),
     loadCachedSnapshots(),
     loadTokens(),
     loadSnippets()
   ]);
+  await appStartup;
+  appStartup = null;
   $('#ws-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
   $('#workspace-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
   updateMetrics();
-  collectMissingSnapshots();
-  await window.SPWorkspace?.bootstrap?.();
-  await activateView(initialView, { push: false, replace: location.pathname !== (VIEW_PATHS[initialView] || '/') });
+  if ($('#app').classList.contains('hidden')) return;
+  if (currentView === initialView && initialView === 'workspace') await window.SPWorkspace?.onEnter?.();
+  if (currentView === initialView) {
+    await loadViewData(initialView, { initial: true, settings: await settingsRequest });
+  }
+  if (currentView === 'servers') collectMissingSnapshots();
   startApprovalPolling();
 }
 
@@ -688,12 +702,16 @@ function viewFromPath(pathname) {
   return 'servers';
 }
 
-async function activateView(view, { push = true, replace = false } = {}) {
+async function activateView(view, { push = true, replace = false, load = true } = {}) {
   const targetView = VIEW_PATHS[view] ? view : 'servers';
   const b = $(`.nav-item[data-view="${targetView}"]`);
   if (!b) return;
   currentView = targetView;
-  $$('.nav-item').forEach(x => x.classList.toggle('active', x === b));
+  $$('.nav-item').forEach(x => {
+    x.classList.toggle('active', x === b);
+    if (x === b) x.setAttribute('aria-current', 'page');
+    else x.removeAttribute('aria-current');
+  });
   $$('.page').forEach(x => x.classList.add('hidden'));
   $('#view-' + targetView).classList.remove('hidden');
   $('#page-title').textContent = b.textContent.trim().replace(/\d+$/, '').trim();
@@ -707,18 +725,30 @@ async function activateView(view, { push = true, replace = false } = {}) {
   if (push && location.pathname !== targetPath) history.pushState({ view: targetView }, '', targetPath);
   else if (replace && location.pathname !== targetPath) history.replaceState({ view: targetView }, '', targetPath);
 
+  if (!load) return;
   if (inWs) {
+    if (appStartup) await appStartup;
+    if (currentView !== targetView || $('#app').classList.contains('hidden')) return;
     $('#ws-direct-btn')?.classList.toggle('hidden', !allowDirectConnect);
-    window.SPWorkspace?.onEnter?.();
+    await window.SPWorkspace?.onEnter?.();
   }
-  if (targetView === 'keys') await loadSharedKeys();
+  await loadViewData(targetView);
+}
+
+async function loadViewData(targetView, { initial = false, settings = null } = {}) {
+  if (targetView === 'servers' && !initial) collectMissingSnapshots();
+  if (targetView === 'keys' && !initial) await loadSharedKeys();
   if (targetView === 'files') await loadFiles();
   if (targetView === 'audit') await loadAudit(1);
-  if (targetView === 'batch') { await loadSnippets(); renderBatchTargets(); }
-  if (targetView === 'connect') { await Promise.all([loadTokens(), loadMcpClients()]); renderMcpSnippets(); renderMcpTools(); }
+  if (targetView === 'batch') { if (!initial) await loadSnippets(); renderBatchTargets(); }
+  if (targetView === 'connect') {
+    await Promise.all(initial ? [loadMcpClients()] : [loadTokens(), loadMcpClients()]);
+    renderMcpSnippets();
+    renderMcpTools();
+  }
   if (targetView === 'security') {
     activateSettingsTab(resolveInitialSettingsTab(), { updateHash: false });
-    await loadSettings();
+    await loadSettings(settings);
   }
 }
 
@@ -726,7 +756,40 @@ function navigateTo(view) {
   activateView(view, { push: true });
 }
 
-$$('.nav-item').forEach(b => b.onclick = () => activateView(b.dataset.view, { push: true }));
+const mobileNavMedia = matchMedia('(max-width: 820px)');
+const navToggle = $('#mobile-nav-toggle');
+const mainContent = $('#main-content');
+
+function setNavigationOpen(open, focus = true) {
+  const showing = open && mobileNavMedia.matches;
+  const app = $('#app');
+  const wasOpen = app.classList.contains('nav-open');
+  app.classList.toggle('nav-open', showing);
+  navToggle.setAttribute('aria-expanded', String(showing));
+  mainContent.inert = showing;
+  if (showing && focus) $('.nav-item.active')?.focus();
+  else if (!showing && wasOpen && focus && mobileNavMedia.matches) navToggle.focus();
+}
+
+navToggle.onclick = () => setNavigationOpen(true);
+$('#nav-scrim').onclick = () => setNavigationOpen(false);
+mobileNavMedia.addEventListener('change', () => setNavigationOpen(false, false));
+document.addEventListener('keydown', e => {
+  if (!$('#app').classList.contains('nav-open')) return;
+  if (e.key === 'Escape') { e.preventDefault(); setNavigationOpen(false); }
+  if (e.key === 'Tab') {
+    const buttons = $$('.sidebar button');
+    const first = buttons[0], last = buttons.at(-1);
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  }
+});
+$$('.nav-item').forEach(b => b.onclick = () => {
+  const fromDrawer = $('#app').classList.contains('nav-open');
+  setNavigationOpen(false, false);
+  activateView(b.dataset.view, { push: true });
+  if (fromDrawer) mainContent.focus();
+});
 
 window.addEventListener('popstate', () => {
   if (!$('#app').classList.contains('hidden'))
@@ -828,8 +891,7 @@ function updateMetrics() {
 async function loadServers() {
   try {
     servers = await api('/api/servers');
-    renderServers();
-    updateMetrics();
+    scheduleServerRender();
   } catch (e) { toast(e.message); }
 }
 
@@ -838,8 +900,7 @@ async function loadCachedSnapshots() {
     const list = await api('/api/servers/snapshots');
     snapshots.clear();
     list.forEach(s => snapshots.set(s.serverId, s));
-    renderServers();
-    updateMetrics();
+    scheduleServerRender();
   } catch {}
 }
 
@@ -942,7 +1003,7 @@ function applyProbeInterval() {
 
 function applyViewMode(mode) {
   serverViewMode = mode === 'table' ? 'table' : 'cards';
-  localStorage.setItem('sp_view_mode', serverViewMode);
+
   $('#view-mode-cards')?.classList.toggle('active', serverViewMode === 'cards');
   $('#view-mode-table')?.classList.toggle('active', serverViewMode === 'table');
   $('#server-cards')?.classList.toggle('hidden', serverViewMode !== 'cards');
@@ -954,7 +1015,7 @@ async function collectSnapshots(ids, { silent = false, lite = false } = {}) {
   const queue = [...new Set(ids)].filter(id => id && enabledSet.has(id) && !collectingSnapshots.has(id));
   if (!queue.length) return;
   queue.forEach(id => collectingSnapshots.add(id));
-  renderServers();
+  scheduleServerRender();
   let done = 0;
   const worker = async () => {
     while (queue.length) {
@@ -966,9 +1027,8 @@ async function collectSnapshots(ids, { silent = false, lite = false } = {}) {
       } catch {
       } finally {
         collectingSnapshots.delete(id);
-        renderServers();
-        updateMetrics();
-        if (selected?.id === id) renderSnapshotTab();
+        scheduleServerRender();
+        if (selected?.id === id && !$('#tab-snapshot').classList.contains('hidden')) renderSnapshotTab();
       }
     }
   };
@@ -1023,6 +1083,16 @@ function renderServerFilters() {
   ).join('');
 }
 
+let serverRenderFrame = 0;
+function scheduleServerRender() {
+  if (serverRenderFrame) return;
+  serverRenderFrame = requestAnimationFrame(() => {
+    serverRenderFrame = 0;
+    renderServers();
+    updateMetrics();
+  });
+}
+
 function renderServers() {
   hideRowActionMenu();
   const q = $('#search').value.trim().toLowerCase();
@@ -1054,7 +1124,7 @@ function renderServers() {
     return;
   }
 
-  $('#server-cards').innerHTML = filtered.map(s => {
+  if (serverViewMode === 'cards') $('#server-cards').innerHTML = filtered.map(s => {
     const isDisabled = !!s.disabled;
     const isTierLocked = !!s.tierLocked;
     const isCanary = !!s.isCanary;
@@ -1143,7 +1213,7 @@ function renderServers() {
     </article>`;
   }).join('');
 
-  $('#server-rows').innerHTML = filtered.map(s => {
+  if (serverViewMode === 'table') $('#server-rows').innerHTML = filtered.map(s => {
     const isDisabled = !!s.disabled;
     const isTierLocked = !!s.tierLocked;
     const snap = (isDisabled || isTierLocked) ? null : snapshots.get(s.id);
@@ -1225,9 +1295,14 @@ $('#server-tag-pills').onclick = e => {
   renderServers();
 };
 
-$('#search').oninput = renderServers;
-$('#view-mode-cards').onclick = () => applyViewMode('cards');
-$('#view-mode-table').onclick = () => applyViewMode('table');
+$('#search').oninput = scheduleServerRender;
+for (const mode of ['cards', 'table']) {
+  $('#view-mode-' + mode).onclick = () => {
+    applyViewMode(mode);
+    try { localStorage.setItem('sp_view_mode', mode); } catch {}
+    renderServers();
+  };
+}
 $('#probe-interval').onchange = applyProbeInterval;
 $('#refresh-servers').onclick = async () => {
   await Promise.all([loadServers(), loadCachedSnapshots()]);
@@ -1293,7 +1368,7 @@ async function loadSharedKeys(selectedId = null) {
     authFields();
     renderSharedKeys();
     renderSharedKeyHistory();
-    if (servers.length) renderServers();
+    if (servers.length) scheduleServerRender();
   } catch (err) { toast(err.message); }
 }
 
@@ -2349,7 +2424,9 @@ async function pasteToTerminalFromUi() {
   openTermPasteBox();
 }
 
+let terminalLoadGeneration = 0;
 function closeTerminal() {
+  terminalLoadGeneration++;
   hideTermContextMenu();
   hideTermPasteBox();
   if (termResizeObserver) { termResizeObserver.disconnect(); termResizeObserver = null; }
@@ -2358,16 +2435,19 @@ function closeTerminal() {
   setTermStatus('未连接', '');
 }
 
-function connectTerminal() {
+async function connectTerminal() {
   if (!selected) return;
   closeTerminal();
+  const generation = terminalLoadGeneration;
   const container = $('#xterm-container');
-  container.innerHTML = '';
-
-  if (typeof Terminal === 'undefined') {
-    container.textContent = '终端组件加载失败，请刷新页面重试。';
+  container.textContent = '正在加载终端…';
+  try { await window.SPAssets.terminal(); }
+  catch {
+    if (generation === terminalLoadGeneration) container.textContent = '终端组件加载失败，请切换标签后重试。';
     return;
   }
+  if (generation !== terminalLoadGeneration || !$('#operation-dialog').open || $('#tab-terminal').classList.contains('hidden')) return;
+  container.textContent = '';
 
   xterm = new Terminal({
     cursorBlink: true,
@@ -3633,7 +3713,8 @@ function activateSettingsTab(tab, { updateHash = true } = {}) {
   $$('#settings-tabs [data-settings-tab]').forEach(btn => {
     const active = btn.dataset.settingsTab === target;
     btn.classList.toggle('active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.setAttribute('aria-selected', String(active));
+    btn.tabIndex = active ? 0 : -1;
   });
   $$('#view-security [data-settings-pane]').forEach(pane => {
     pane.classList.toggle('hidden', pane.dataset.settingsPane !== target);
@@ -3649,6 +3730,17 @@ function activateSettingsTab(tab, { updateHash = true } = {}) {
 $('#settings-tabs')?.addEventListener('click', e => {
   const b = e.target.closest('[data-settings-tab]');
   if (b) activateSettingsTab(b.dataset.settingsTab);
+});
+$('#settings-tabs').addEventListener('keydown', e => {
+  const index = SETTINGS_TABS.indexOf(e.target.dataset.settingsTab);
+  if (index < 0) return;
+  const last = SETTINGS_TABS.length - 1;
+  const next = { ArrowLeft: index === 0 ? last : index - 1, ArrowRight: index === last ? 0 : index + 1, Home: 0, End: last }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  const tab = SETTINGS_TABS[next];
+  activateSettingsTab(tab);
+  document.getElementById('settings-tab-' + tab).focus();
 });
 window.addEventListener('hashchange', () => {
   if (currentView === 'security') {
@@ -3686,9 +3778,9 @@ function syncNotifyChannelFields() {
 }
 $('#set-notify-channel').onchange = syncNotifyChannelFields;
 
-async function loadSettings() {
+async function loadSettings(settings = null) {
   try {
-    const s = await api('/api/settings');
+    const s = settings ?? await api('/api/settings');
     $('#set-audit-details').checked = s.auditRecordDetails;
     $('#set-admin-mcp').checked = s.allowAdminPasswordForMcp;
     allowDirectConnect = s.allowDirectConnect ?? false;
@@ -3728,8 +3820,7 @@ async function loadSettings() {
       }
       $('#revoke-trusted-device-btn')?.classList.toggle('hidden', !sess?.deviceTrusted);
     } catch {}
-    await loadExternalAuthConfig();
-    await loadAutoBackupStatus();
+    await Promise.all([loadExternalAuthConfig(), loadAutoBackupStatus()]);
     $('#set-notify-enabled').checked = n.enabled;
     const notifyPill = $('#stab-badge-notify');
     if (notifyPill) {
@@ -3824,6 +3915,7 @@ let currentVaultStatus = null;
 let lastRecoveryKeyShown = '';
 
 function showVaultLock(initialErr = '') {
+  setNavigationOpen(false, false);
   $('#login')?.classList.add('hidden');
   $('#app')?.classList.add('hidden');
   $('#vault-lock')?.classList.remove('hidden');

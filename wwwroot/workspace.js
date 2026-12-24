@@ -82,11 +82,18 @@
 
   let tabs = [];
   let activeTabId = null;
+  const compactWorkspace = matchMedia('(max-width: 820px)');
+  let mobileStatusOpen = false;
+  const isStatusVisible = () => compactWorkspace.matches ? mobileStatusOpen : layout.showLeft;
   let broadcastTargets = null; // null => active tab terminal; Set<tabId>
   let vkeyMods = { ctrl: false, alt: false };
   let searchState = { caseSensitive: false, regex: false };
   let ctxTarget = { tabId: null, sftpEntry: null };
   let cmInstance = null;
+  let workspaceBoot = null;
+  let workspaceGeneration = 0;
+  let terminalAssetsReady = false;
+  let terminalAssetsLoading = false;
   let suppressCmChange = false;
   let monTimer = null;
   let dockerLogsCtx = null;
@@ -230,12 +237,15 @@
     const filesSec = $('#ws-files-section');
     if (wb) {
       wb.classList.toggle('hide-left', !layout.showLeft);
+      wb.classList.toggle('ws-mobile-status-open', compactWorkspace.matches && mobileStatusOpen);
       wb.classList.toggle('hide-files', !layout.showFiles);
     }
     if (leftCol) leftCol.style.width = `${layout.leftWidth}px`;
     if (filesSec) filesSec.style.height = `${layout.filesRatio}%`;
 
-    $('#ws-toggle-left-btn')?.classList.toggle('active', !!layout.showLeft);
+    const statusButton = $('#ws-toggle-left-btn');
+    statusButton?.classList.toggle('active', isStatusVisible());
+    statusButton?.setAttribute('aria-expanded', String(isStatusVisible()));
     $('#ws-toggle-files-btn')?.classList.toggle('active', !!layout.showFiles);
     $$('#ws-left-tabs button').forEach(b => b.classList.toggle('active', b.dataset.left === layout.leftTab));
     $('#ws-left-status')?.classList.toggle('hidden', layout.leftTab !== 'status');
@@ -389,7 +399,6 @@
       fitAddon: null,
       searchAddon: null,
       opened: false,
-      hasRealSize: false,
       pendingWrites: [],
       decoder: new TextDecoder('utf-8', { fatal: false }),
       ws: null,
@@ -447,10 +456,23 @@
     }
 
     zeroEl?.classList.add('hidden');
-    p.hasRealSize = true;
-
     if (!p.opened) {
-      if (typeof window.Terminal !== 'function') return;
+      if (!terminalAssetsReady) {
+        if (!terminalAssetsLoading) {
+          terminalAssetsLoading = true;
+          window.SPAssets.terminal().then(() => {
+            terminalAssetsReady = true;
+            refitActiveTab();
+          }, () => {
+            const active = getActiveTab();
+            if (active && active.term.connectWanted) {
+              setTabStatus(active, 'error', '终端组件加载失败，请重试');
+              showTermOverlay(active.term.statusText);
+            }
+          }).finally(() => { terminalAssetsLoading = false; });
+        }
+        return;
+      }
       const effectiveTheme = (layout.dark && prefs.theme === 'light') ? 'slate' : prefs.theme;
       const term = new window.Terminal({
         allowProposedApi: true,
@@ -668,10 +690,10 @@
     if (p.openingWs) return;
     p.connectWanted = true;
     if (resumeId !== null) p.sessionId = resumeId;
-    if (!p.hasRealSize) {
+    if (!p.opened) {
       p.openingWs = true;
       try { checkAndFitTab(tab); } finally { p.openingWs = false; }
-      if (!p.hasRealSize) return;
+      if (!p.opened) return;
     }
 
     if (p.ws) {
@@ -833,7 +855,8 @@
     }
 
     if (activate) activateTab(tab.id);
-    openTabWebSocket(tab, tab.term.sessionId);
+    tab.term.connectWanted = true;
+    if (activate) openTabWebSocket(tab, tab.term.sessionId);
     updateCounts();
     saveTabsState();
     return tab;
@@ -1172,7 +1195,7 @@
     if (monTimer) return;
     monTimer = setInterval(() => {
       if (document.hidden || $('#view-workspace')?.classList.contains('hidden')) return;
-      if (!layout.showLeft || !$('#ws-mon-live-btn')?.classList.contains('active')) return;
+      if (!isStatusVisible() || !$('#ws-left-col').getClientRects().length || !$('#ws-mon-live-btn')?.classList.contains('active')) return;
       const tab = getActiveTab();
       if (tab) refreshMonitorOnce(tab, true);
     }, 3000);
@@ -1204,11 +1227,14 @@
   async function loadSftpDir(tab, path, { silent = false } = {}) {
     const targetPath = normalizePath(path || tab.sftpPath || '/');
     if (tab.sftpLoadingPath === targetPath) return;
+    const request = (tab.sftpRequest ?? 0) + 1;
+    tab.sftpRequest = request;
     tab.sftpLoadingPath = targetPath;
     try {
       const res = await C().api(`/api/servers/${tab.serverId}/sftp/list`, {
         method: 'POST', body: { remotePath: targetPath }
       });
+      if (tab.sftpRequest !== request || !tabs.includes(tab)) return;
       tab.sftpPath = res.path || targetPath;
       tab.sftpEntries = res.entries || [];
       tab.sftpSelected.clear();
@@ -1216,9 +1242,9 @@
       if (tab.id === activeTabId) renderSftpTable(tab);
       saveTabsState();
     } catch (err) {
-      if (!silent) C().toast(err.message);
+      if (!silent && tab.sftpRequest === request && tabs.includes(tab)) C().toast(err.message);
     } finally {
-      if (tab.sftpLoadingPath === targetPath) tab.sftpLoadingPath = null;
+      if (tab.sftpRequest === request) tab.sftpLoadingPath = null;
     }
   }
 
@@ -1290,9 +1316,13 @@
     }
     if (entry.size > 1024 * 1024) return C().toast('文件大于 1 MiB，请直接下载查看');
     try {
-      const res = await C().api(`/api/servers/${tab.serverId}/read-file`, {
-        method: 'POST', body: { remotePath: entry.fullPath, offset: 0, length: 524288 }
-      });
+      const [res] = await Promise.all([
+        C().api(`/api/servers/${tab.serverId}/read-file`, {
+          method: 'POST', body: { remotePath: entry.fullPath, offset: 0, length: 524288 }
+        }),
+        window.SPAssets.editor()
+      ]);
+      if (!tabs.includes(tab) || tab.editorTabs.some(e => e.path === entry.fullPath)) return;
       if (res.isBinary) return C().toast('检测到二进制文件，请直接下载查看');
       if (tab.editorTabs.length >= MAX_EDITOR_TABS) {
         const idx = tab.editorTabs.findIndex(e => !e.dirty);
@@ -1304,7 +1334,8 @@
         content: res.content || '', originalContent: res.content || '',
         sha256: res.sha256 || null, dirty: false, wrap: false, partial: res.nextOffset != null
       });
-      switchFilesAreaTab(tab, entry.fullPath);
+      if (tab === getActiveTab()) switchFilesAreaTab(tab, entry.fullPath);
+      else tab.filesTab = entry.fullPath;
     } catch (err) { C().toast(err.message); }
   }
 
@@ -1493,8 +1524,11 @@
   }
 
   async function refreshSuspendedSessions(quiet = false) {
+    const generation = workspaceGeneration;
     try {
-      suspendedSessions = (await C().api('/api/terminal-sessions')) || [];
+      const sessions = await C().api('/api/terminal-sessions');
+      if (generation !== workspaceGeneration) return;
+      suspendedSessions = sessions || [];
       updateCounts();
       if ($('#ws-suspended-dialog')?.open) renderSuspendedDialog();
     } catch (err) { if (!quiet) C().toast(err.message); }
@@ -1586,8 +1620,14 @@
       hideAllMenus();
       const menu = $('#ws-new-menu');
       const r = anchorEl.getBoundingClientRect();
-      menu.style.left = Math.min(r.left, window.innerWidth - 310) + 'px';
-      menu.style.top = (r.bottom + 6) + 'px';
+      const menuWidth = Math.min(300, document.documentElement.clientWidth - 16);
+      const spaceBelow = window.innerHeight - r.bottom - 14;
+      const spaceAbove = r.top - 14;
+      const placeAbove = spaceBelow < 230 && spaceAbove > spaceBelow;
+      menu.style.left = Math.max(8, Math.min(r.left, document.documentElement.clientWidth - menuWidth - 8)) + 'px';
+      menu.style.top = placeAbove ? 'auto' : r.bottom + 6 + 'px';
+      menu.style.bottom = placeAbove ? window.innerHeight - r.top + 6 + 'px' : 'auto';
+      menu.style.maxHeight = Math.min(380, Math.max(58, placeAbove ? spaceAbove : spaceBelow)) + 'px';
       $('#ws-new-search').value = '';
       renderNewHostList('');
       menu.classList.remove('hidden');
@@ -1611,7 +1651,16 @@
     };
 
     // Topbar Panel & Theme Controls
-    $('#ws-toggle-left-btn').onclick = () => { layout.showLeft = !layout.showLeft; saveLayout(); applyPanelLayout(); };
+    $('#ws-toggle-left-btn').onclick = () => {
+      if (compactWorkspace.matches) mobileStatusOpen = !mobileStatusOpen;
+      else { layout.showLeft = !layout.showLeft; saveLayout(); }
+      applyPanelLayout();
+      if (isStatusVisible()) refreshMonitorOnce(getActiveTab());
+    };
+    compactWorkspace.addEventListener('change', () => {
+      mobileStatusOpen = false;
+      applyPanelLayout();
+    });
     $('#ws-toggle-files-btn').onclick = () => {
       layout.showFiles = !layout.showFiles;
       saveLayout();
@@ -2249,13 +2298,15 @@
     isDarkMode: () => !!layout.dark,
 
     async bootstrap() {
+      const generation = workspaceGeneration;
       if (!eventsBound) {
         bindEvents();
-        startMonitorLoop();
         eventsBound = true;
       }
+      startMonitorLoop();
       renderEmptyHosts();
       await refreshSuspendedSessions(true);
+      if (generation !== workspaceGeneration) return;
 
       if (tabs.length === 0) {
         let saved = null;
@@ -2263,6 +2314,7 @@
         if (saved?.tabs?.length) {
           const srvMap = new Map(C().getServers().map(s => [s.id, s]));
           const liveIds = new Set(suspendedSessions.map(x => x.sessionId));
+          let restoredActiveId = null;
           for (const st of saved.tabs) {
             const srv = srvMap.get(st.serverId);
             if (!srv) continue;
@@ -2272,8 +2324,10 @@
               activate: false
             });
             created.syncCwd = st.syncCwd !== false;
+            if (typeof st.sftpPath === 'string') created.sftpPath = st.sftpPath;
+            if (st.id === saved.activeTabId) restoredActiveId = created.id;
           }
-          if (tabs.length) activateTab((tabs.find(t => t.id === saved.activeTabId) || tabs[0]).id);
+          if (tabs.length) activateTab(restoredActiveId || tabs[0].id);
         }
       }
       applyThemeAndNav();
@@ -2281,7 +2335,19 @@
       updateCounts();
     },
 
-    onEnter() {
+    async onEnter() {
+      const generation = workspaceGeneration;
+      if (!workspaceBoot) {
+        workspaceBoot = this.bootstrap().catch(err => {
+          if (generation !== workspaceGeneration) return;
+          workspaceBoot = null;
+          C().toast(err.message);
+        });
+        await workspaceBoot;
+        return;
+      }
+      await workspaceBoot;
+      if (generation !== workspaceGeneration || $('#view-workspace').classList.contains('hidden')) return;
       renderEmptyHosts();
       applyThemeAndNav();
       applyPanelLayout();
@@ -2308,6 +2374,8 @@
     },
 
     resetAll() {
+      workspaceGeneration++;
+      mobileStatusOpen = false;
       for (const t of [...tabs]) {
         const p = t.term;
         if (p.ws) { try { p.ws.onclose = null; p.ws.close(); } catch {} p.ws = null; }
@@ -2320,6 +2388,7 @@
       tabs = [];
       activeTabId = null;
       suspendedSessions = [];
+      workspaceBoot = null;
       if (monTimer) { clearInterval(monTimer); monTimer = null; }
       updateCounts();
     }
