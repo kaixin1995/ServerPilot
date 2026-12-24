@@ -1439,7 +1439,13 @@ public sealed class SshOperations : IDisposable
         var pubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(caStatus.PublicKey.Trim() + "\n"));
         var installScript =
             "set -eu\n" +
-            "SUDO=''; if [ \"$(id -u)\" -ne 0 ]; then if command -v sudo >/dev/null 2>&1; then SUDO='sudo'; else echo '需要 root 或 sudo 权限配置 TrustedUserCAKeys' >&2; exit 2; fi; fi\n" +
+            "if ! command -v sshd >/dev/null 2>&1 || [ ! -f /etc/ssh/sshd_config ]; then echo '目标主机未检测到 OpenSSH (sshd) 或 /etc/ssh/sshd_config，不支持 SSH CA 短期证书（如 Dropbear/路由器请保留静态密钥）' >&2; exit 2; fi\n" +
+            "SUDO=''\n" +
+            "if [ \"$(id -u)\" -ne 0 ]; then\n" +
+            "  if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO='sudo -n'\n" +
+            "  elif command -v doas >/dev/null 2>&1 && doas -n true 2>/dev/null; then SUDO='doas -n'\n" +
+            "  else echo '非 root 用户且未配置免密 sudo/doas，无法自动写入 /etc/ssh/zerogate_user_ca.pub（请用 root 手动下发 CA 公钥后在编辑页切换，或保留一机一密）' >&2; exit 2; fi\n" +
+            "fi\n" +
             $"CA_B64='{pubB64}'\n" +
             "$SUDO mkdir -p /etc/ssh\n" +
             "printf '%s' \"$CA_B64\" | base64 -d | $SUDO tee /etc/ssh/zerogate_user_ca.pub >/dev/null\n" +
@@ -1453,7 +1459,13 @@ public sealed class SshOperations : IDisposable
             "else\n" +
             "  $SUDO cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.zg.bak\n" +
             "  if ! grep -Eq '^[[:space:]]*TrustedUserCAKeys[[:space:]]+/etc/ssh/zerogate_user_ca\\.pub' /etc/ssh/sshd_config; then\n" +
-            "    printf '\\n# ZeroGate Ephemeral SSH CA\\nTrustedUserCAKeys /etc/ssh/zerogate_user_ca.pub\\n' | $SUDO tee -a /etc/ssh/sshd_config >/dev/null\n" +
+            "    if grep -Eq '^[[:space:]]*Match[[:space:]]+' /etc/ssh/sshd_config; then\n" +
+            "      awk 'BEGIN{done=0} !done && /^[[:space:]]*Match[[:space:]]+/{print \"# ZeroGate Ephemeral SSH CA\\nTrustedUserCAKeys /etc/ssh/zerogate_user_ca.pub\\n\"; done=1} {print}' /etc/ssh/sshd_config | $SUDO tee /etc/ssh/sshd_config.zg.new >/dev/null\n" +
+            "      $SUDO chmod --reference=/etc/ssh/sshd_config /etc/ssh/sshd_config.zg.new 2>/dev/null || $SUDO chmod 644 /etc/ssh/sshd_config.zg.new\n" +
+            "      $SUDO mv -f /etc/ssh/sshd_config.zg.new /etc/ssh/sshd_config\n" +
+            "    else\n" +
+            "      printf '\\n# ZeroGate Ephemeral SSH CA\\nTrustedUserCAKeys /etc/ssh/zerogate_user_ca.pub\\n' | $SUDO tee -a /etc/ssh/sshd_config >/dev/null\n" +
+            "    fi\n" +
             "  fi\n" +
             "  if ! $SUDO sshd -t; then $SUDO mv -f /etc/ssh/sshd_config.zg.bak /etc/ssh/sshd_config; echo 'sshd -t 校验失败，已自动回滚 sshd_config' >&2; exit 3; fi\n" +
             "  $SUDO rm -f /etc/ssh/sshd_config.zg.bak\n" +

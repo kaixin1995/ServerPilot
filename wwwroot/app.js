@@ -4791,7 +4791,7 @@ $('#zt-sshca-batch-btn')?.addEventListener('click', () => {
   const listEl = $('#batch-sshca-server-list');
   if (listEl) {
     listEl.innerHTML = eligible.length
-      ? eligible.map(s => `<label class="check-line" style="margin:0;padding:5px 2px;align-items:center;gap:8px"><input type="checkbox" class="batch-sshca-chk" value="${escapeHtml(s.id)}" checked> <span style="font-weight:600">${escapeHtml(s.name)}</span> <span class="footnote mono" style="margin:0">(${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</span></label>`).join('')
+      ? eligible.map(s => `<label class="check-line" style="margin:0;padding:5px 2px;align-items:center;gap:8px"><input type="checkbox" class="batch-sshca-chk" value="${escapeHtml(s.id)}"> <span style="font-weight:600">${escapeHtml(s.name)}</span> <span class="footnote mono" style="margin:0">(${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</span></label>`).join('')
       : '<p class="footnote" style="margin:0">所有在线主机均已切换为 SSH CA 短期证书。</p>';
   }
   if ($('#batch-sshca-ca-fp')) {

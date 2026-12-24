@@ -2922,6 +2922,7 @@
         <div>
           <strong>防失联安全机制：sshd -t 语法校验 + 失败自动回滚 + 真实证书实测</strong>
           <p>写入 <code>/etc/ssh/zerogate_user_ca.pub</code> 与 <code>TrustedUserCAKeys</code> 后会先校验配置并实测新短期证书登录；任一步骤失败均自动恢复原配置，绝不删除原有 <code>authorized_keys</code>。</p>
+          <p style="margin-top:4px;color:#b45309"><strong>⚠️ 防循环依赖提醒：</strong>承载 ZeroGate 自身的服务器（以及非 OpenSSH 路由器）请勿勾选，保留「一机一密」静态密钥，确保 ZeroGate 维护或重启时仍可随时维护该节点；建议先勾 1 台测试通过再分批切换。</p>
         </div>
       </div>
       <div id="batch-sshca-ca-fp" class="footnote mono" style="margin-bottom:10px"></div>
