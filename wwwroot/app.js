@@ -1150,7 +1150,9 @@ function renderServers() {
 
     // Clean low-noise asset metadata line (separated from alert/tag badges)
     const metaParts = [];
-    const authLabel = sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '一机一密/独立私钥');
+    const authLabel = s.authType === 'sshCert'
+      ? '🎫 SSH CA 短期证书'
+      : (sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '一机一密/独立私钥'));
     metaParts.push(authLabel);
     if (s.securityTier === 'production') metaParts.push(s.tierLocked ? '生产域 🔒已锁定' : '生产域 🔓已解锁');
     if (s.securityTier === 'core') metaParts.push(s.tierLocked ? '核心域 🔒禁MCP' : '核心域 🔓禁MCP');
@@ -1262,7 +1264,9 @@ function renderServers() {
       <td>
         <div class="mono" style="font-size:12.5px">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
         <div class="server-sub">
-          ${sharedKeyName ? `<span class="badge blue">密钥: ${escapeHtml(sharedKeyName)}</span>` : `<span class="badge key">${s.authType === 'password' ? '密码' : '独立私钥'}</span>`}
+          ${s.authType === 'sshCert'
+            ? '<span class="badge ok">🎫 SSH CA 短期证书</span>'
+            : (sharedKeyName ? `<span class="badge blue">密钥: ${escapeHtml(sharedKeyName)}</span>` : `<span class="badge key">${s.authType === 'password' ? '密码' : '独立私钥'}</span>`)}
           ${tierBadge}
           ${canaryBadge}
           ${s.useServiceKey ? '<span class="badge">服务端密钥</span>' : ''}
@@ -1322,9 +1326,13 @@ $('#refresh-all-snapshots').onclick = async e => {
 // --- Add / Edit Server Modal & Standalone SSH Key Management ---
 function authFields() {
   const f = $('#server-form').elements;
-  const isKey = f.namedItem('authType').value === 'privateKey';
+  const auth = f.namedItem('authType').value;
+  const isKey = auth === 'privateKey';
+  const isPass = auth === 'password';
+  const isCert = auth === 'sshCert';
   $('#key-fields').classList.toggle('hidden', !isKey);
-  $('#password-fields').classList.toggle('hidden', isKey);
+  $('#password-fields').classList.toggle('hidden', !isPass);
+  $('#sshca-fields')?.classList.toggle('hidden', !isCert);
   const usingShared = isKey && !!$('#shared-key-select').value;
   $('#manual-key-fields').classList.toggle('hidden', usingShared);
 }
@@ -2007,6 +2015,7 @@ function editServer(s, prefill = null) {
   if (x.namedItem('securityTier')) x.namedItem('securityTier').value = s?.securityTier || 'standard';
   if (x.namedItem('isCanary')) x.namedItem('isCanary').checked = !!s?.isCanary;
   $('#server-rotate-unique-wrap')?.classList.toggle('hidden', !s || !!s.tierLocked);
+  $('#server-enable-sshca-btn')?.classList.toggle('hidden', !s || !!s.tierLocked || s.authType === 'sshCert');
   $('#server-dialog-title').textContent = s ? '编辑服务器' : '添加服务器';
   $('#server-error').textContent = '';
   x.namedItem('privateKey').placeholder = s ? '留空以保留原私钥' : '粘贴私钥内容，仅在服务器端加密保存';
@@ -3912,19 +3921,123 @@ $('#revoke-all-sessions-btn')?.addEventListener('click', async () => {
 
 // --- Vault Encryption & Anti-Exfiltration Seal ---
 let currentVaultStatus = null;
+let currentZeroGateKmsStatus = null;
+let currentSshCaStatus = null;
 let lastRecoveryKeyShown = '';
+let kmsUnsealPollAbort = null;
 
-function showVaultLock(initialErr = '') {
+function stopKmsUnsealPoll() {
+  if (kmsUnsealPollAbort) { kmsUnsealPollAbort.aborted = true; kmsUnsealPollAbort = null; }
+}
+
+async function showVaultLock(initialErr = '') {
+  stopKmsUnsealPoll();
   setNavigationOpen(false, false);
   $('#login')?.classList.add('hidden');
   $('#app')?.classList.add('hidden');
   $('#vault-lock')?.classList.remove('hidden');
   if ($('#vault-unseal-error')) $('#vault-unseal-error').textContent = initialErr || '';
+  if ($('#vault-kms-unseal-error')) $('#vault-kms-unseal-error').textContent = '';
+  $('#vault-kms-unseal-status')?.classList.add('hidden');
+  if ($('#vault-kms-unseal-btn')) {
+    $('#vault-kms-unseal-btn').disabled = false;
+    $('#vault-kms-unseal-btn').textContent = '🛡️ 向 ZeroGate 申请远程解封';
+  }
   if ($('#vault-unseal-secret')) {
     $('#vault-unseal-secret').value = '';
     setTimeout(() => $('#vault-unseal-secret')?.focus(), 30);
   }
+  try {
+    const sess = await api('/api/session');
+    const isKms = sess?.keyMode === 'zerogate_kms';
+    $('#vault-kms-unseal-box')?.classList.toggle('hidden', !isKms);
+    $('#vault-local-fallback-divider')?.classList.toggle('hidden', !isKms);
+    if (isKms && $('#vault-unseal-label-text') && !$('#vault-unseal-use-recovery')?.checked) {
+      $('#vault-unseal-label-text').textContent = '断网应急解封口令';
+      if ($('#vault-unseal-secret')) $('#vault-unseal-secret').placeholder = '输入断网应急解封口令（与管理员登录密码独立）';
+    }
+    if (isKms) {
+      try {
+        const ks = await api('/api/vault/zerogate-kms/status');
+        const lb = $('#vault-kms-lock-badge');
+        if (lb) {
+          lb.className = `badge ${ks.remoteFrozen ? 'danger' : 'blue'}`;
+          lb.textContent = ks.remoteFrozen ? 'ZeroGate 已冻结' : (ks.remoteRequireApproval ? '需手机审批' : '远端托管');
+        }
+      } catch {}
+    }
+  } catch {}
 }
+
+$('#vault-kms-unseal-cancel')?.addEventListener('click', () => {
+  stopKmsUnsealPoll();
+  $('#vault-kms-unseal-status')?.classList.add('hidden');
+  if ($('#vault-kms-unseal-btn')) {
+    $('#vault-kms-unseal-btn').disabled = false;
+    $('#vault-kms-unseal-btn').textContent = '🛡️ 向 ZeroGate 申请远程解封';
+  }
+});
+
+$('#vault-kms-unseal-btn')?.addEventListener('click', async e => {
+  stopKmsUnsealPoll();
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = '⏳ 正在联系 ZeroGate KMS…';
+  if ($('#vault-kms-unseal-error')) $('#vault-kms-unseal-error').textContent = '';
+  const statusBox = $('#vault-kms-unseal-status');
+  const msgEl = $('#vault-kms-unseal-msg');
+  const linkEl = $('#vault-kms-approve-link');
+  const token = { aborted: false };
+  kmsUnsealPollAbort = token;
+  try {
+    const start = await api('/api/vault/zerogate-kms/unseal/start', { method: 'POST', body: {} });
+    if (start.status === 'unsealed') {
+      $('#vault-lock')?.classList.add('hidden');
+      toast(start.message || '已通过 ZeroGate KMS 解封保险库');
+      await showApp();
+      return;
+    }
+    if (start.status === 'pending_approval' && start.ticketId) {
+      statusBox?.classList.remove('hidden');
+      const codeHtml = start.challengeCode ? ` · 安全核对码 <strong class="mono" style="font-size:15px">${escapeHtml(start.challengeCode)}</strong>` : '';
+      const chHtml = (start.channelsSent || []).length ? `（已推送：${escapeHtml(start.channelsSent.join(' / '))}）` : '';
+      if (msgEl) msgEl.innerHTML = `⏳ 等待 ZeroGate 手机端批准解封${codeHtml}${chHtml}…`;
+      if (linkEl) {
+        if (start.approvePageUrl) { linkEl.href = start.approvePageUrl; linkEl.classList.remove('hidden'); }
+        else linkEl.classList.add('hidden');
+      }
+      btn.textContent = '⏳ 等待手机审批中…';
+      while (!token.aborted) {
+        await new Promise(r => setTimeout(r, 1800));
+        if (token.aborted) return;
+        const st = await api('/api/vault/zerogate-kms/unseal/complete', { method: 'POST', body: { ticketId: start.ticketId } });
+        if (st.status === 'unsealed') {
+          stopKmsUnsealPoll();
+          statusBox?.classList.add('hidden');
+          $('#vault-lock')?.classList.add('hidden');
+          toast(st.message || 'ZeroGate 审批通过，保险库已解封');
+          await showApp();
+          return;
+        }
+        if (st.status === 'pending_approval') {
+          if (msgEl && st.expiresIn) msgEl.innerHTML = `⏳ 等待 ZeroGate 手机端批准解封${codeHtml}${chHtml} · 剩余 ${st.expiresIn}s…`;
+          continue;
+        }
+        throw new Error(st.message || 'ZeroGate 审批未通过或已过期');
+      }
+    } else {
+      throw new Error(start.message || 'ZeroGate 远程解封失败');
+    }
+  } catch (err) {
+    statusBox?.classList.add('hidden');
+    if ($('#vault-kms-unseal-error')) $('#vault-kms-unseal-error').textContent = err.message;
+  } finally {
+    if (!token.aborted) {
+      btn.disabled = false;
+      btn.textContent = '🛡️ 向 ZeroGate 申请远程解封';
+    }
+  }
+});
 
 $('#vault-unseal-use-recovery')?.addEventListener('change', e => {
   const rec = !!e.target.checked;
@@ -4032,11 +4145,20 @@ async function loadVaultStatus() {
     $('#vault-seal-now-btn')?.classList.toggle('hidden', !v.sealEnabled || v.isSealed);
     $('#vault-enable-seal-box')?.classList.toggle('hidden', v.sealEnabled || v.externalKeyConfigured);
     $('#vault-sealed-controls')?.classList.toggle('hidden', !v.sealEnabled);
+    $('#vault-open-rekey')?.classList.toggle('hidden', !!v.zeroGateKmsEnabled);
+    if ($('#vault-open-change-pass')) {
+      $('#vault-open-change-pass').textContent = v.zeroGateKmsEnabled ? '🔑 修改断网应急口令' : '🔑 修改 Vault 主口令';
+    }
+    if ($('#vault-sealed-controls-hint')) {
+      $('#vault-sealed-controls-hint').textContent = v.zeroGateKmsEnabled
+        ? '提示：修改断网应急口令仅重新封装本地应急槽（ZeroGate 远端密文与 SPVR 离线恢复密钥保持不变）。'
+        : '提示：修改主口令会重新封装主口令槽（离线恢复密钥保持不变）；轮换 DEK 将生成全新 256-bit 主密钥并重加密全库，同时签发新的离线恢复密钥。';
+    }
     $('#vault-external-controls')?.classList.toggle('hidden', !v.externalKeyConfigured);
     if (v.externalKeyConfigured && $('#vault-external-desc')) {
       $('#vault-external-desc').textContent = v.keyMode === 'external_key_file'
         ? '当前正通过独立密钥文件 (SERVERPILOT_ENCRYPTION_KEY_FILE) 启动运行，主密钥未保存在 data 目录。如需切换为 Vault 主口令密封，请移除外部密钥文件配置并重启后再启用。'
-        : '当前正通过环境变量 SERVERPILOT_ENCRYPTION_KEY 注入主密钥。环境变量模式下不支持在线改写密钥值，可执行全库 v2-AAD 密文升级。';
+        : '当前正通过环境变量 SERVERPILOT_ENCRYPTION_KEY 注入主密钥。您可直接通过下方「ZeroGate 远程 KMS 托管」升级防整盘拖库保护，或执行全库 v2-AAD 密文升级。';
       $('#vault-external-rekey-btn')?.classList.toggle('hidden', v.keyMode !== 'external_key_file');
     }
     const upBox = $('#vault-upgrade-legacy-box');
@@ -4048,12 +4170,85 @@ async function loadVaultStatus() {
           : '全部记录当前可保持当前 DEK 原地重加密刷新随机 Nonce 与 AAD。';
       }
     }
+    loadZeroGateKmsStatus();
   } catch (err) {
     badgeEl.className = 'badge danger';
     badgeEl.textContent = '状态加载失败';
     sumEl.textContent = err.message;
   }
 }
+
+async function loadZeroGateKmsStatus() {
+  const badge = $('#vault-zg-kms-badge');
+  const metaEl = $('#vault-zg-kms-meta');
+  const warnEl = $('#vault-zg-kms-env-warn');
+  const needExtEl = $('#vault-zg-kms-need-ext');
+  const formEl = $('#vault-zg-kms-form');
+  if (!badge || !metaEl) return;
+  try {
+    const k = await api('/api/vault/zerogate-kms/status');
+    currentZeroGateKmsStatus = k;
+    const localEnabled = !!k.localKmsEnabled;
+    if (localEnabled) {
+      badge.className = `badge ${k.remoteFrozen ? 'danger' : (k.envKeyStillPresent ? 'warn' : 'ok')}`;
+      badge.textContent = k.remoteFrozen ? 'ZeroGate 已远程冻结' : (k.envKeyStillPresent ? '已托管（待删旧环境变量）' : '已启用 KMS 托管');
+    } else if (!k.zeroGateConfigured) {
+      badge.className = 'badge';
+      badge.textContent = '未连接 ZeroGate';
+    } else {
+      badge.className = 'badge blue';
+      badge.textContent = '可立即启用';
+    }
+    warnEl?.classList.toggle('hidden', !(localEnabled && k.envKeyStillPresent));
+    const pills = [];
+    if (k.kmsKeyId) pills.push(`<span class="badge mono">KMS KeyID：${escapeHtml(k.kmsKeyId)}</span>`);
+    if (k.leaseId) pills.push(`<span class="badge ok mono">租约心跳在线：${escapeHtml(k.leaseId.slice(0, 12))}…</span>`);
+    if (localEnabled) pills.push(`<span class="badge ${k.remoteRequireApproval ? 'ok' : 'blue'}">${k.remoteRequireApproval ? '重启需手机审批' : '重启自动解封'}</span>`);
+    if (k.remoteFrozen) pills.push('<span class="badge danger">🚨 远端已冻结：下次心跳将立即自锁</span>');
+    if (k.lastUnsealAt) pills.push(`<span class="badge">最近解封：${escapeHtml(fmtDate(k.lastUnsealAt))}${k.lastUnsealIp ? ` (${escapeHtml(k.lastUnsealIp)})` : ''}</span>`);
+    if (k.remoteError) pills.push(`<span class="badge warn" title="${escapeHtml(k.remoteError)}">ZeroGate 暂不可达：${escapeHtml(k.remoteError)}</span>`);
+    metaEl.innerHTML = pills.join('');
+    needExtEl?.classList.toggle('hidden', k.zeroGateConfigured || localEnabled);
+    formEl?.classList.toggle('hidden', !k.zeroGateConfigured || localEnabled);
+  } catch (err) {
+    badge.className = 'badge warn';
+    badge.textContent = '状态检测失败';
+    metaEl.innerHTML = `<span class="footnote">${escapeHtml(err.message)}</span>`;
+  }
+}
+
+$('#vault-kms-goto-ext-btn')?.addEventListener('click', () => activateSettingsTab('mfa'));
+
+$('#vault-zg-kms-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = $('#vault-kms-submit-btn') || e.submitter;
+  if (b) { b.disabled = true; b.textContent = '⏳ 正在向 ZeroGate 封装主密钥…'; }
+  if ($('#vault-kms-error')) $('#vault-kms-error').textContent = '';
+  try {
+    const res = await api('/api/vault/zerogate-kms/enable', {
+      method: 'POST',
+      body: {
+        emergencyPassphrase: $('#vault-kms-pass')?.value || '',
+        confirmPassphrase: $('#vault-kms-confirm')?.value || '',
+        requireApproval: !!$('#vault-kms-req-approval')?.checked
+      }
+    });
+    e.target.reset();
+    if ($('#vault-kms-req-approval')) $('#vault-kms-req-approval').checked = true;
+    toast('已启用 ZeroGate 远程 KMS 托管解封！');
+    showRecoveryKeyModal(res.recoveryKey, {
+      title: '🗝️ 请立即离线保存 ZeroGate KMS 应急恢复密钥',
+      desc: '此恢复密钥仅在本次显示一次。若 ZeroGate 公网不可达或您主动冻结了远程 KMS，可使用此离线恢复密钥或您刚设置的应急口令在本机破窗解封 ServerPilot，绝不会失联。',
+      filePrefix: 'serverpilot-zerogate-kms-recovery',
+      headerLabel: 'ServerPilot ZeroGate KMS 离线破窗恢复密钥'
+    });
+    await Promise.all([loadVaultStatus(), loadZeroTrustStatus()]);
+  } catch (err) {
+    if ($('#vault-kms-error')) $('#vault-kms-error').textContent = err.message;
+  } finally {
+    if (b) { b.disabled = false; b.textContent = '🛡️ 启用 ZeroGate 远程 KMS 托管'; }
+  }
+});
 
 $('#refresh-vault-status')?.addEventListener('click', loadVaultStatus);
 
@@ -4425,6 +4620,7 @@ function renderZeroTrustCards() {
   if (metrics) {
     metrics.innerHTML = `
       <span class="badge blue">总主机：${zt.totalServers} 台</span>
+      ${zt.sshCertServerCount > 0 ? `<span class="badge ok">🎫 SSH CA 短期证书：${zt.sshCertServerCount}</span>` : ''}
       <span class="badge ok">一机一密/独立私钥：${zt.uniqueKeyServerCount}</span>
       <span class="badge ${zt.sharedKeyServerCount > 0 ? 'warn' : 'ok'}">共享密钥主机：${zt.sharedKeyServerCount}</span>
       ${zt.passwordServerCount > 0 ? `<span class="badge warn">密码认证主机：${zt.passwordServerCount}</span>` : ''}
@@ -4517,6 +4713,7 @@ async function loadZeroTrustStatus() {
   try {
     currentZeroTrust = await api('/api/vault/zero-trust');
     renderZeroTrustCards();
+    loadSshCaStatus();
     if (ztCountdownTimer) clearInterval(ztCountdownTimer);
     ztCountdownTimer = setInterval(() => {
       if (!currentZeroTrust) return;
@@ -4541,6 +4738,140 @@ async function loadZeroTrustStatus() {
 }
 
 $('#refresh-zt-status')?.addEventListener('click', loadZeroTrustStatus);
+
+async function loadSshCaStatus() {
+  const badge = $('#zt-sshca-badge');
+  const metaEl = $('#zt-sshca-meta');
+  const batchBtn = $('#zt-sshca-batch-btn');
+  if (!badge || !metaEl) return;
+  try {
+    const ca = await api('/api/ssh-ca/status');
+    currentSshCaStatus = ca;
+    if (!ca.zeroGateConfigured) {
+      badge.className = 'badge';
+      badge.textContent = '未连接 ZeroGate';
+      batchBtn?.classList.add('hidden');
+      metaEl.textContent = '请先在「身份验证与防入侵」中启用并配置 ZeroGate 后，再开启 OpenSSH 短期证书。';
+      return;
+    }
+    if (ca.error) {
+      badge.className = 'badge warn';
+      badge.textContent = 'CA 暂不可达';
+      batchBtn?.classList.add('hidden');
+      metaEl.textContent = ca.error;
+      return;
+    }
+    if (!ca.appEnabled) {
+      badge.className = 'badge warn';
+      badge.textContent = '未在 ZeroGate 授权';
+      batchBtn?.classList.add('hidden');
+      metaEl.innerHTML = `ZeroGate CA 指纹：<code class="mono">${escapeHtml(ca.fingerprint || '—')}</code>。请前往 ZeroGate 控制台「<strong>KMS 与 SSH 证书 → OpenSSH 短期证书 CA</strong>」为当前应用开启签发权限并配置允许的用户名（如 <code>root</code>），然后点击右侧刷新。`;
+      return;
+    }
+    const eligible = (servers || []).filter(s => !s.disabled && !s.isCanary && !s.tierLocked && s.authType !== 'sshCert');
+    badge.className = 'badge ok';
+    badge.textContent = `CA 已授权 · ${ca.sshCertServerCount || 0} 台使用中`;
+    if (batchBtn) {
+      batchBtn.classList.toggle('hidden', eligible.length === 0);
+      batchBtn.textContent = `🎫 一键下发 CA 并切换短期证书（${eligible.length} 台）`;
+    }
+    const principalsText = (ca.allowedPrincipals || []).length ? ca.allowedPrincipals.join(', ') : '未配置（请在 ZeroGate 添加如 root）';
+    metaEl.innerHTML = `CA 指纹：<code class="mono">${escapeHtml(ca.fingerprint || '—')}</code> · 允许登录用户：<code>${escapeHtml(principalsText)}</code> · 最大有效期：${Math.round((ca.maxTtlSeconds || 1800) / 60)} 分钟${ca.requireApproval ? ' · <span style="color:#b45309">已开启按次审批（建议关闭以支持自动续签）</span>' : ''}`;
+  } catch (err) {
+    badge.className = 'badge warn';
+    badge.textContent = '查询失败';
+    metaEl.textContent = err.message;
+  }
+}
+
+$('#zt-sshca-refresh-btn')?.addEventListener('click', loadSshCaStatus);
+
+$('#zt-sshca-batch-btn')?.addEventListener('click', () => {
+  const eligible = (servers || []).filter(s => !s.disabled && !s.isCanary && !s.tierLocked && s.authType !== 'sshCert');
+  const listEl = $('#batch-sshca-server-list');
+  if (listEl) {
+    listEl.innerHTML = eligible.length
+      ? eligible.map(s => `<label class="check-line" style="margin:0;padding:5px 2px;align-items:center;gap:8px"><input type="checkbox" class="batch-sshca-chk" value="${escapeHtml(s.id)}" checked> <span style="font-weight:600">${escapeHtml(s.name)}</span> <span class="footnote mono" style="margin:0">(${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</span></label>`).join('')
+      : '<p class="footnote" style="margin:0">所有在线主机均已切换为 SSH CA 短期证书。</p>';
+  }
+  if ($('#batch-sshca-ca-fp')) {
+    $('#batch-sshca-ca-fp').textContent = currentSshCaStatus?.fingerprint
+      ? `ZeroGate User CA 指纹：${currentSshCaStatus.fingerprint} · 允许用户：${(currentSshCaStatus.allowedPrincipals || []).join(', ') || '-'}`
+      : '';
+  }
+  $('#batch-sshca-config-box')?.classList.remove('hidden');
+  if ($('#batch-sshca-clear-hist')) $('#batch-sshca-clear-hist').checked = false;
+  if ($('#batch-sshca-progress')) { $('#batch-sshca-progress').textContent = ''; $('#batch-sshca-progress').classList.add('hidden'); }
+  if ($('#batch-sshca-results')) { $('#batch-sshca-results').innerHTML = ''; $('#batch-sshca-results').classList.add('hidden'); }
+  if ($('#batch-sshca-error')) $('#batch-sshca-error').textContent = '';
+  const submitBtn = $('#batch-sshca-submit-btn');
+  if (submitBtn) {
+    submitBtn.classList.toggle('hidden', eligible.length === 0);
+    submitBtn.disabled = false;
+    submitBtn.textContent = '🎫 开始安全下发并实测切换';
+  }
+  if ($('#batch-sshca-close-btn')) {
+    $('#batch-sshca-close-btn').className = 'button secondary';
+    $('#batch-sshca-close-btn').textContent = '关闭';
+  }
+  $('#batch-sshca-dialog')?.showModal();
+});
+
+$('#batch-sshca-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const submitBtn = $('#batch-sshca-submit-btn') || e.submitter;
+  const progEl = $('#batch-sshca-progress');
+  const out = $('#batch-sshca-results');
+  const ids = [...document.querySelectorAll('.batch-sshca-chk:checked')].map(el => el.value);
+  if (!ids.length) { $('#batch-sshca-error').textContent = '请至少选择 1 台主机。'; return; }
+  if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '⏳ 正在逐台下发 CA 并实测短期证书…'; }
+  $('#batch-sshca-error').textContent = '';
+  if (progEl) {
+    progEl.textContent = `⏳ 正在为 ${ids.length} 台主机写入 CA 公钥、校验 sshd 配置并签发短期证书实测 SSH 登录，请稍候…`;
+    progEl.classList.remove('hidden');
+  }
+  try {
+    const stepUpToken = await requestStepUpTokenIfNeeded(`批量将 ${ids.length} 台主机切换为 ZeroGate SSH CA 短期证书`);
+    const res = await api('/api/servers/batch-enable-ssh-ca', {
+      method: 'POST',
+      body: {
+        serverIds: ids,
+        clearOldCredentialHistory: !!$('#batch-sshca-clear-hist')?.checked,
+        stepUpToken
+      }
+    });
+    if (progEl) progEl.classList.add('hidden');
+    $('#batch-sshca-config-box')?.classList.add('hidden');
+    const allOk = res.failed === 0 && res.succeeded > 0;
+    const summaryBanner = `<div style="padding:10px 12px;border-radius:10px;margin-bottom:10px;font-size:13.5px;font-weight:600;border:1px solid ${allOk ? 'rgba(22,163,74,.3)' : 'rgba(217,119,6,.35)'};background:${allOk ? 'rgba(22,163,74,.08)' : 'rgba(217,119,6,.08)'};color:${allOk ? '#15803d' : '#b45309'}">${allOk ? `🎉 全部 ${res.succeeded} 台主机已成功切换为 ZeroGate SSH CA 短期证书（数据库零静态私钥）！` : `批量切换完成：成功 ${res.succeeded} 台，失败 ${res.failed} 台（失败主机已自动回滚，未失联）`}</div>`;
+    if (out) {
+      out.classList.remove('hidden');
+      out.innerHTML = summaryBanner + (res.results || []).map(r => `
+        <div style="padding:9px 12px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;background:var(--bg-soft,#f8fafc)">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+            <strong>${escapeHtml(r.serverName)}</strong>
+            <span class="badge ${r.success ? 'ok' : 'danger'}" style="white-space:nowrap">${r.success ? '✅ 短期证书已生效' : '❌ 已回滚/失败'}</span>
+          </div>
+          <div class="footnote" style="margin:4px 0 0;line-height:1.5">${escapeHtml(r.message)}</div>
+        </div>`).join('');
+    }
+    if (submitBtn) submitBtn.classList.add('hidden');
+    if ($('#batch-sshca-close-btn')) {
+      $('#batch-sshca-close-btn').className = 'button primary';
+      $('#batch-sshca-close-btn').textContent = '完成并关闭';
+    }
+    toast(`SSH CA 切换完成：成功 ${res.succeeded} 台${res.failed ? `，失败 ${res.failed} 台` : ''}`);
+    await Promise.all([loadZeroTrustStatus(), loadServers(), loadSharedKeys()]);
+  } catch (err) {
+    if (progEl) progEl.classList.add('hidden');
+    $('#batch-sshca-error').textContent = err.message;
+  } finally {
+    if (submitBtn && !submitBtn.classList.contains('hidden')) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '🎫 开始安全下发并实测切换';
+    }
+  }
+});
 
 function openTierUnlockDialog(tier, initialErr = '') {
   const dlg = $('#tier-unlock-dialog');
@@ -4807,7 +5138,34 @@ $('#mfa-passkey-list')?.addEventListener('click', async e => {
   } catch (err) { toast(err.message); }
 });
 
-// --- Per-Server Unique Key Rotation ---
+// --- Per-Server Unique Key Rotation & SSH CA Switch ---
+$('#server-enable-sshca-btn')?.addEventListener('click', async e => {
+  const id = $('#server-form').elements.namedItem('id').value;
+  if (!id) return;
+  const s = servers.find(x => x.id === id);
+  if (!confirm(`确认将服务器「${s?.name || id}」切换为 ZeroGate SSH CA 短期证书？\n\n系统会先下发 CA 公钥、通过 sshd -t 校验并用真实 15 分钟短期证书实测登录，通过后才清空数据库静态凭据；失败将自动回滚且保留原有 authorized_keys。`)) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = '⏳ 正在下发 CA 并实测登录…';
+  $('#server-error').textContent = '';
+  try {
+    const stepUpToken = await requestStepUpTokenIfNeeded(`将 ${s?.name || id} 切换为 SSH CA 短期证书`);
+    const res = await api(`/api/servers/${encodeURIComponent(id)}/enable-ssh-ca`, {
+      method: 'POST',
+      body: { clearOldCredentialHistory: false, stepUpToken }
+    });
+    $('#server-dialog')?.close();
+    toast(res.message || '已成功切换为 ZeroGate SSH CA 短期证书');
+    await Promise.all([loadServers(), loadSharedKeys(), loadZeroTrustStatus()]);
+  } catch (err) {
+    $('#server-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+});
+
 $('#server-open-rotate-unique')?.addEventListener('click', () => {
   const id = $('#server-form').elements.namedItem('id').value;
   if (!id) return;

@@ -13,13 +13,17 @@ public static class OpenSshKeyGenerator
     private const int BcryptRounds = 16;
     private const int BcryptBlockSize = 32;
 
-    public static string Generate(string algorithm, string comment, string? passphrase = null)
+    public static string Generate(string algorithm, string comment, string? passphrase = null) =>
+        GeneratePair(algorithm, comment, passphrase).PrivateKeyPem;
+
+    public static (string PrivateKeyPem, string PublicKeyLine) GeneratePair(string algorithm, string comment, string? passphrase = null)
     {
         var alg = (algorithm ?? "ed25519").Trim().ToLowerInvariant();
         var cleanComment = NormalizeComment(comment);
 
         byte[] publicKeyBlob;
         byte[] privateSectionPlain;
+        string keyTypeName = alg == "ed25519" ? "ssh-ed25519" : "ssh-rsa";
 
         if (alg == "ed25519")
         {
@@ -149,7 +153,8 @@ public static class OpenSshKeyGenerator
                 sb.Append('\n');
             }
             sb.Append("-----END OPENSSH PRIVATE KEY-----\n");
-            return sb.ToString();
+            var pubLine = $"{keyTypeName} {Convert.ToBase64String(publicKeyBlob)} {cleanComment}";
+            return (sb.ToString(), pubLine);
         }
         finally
         {

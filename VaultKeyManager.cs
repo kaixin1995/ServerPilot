@@ -32,6 +32,7 @@ public sealed class VaultKeyManager : IDisposable
     private string _keyMode;
     private string _keyId = "";
     private string? _unsealedAt;
+    private string? _activeKmsLeaseId;
     private bool _disposed;
 
     public VaultKeyManager(AppOptions options)
@@ -46,14 +47,16 @@ public sealed class VaultKeyManager : IDisposable
             var json = File.ReadAllText(_sealedFilePath, Encoding.UTF8);
             var parsed = JsonSerializer.Deserialize(json, StorageJsonContext.Default.SealedVaultFile)
                 ?? throw new InvalidOperationException("保险库密封文件 (vault.sealed.json) 损坏。");
-            if (parsed.Version != 1
+            var isKms = string.Equals(parsed.Mode, "zerogate_kms", StringComparison.OrdinalIgnoreCase);
+            if ((parsed.Version is not (1 or 2))
                 || string.IsNullOrWhiteSpace(parsed.PrimarySlot?.Ciphertext)
-                || string.IsNullOrWhiteSpace(parsed.RecoverySlot?.Ciphertext))
+                || string.IsNullOrWhiteSpace(parsed.RecoverySlot?.Ciphertext)
+                || (isKms && string.IsNullOrWhiteSpace(parsed.ZeroGateWrappedDek)))
             {
                 throw new InvalidOperationException("保险库密封文件格式无效或版本不支持。");
             }
             _sealedMeta = parsed;
-            _keyMode = "vault_sealed";
+            _keyMode = isKms ? "zerogate_kms" : "vault_sealed";
             _keyId = parsed.KeyId;
             _dek = null;
         }
@@ -103,12 +106,156 @@ public sealed class VaultKeyManager : IDisposable
         get { lock (_lock) return _keyMode is "external_env" or "external_key_file"; }
     }
 
-    public (string KeyMode, string KeyModeLabel, string RiskLevel, string RiskSummary, bool SealEnabled, bool IsSealed, string KeyId, int KdfIterations, string? UpdatedAt, string? UnsealedAt, bool ExternalKeyConfigured) GetSnapshot()
+    public bool IsZeroGateKmsMode
+    {
+        get { lock (_lock) return _keyMode == "zerogate_kms" && _sealedMeta is not null; }
+    }
+
+    public string? ActiveKmsLeaseId
+    {
+        get { lock (_lock) return _activeKmsLeaseId; }
+    }
+
+    public bool EnvKeyStillPresent =>
+        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SERVERPILOT_ENCRYPTION_KEY"));
+
+    public (string IssuerUrl, string ClientId, string ClientSecret, string KeyId, string WrappedDek)? GetZeroGateKmsMeta()
     {
         lock (_lock)
         {
+            if (_sealedMeta is null || _keyMode != "zerogate_kms") return null;
+            if (string.IsNullOrWhiteSpace(_sealedMeta.ZeroGateIssuerUrl)
+                || string.IsNullOrWhiteSpace(_sealedMeta.ZeroGateClientId)
+                || string.IsNullOrWhiteSpace(_sealedMeta.ZeroGateClientSecret)
+                || string.IsNullOrWhiteSpace(_sealedMeta.ZeroGateWrappedDek))
+                return null;
+            return (_sealedMeta.ZeroGateIssuerUrl, _sealedMeta.ZeroGateClientId, _sealedMeta.ZeroGateClientSecret, _sealedMeta.ZeroGateKeyId ?? "", _sealedMeta.ZeroGateWrappedDek);
+        }
+    }
+
+    public string ExportDekBase64ForKmsWrap()
+    {
+        lock (_lock)
+        {
+            if (_dek is null) throw new VaultSealedException();
+            return Convert.ToBase64String(_dek);
+        }
+    }
+
+    public (string RecoveryKey, string KeyId) EnableZeroGateKmsSeal(
+        string issuerUrl,
+        string clientId,
+        string clientSecret,
+        string zeroGateKeyId,
+        string wrappedDek,
+        string emergencyPassphrase,
+        string? leaseId)
+    {
+        ValidateMasterPassphrase(emergencyPassphrase);
+        if (string.IsNullOrWhiteSpace(wrappedDek) || !wrappedDek.StartsWith("zgkms1:", StringComparison.Ordinal))
+            throw new ArgumentException("ZeroGate KMS 封装密文格式无效。");
+
+        lock (_lock)
+        {
+            if (_dek is null) throw new VaultSealedException();
+            var recoveryKey = GenerateRecoveryKey();
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            var primarySlot = WrapSlot(_dek, emergencyPassphrase, Pbkdf2Iterations, PrimarySlotAad);
+            var recoverySlot = WrapSlot(_dek, recoveryKey, Pbkdf2Iterations, RecoverySlotAad);
+            var keyId = ComputeKeyId(_dek);
+
+            var sealedFile = new SealedVaultFile(
+                Version: 2,
+                CreatedAt: _sealedMeta?.CreatedAt ?? now,
+                UpdatedAt: now,
+                KeyId: keyId,
+                KdfIterations: Pbkdf2Iterations,
+                PrimarySlot: primarySlot,
+                RecoverySlot: recoverySlot,
+                Mode: "zerogate_kms",
+                ZeroGateIssuerUrl: issuerUrl.Trim().TrimEnd('/'),
+                ZeroGateClientId: clientId.Trim(),
+                ZeroGateClientSecret: clientSecret.Trim(),
+                ZeroGateKeyId: zeroGateKeyId,
+                ZeroGateWrappedDek: wrappedDek);
+
+            WriteSealedFileAtomic(sealedFile);
+            if (File.Exists(_legacyKeyFilePath))
+                SecureDeleteFile(_legacyKeyFilePath);
+
+            _sealedMeta = sealedFile;
+            _keyMode = "zerogate_kms";
+            _keyId = keyId;
+            _activeKmsLeaseId = leaseId;
+            _unsealedAt ??= now;
+            return (recoveryKey, keyId);
+        }
+    }
+
+    public void UnsealWithRawDek(byte[] candidateDek, string? leaseId)
+    {
+        if (candidateDek is null || candidateDek.Length != KeyBytes)
+            throw new ArgumentException("ZeroGate KMS 返回的主密钥长度无效。");
+        try
+        {
+            VerifyKeyCheckExact(candidateDek);
+            lock (_lock)
+            {
+                if (_dek is not null)
+                {
+                    CryptographicOperations.ZeroMemory(_dek);
+                }
+                _dek = candidateDek.ToArray();
+                _keyId = ComputeKeyId(_dek);
+                _unsealedAt = DateTimeOffset.UtcNow.ToString("O");
+                _activeKmsLeaseId = leaseId;
+            }
+            if (File.Exists(_legacyKeyFilePath))
+                SecureDeleteFile(_legacyKeyFilePath);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(candidateDek);
+        }
+    }
+
+    public void SealFromRemoteKillSwitch()
+    {
+        lock (_lock)
+        {
+            if (_dek is not null)
+            {
+                CryptographicOperations.ZeroMemory(_dek);
+                _dek = null;
+            }
+            _activeKmsLeaseId = null;
+            _unsealedAt = null;
+        }
+    }
+
+    public void UpdateKmsLeaseId(string? leaseId)
+    {
+        lock (_lock) _activeKmsLeaseId = leaseId;
+    }
+
+    public (string KeyMode, string KeyModeLabel, string RiskLevel, string RiskSummary, bool SealEnabled, bool IsSealed, string KeyId, int KdfIterations, string? UpdatedAt, string? UnsealedAt, bool ExternalKeyConfigured, bool ZeroGateKmsEnabled, string? ZeroGateKmsKeyId, string? ZeroGateKmsLeaseId, bool EnvKeyStillPresent) GetSnapshot()
+    {
+        lock (_lock)
+        {
+            var isKms = _keyMode == "zerogate_kms" && _sealedMeta is not null;
+            var envPresent = EnvKeyStillPresent;
             var (label, risk, summary) = _keyMode switch
             {
+                "zerogate_kms" when _dek is null => (
+                    "ZeroGate 远程 KMS 托管密封（已锁定）",
+                    "low",
+                    "主加密密钥未保存在本机磁盘且已从内存擦除。需通过 ZeroGate 远程审批解封（断网时可用离线恢复密钥/应急口令破窗解封）。"),
+                "zerogate_kms" => (
+                    "ZeroGate 远程 KMS 托管密封（防整盘拖库 · 运行中）",
+                    envPresent ? "medium" : "low",
+                    envPresent
+                        ? "已开启 ZeroGate 远程 KMS 托管解封与远程一键自锁！提示：检测到系统仍存在旧环境变量 SERVERPILOT_ENCRYPTION_KEY，请从 runtime.env 删除并重启以实现磁盘 0 明文密钥。"
+                        : "最高防拖库级别：本机磁盘零明文主密钥，解封密文仅能由异地 ZeroGate 审批解开，并支持手机端一键冻结远程擦除内存密钥；同时保留离线恢复密钥防断网锁死。"),
                 "vault_sealed" when _dek is null => (
                     "保险库双槽加密密封（Vault Seal · 已锁定）",
                     "low",
@@ -124,11 +271,11 @@ public sealed class VaultKeyManager : IDisposable
                 "external_env" => (
                     "环境变量注入 (SERVERPILOT_ENCRYPTION_KEY)",
                     "medium",
-                    "主密钥通过环境变量/配置注入；适合容器 Secret 挂载，不落盘于 data 目录。"),
+                    "主密钥通过环境变量/配置注入；推荐进一步升级为「ZeroGate 远程 KMS 托管解封」，彻底消除本机整盘拖库风险。"),
                 _ => (
                     "本地密钥文件（data/.encryption-key · 同目录高风险）",
                     "high",
-                    "风险提示：当前主加密密钥文件 (data/.encryption-key) 与 SQLite 数据库位于同一目录。若攻击者打包窃取整个 data 目录，将可直接解密所有服务器密码与私钥！请立即启用「保险库主口令密封」。")
+                    "风险提示：当前主加密密钥文件 (data/.encryption-key) 与 SQLite 数据库位于同一目录。若攻击者打包窃取整个 data 目录，将可直接解密所有服务器密码与私钥！请立即启用「ZeroGate 远程 KMS 托管」或「保险库主口令密封」。")
             };
             return (
                 _keyMode,
@@ -141,7 +288,11 @@ public sealed class VaultKeyManager : IDisposable
                 _sealedMeta?.KdfIterations ?? 0,
                 _sealedMeta?.UpdatedAt,
                 _unsealedAt,
-                _keyMode is "external_env" or "external_key_file");
+                _keyMode is "external_env" or "external_key_file",
+                isKms,
+                _sealedMeta?.ZeroGateKeyId,
+                _activeKmsLeaseId,
+                envPresent);
         }
     }
 
@@ -183,6 +334,7 @@ public sealed class VaultKeyManager : IDisposable
                 CryptographicOperations.ZeroMemory(_dek);
                 _dek = null;
             }
+            _activeKmsLeaseId = null;
             _unsealedAt = null;
         }
     }
@@ -321,6 +473,7 @@ public sealed class VaultKeyManager : IDisposable
             WriteRawKeyFileAtomic(_legacyKeyFilePath, _dek);
             SecureDeleteFile(_sealedFilePath);
             _sealedMeta = null;
+            _activeKmsLeaseId = null;
             _keyMode = "local_key_file";
         }
     }
@@ -342,6 +495,8 @@ public sealed class VaultKeyManager : IDisposable
             if (_dek is null) throw new VaultSealedException();
             if (_keyMode == "external_env")
                 throw new InvalidOperationException("当前主密钥由环境变量 SERVERPILOT_ENCRYPTION_KEY 注入，不支持在线轮换密钥值；可执行「全量重加密升级」将历史记录升级为 v2-AAD 密文格式。");
+            if (_keyMode == "zerogate_kms")
+                throw new InvalidOperationException("当前为 ZeroGate 远程 KMS 托管模式，直接本地轮换 DEK 会导致 ZeroGate 远端密文不同步；请在「ZeroGate 远程 KMS」中操作或先降级后再轮换。");
 
             if (_sealedMeta is not null)
             {

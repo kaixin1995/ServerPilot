@@ -67,6 +67,7 @@ builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddSingleton<CommandApprovalService>();
 builder.Services.AddSingleton<PushApprovalService>();
 builder.Services.AddSingleton<ExternalAuthService>();
+builder.Services.AddSingleton<ZeroGateKmsAndSshCaService>();
 builder.Services.AddSingleton<AutoBackupService>();
 builder.Services.AddSingleton<PanelSecurityService>();
 builder.Services.AddHostedService<AuditCleanupService>();
@@ -78,6 +79,7 @@ builder.Services.AddHostedService<DirectLeaseCleanupService>();
 builder.Services.AddHostedService<StagingCleanupService>();
 builder.Services.AddHostedService<TierAutoSealService>();
 builder.Services.AddHostedService<AutoBackupHostedService>();
+builder.Services.AddHostedService<ZeroGateKmsLeaseHostedService>();
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
     o.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
@@ -306,6 +308,8 @@ app.Use(async (ctx, next) =>
             || ctx.Request.Path.Equals("/api/setup", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/vault/status", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/vault/unseal", StringComparison.OrdinalIgnoreCase)
+            || ctx.Request.Path.StartsWithSegments("/api/vault/zerogate-kms/unseal", StringComparison.OrdinalIgnoreCase)
+            || ctx.Request.Path.Equals("/api/vault/zerogate-kms/status", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/security/status", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/security/unblock-ip", StringComparison.OrdinalIgnoreCase);
         if (!allowWhenSealed && ctx.User.Identity?.IsAuthenticated == true)
@@ -655,6 +659,101 @@ var api = app.MapGroup("/api").RequireAuthorization();
 
 // --- Vault Key Encryption & Anti-Exfiltration Seal ---
 api.MapGet("/vault/status", (ServerStore store) => Safe(() => TypedResults.Ok(store.GetVaultStatus())));
+api.MapGet("/vault/zerogate-kms/status", async (ZeroGateKmsAndSshCaService zg, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await zg.GetKmsStatusAsync(ct))));
+
+api.MapPost("/vault/zerogate-kms/enable", async (ZeroGateKmsEnableInput input, VaultKeyManager vault, AdminPasswordStore passwords, ServerStore store, ZeroGateKmsAndSshCaService zg, NotificationService notifications, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () =>
+    {
+        var pass = input.EmergencyPassphrase ?? "";
+        if (!Secrets.Equal(pass, input.ConfirmPassphrase ?? ""))
+            throw new ArgumentException("两次输入的离线应急解封口令不一致。");
+        if (pass.Length is < 10 or > 1024 || string.IsNullOrWhiteSpace(pass))
+            throw new ArgumentException("离线应急解封口令长度应在 10–1024 个字符之间，且不能全为空白。");
+        if (passwords.Verify(pass))
+            throw new ArgumentException("离线应急解封口令不能与管理员登录密码相同，必须独立设置。");
+
+        var ext = store.GetExternalAuthConfig();
+        if (!ext.Enabled || string.IsNullOrWhiteSpace(ext.IssuerUrl) || string.IsNullOrWhiteSpace(ext.ClientId) || string.IsNullOrWhiteSpace(ext.ClientSecret))
+            throw new InvalidOperationException("请先在「身份验证与防入侵」中启用并保存 ZeroGate 地址、Client ID 与 Client Secret。");
+
+        var dekB64 = vault.ExportDekBase64ForKmsWrap();
+        var (kmsKeyId, wrappedDek, leaseId) = await zg.WrapDekWithZeroGateAsync(dekB64, input.RequireApproval, ct);
+        var (recoveryKey, _) = vault.EnableZeroGateKmsSeal(ext.IssuerUrl, ext.ClientId, ext.ClientSecret, kmsKeyId, wrappedDek, pass, leaseId);
+        store.Audit("web", "-", "vault.enable_zerogate_kms", "success",
+            $"已切换为 ZeroGate 远程 KMS 托管解封（KMS KeyID={kmsKeyId}，启动审批={input.RequireApproval}，已签发离线应急恢复密钥）",
+            clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+        notifications.Fire("sensitive", "🛡️ 零信任升级：已启用 ZeroGate 远程 KMS 托管解封",
+            $"ZeroGate KMS KeyID：{kmsKeyId}\n启动手机审批：{(input.RequireApproval ? "已开启" : "自动解封")}\n来源 IP：{ClientIp(ctx)}\n提示：请妥善离线保存恢复密钥，并移除 runtime.env 中的旧 SERVERPILOT_ENCRYPTION_KEY。", highPriority: true);
+        return TypedResults.Ok(new ZeroGateKmsEnableResult(recoveryKey, kmsKeyId, leaseId, vault.EnvKeyStillPresent, store.GetVaultStatus()));
+    })).RequireRateLimiting("login");
+
+api.MapPost("/vault/zerogate-kms/unseal/start", async (VaultKeyManager vault, ServerStore store, SshOperations ssh, ZeroGateKmsAndSshCaService zg, NotificationService notifications, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () =>
+    {
+        var ip = ClientIp(ctx);
+        var res = await zg.StartRemoteKmsUnsealAsync($"管理员从 {ip} 发起 ServerPilot 远程 KMS 解封", ct);
+        if (res.Status == "unsealed")
+        {
+            store.RunPostUnsealMaintenance();
+            ssh.ReloadSnapshotsFromStore();
+            store.Audit("web", "-", "vault.unseal_kms", "success", "已通过 ZeroGate 远程 KMS 自动解封并载入内存 DEK", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("sensitive", "🔓 ServerPilot 已通过 ZeroGate KMS 解封", $"来源 IP：{ip}", highPriority: true);
+        }
+        return TypedResults.Ok(res);
+    })).RequireRateLimiting("login");
+
+api.MapPost("/vault/zerogate-kms/unseal/complete", async (ZeroGateKmsUnsealCompleteInput input, VaultKeyManager vault, ServerStore store, SshOperations ssh, ZeroGateKmsAndSshCaService zg, NotificationService notifications, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () =>
+    {
+        var ip = ClientIp(ctx);
+        var res = await zg.CompleteRemoteKmsUnsealAsync(input.TicketId ?? "", ct);
+        if (res.Status == "unsealed")
+        {
+            store.RunPostUnsealMaintenance();
+            ssh.ReloadSnapshotsFromStore();
+            store.Audit("web", "-", "vault.unseal_kms", "success", $"ZeroGate 审批单 #{input.TicketId} 通过，已完成远程 KMS 解封", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("sensitive", "🔓 ServerPilot 已通过 ZeroGate 审批解封", $"审批单：#{input.TicketId}\n来源 IP：{ip}", highPriority: true);
+        }
+        return TypedResults.Ok(res);
+    })).RequireRateLimiting("login");
+
+// --- Plan B: ZeroGate OpenSSH User CA Ephemeral Certificates ---
+api.MapGet("/ssh-ca/status", async (ZeroGateKmsAndSshCaService zg, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await zg.GetSshCaStatusAsync(ct))));
+
+api.MapPost("/servers/{id}/enable-ssh-ca", async (string id, EnableSshCaServerInput input, MfaSecurityService mfa, SshOperations ssh, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () =>
+    {
+        var ip = ClientIp(ctx);
+        mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ip, "切换 ZeroGate SSH CA 短期证书");
+        var res = await ssh.EnableZeroGateSshCaAsync(id, input.ClearOldCredentialHistory, "web", ct);
+        return TypedResults.Ok(res);
+    }));
+
+api.MapPost("/servers/batch-enable-ssh-ca", async (BatchEnableSshCaInput input, MfaSecurityService mfa, ServerStore store, SshOperations ssh, HttpContext ctx, CancellationToken ct) =>
+    await SafeAsync(async () =>
+    {
+        var ip = ClientIp(ctx);
+        mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ip, "批量切换 ZeroGate SSH CA 短期证书");
+        var ids = (input.ServerIds is { Count: > 0 } ? input.ServerIds : store.List().Where(s => !s.Disabled && !s.IsCanary && !s.TierLocked && s.AuthType != "sshCert").Select(s => s.Id).ToList())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var results = new List<EnableSshCaServerResult>();
+        foreach (var sid in ids)
+        {
+            try
+            {
+                results.Add(await ssh.EnableZeroGateSshCaAsync(sid, input.ClearOldCredentialHistory, "web", ct));
+            }
+            catch (Exception ex)
+            {
+                var name = sid;
+                try { name = store.Get(sid).View.Name; } catch { }
+                results.Add(new EnableSshCaServerResult(false, sid, name, "", "", Errors.Public(ex)));
+            }
+        }
+        return TypedResults.Ok(new BatchEnableSshCaResult(results.Count(r => r.Success), results.Count(r => !r.Success), results));
+    }));
 api.MapPost("/vault/unseal", IResult (VaultUnsealInput input, VaultKeyManager vault, ServerStore store, SshOperations ssh, NotificationService notifications, PanelSecurityService security, HttpContext ctx) =>
 {
     var ip = ClientIp(ctx);

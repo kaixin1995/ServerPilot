@@ -426,14 +426,59 @@ internal sealed record ZeroGateApprovalCreatePayload(string ActionTitle, string 
 // --- Internal Storage Records ---
 internal sealed record PasswordFile(string Salt, string Hash, int Iterations = 150_000);
 public sealed record SealedKeySlot(string Salt, string Nonce, string Tag, string Ciphertext, int Iterations);
-internal sealed record SealedVaultFile(int Version, string CreatedAt, string UpdatedAt, string KeyId, int KdfIterations, SealedKeySlot PrimarySlot, SealedKeySlot RecoverySlot);
-public sealed record VaultStatusView(string KeyMode, string KeyModeLabel, string RiskLevel, string RiskSummary, bool SealEnabled, bool IsSealed, string KeyId, int KdfIterations, int EncryptedCredentialCount, int EncryptedNotesCount, int EncryptedSnapshotCount, int LegacyPlaintextCount, string? UpdatedAt, string? UnsealedAt, string? LastAutoBackupAt, bool ExternalKeyConfigured);
+internal sealed record SealedVaultFile(
+    int Version,
+    string CreatedAt,
+    string UpdatedAt,
+    string KeyId,
+    int KdfIterations,
+    SealedKeySlot PrimarySlot,
+    SealedKeySlot RecoverySlot,
+    string Mode = "passphrase",
+    string? ZeroGateIssuerUrl = null,
+    string? ZeroGateClientId = null,
+    string? ZeroGateClientSecret = null,
+    string? ZeroGateKeyId = null,
+    string? ZeroGateWrappedDek = null);
+public sealed record VaultStatusView(
+    string KeyMode,
+    string KeyModeLabel,
+    string RiskLevel,
+    string RiskSummary,
+    bool SealEnabled,
+    bool IsSealed,
+    string KeyId,
+    int KdfIterations,
+    int EncryptedCredentialCount,
+    int EncryptedNotesCount,
+    int EncryptedSnapshotCount,
+    int LegacyPlaintextCount,
+    string? UpdatedAt,
+    string? UnsealedAt,
+    string? LastAutoBackupAt,
+    bool ExternalKeyConfigured,
+    bool ZeroGateKmsEnabled = false,
+    string? ZeroGateKmsKeyId = null,
+    string? ZeroGateKmsLeaseId = null,
+    bool EnvKeyStillPresent = false);
 public sealed record VaultEnableSealInput(string? MasterPassphrase, string? ConfirmPassphrase);
 public sealed record VaultEnableSealResult(string RecoveryKey, VaultStatusView Status);
 public sealed record VaultUnsealInput(string? Secret, bool UseRecoveryKey = false);
 public sealed record VaultChangePassphraseInput(string? CurrentPassphrase, string? NewPassphrase, string? ConfirmPassphrase);
 public sealed record VaultRekeyResult(int UpgradedOrRekeyedRows, VaultStatusView Status, string? NewRecoveryKey = null);
 public sealed record VaultDisableSealInput(string? MasterPassphrase);
+
+// --- Plan A (ZeroGate Remote KMS) & Plan B (ZeroGate OpenSSH User CA) ---
+public sealed record ZeroGateKmsEnableInput(string? EmergencyPassphrase, string? ConfirmPassphrase, bool RequireApproval = true);
+public sealed record ZeroGateKmsEnableResult(string RecoveryKey, string KmsKeyId, string LeaseId, bool EnvKeyStillPresent, VaultStatusView Status);
+public sealed record ZeroGateKmsStatusView(bool LocalKmsEnabled, bool IsSealed, string? KmsKeyId, string? LeaseId, bool EnvKeyStillPresent, bool ZeroGateConfigured, bool RemoteProvisioned, bool RemoteFrozen, bool RemoteRequireApproval, string? LastUnsealAt, string? LastUnsealIp, string? RemoteError = null);
+public sealed record ZeroGateKmsUnsealStartResult(string Status, string? TicketId = null, string? ApprovePageUrl = null, string? ChallengeCode = null, List<string>? ChannelsSent = null, int ExpiresIn = 0, string? Message = null);
+public sealed record ZeroGateKmsUnsealCompleteInput(string? TicketId);
+public sealed record ZeroGateSshCaStatusView(bool ZeroGateConfigured, bool AppEnabled, string? PublicKey = null, string? Fingerprint = null, List<string>? AllowedPrincipals = null, int MaxTtlSeconds = 0, bool RequireApproval = false, int SshCertServerCount = 0, string? Error = null);
+public sealed record EnableSshCaServerInput(bool ClearOldCredentialHistory = false, string? StepUpToken = null);
+public sealed record EnableSshCaServerResult(bool Success, string ServerId, string ServerName, string CaFingerprint, string CertValidBefore, string Message);
+public sealed record BatchEnableSshCaInput(List<string>? ServerIds, bool ClearOldCredentialHistory = false, string? StepUpToken = null);
+public sealed record BatchEnableSshCaResult(int Succeeded, int Failed, List<EnableSshCaServerResult> Results);
 
 // --- Zero-Trust Multi-Tier Vault, MFA (TOTP + WebAuthn Passkey) & Per-Server Unique Key ---
 public sealed record MfaLoginVerifyInput(string? MfaToken, string? Code, bool TrustDevice = false);
@@ -460,7 +505,7 @@ public sealed record TierUnlockInput(string? Secret, bool UseRecoveryKey = false
 public sealed record TierExtendInput(int? TtlMinutes = null, string? StepUpToken = null);
 public sealed record TierChangePassphraseInput(string? CurrentPassphrase, string? NewPassphrase, string? ConfirmPassphrase, string? StepUpToken = null);
 public sealed record TierSettingsInput(int DefaultTtlMinutes, bool AllowMcpWhenUnlocked, string? StepUpToken = null);
-public sealed record ZeroTrustPostureView(int Score, string Level, VaultStatusView MainVault, List<TierVaultStatusView> Tiers, MfaStatusView Mfa, int TotalServers, int StandardServerCount, int ProductionServerCount, int CoreServerCount, int CanaryServerCount, int SharedKeyServerCount, int UniqueKeyServerCount, int PasswordServerCount, bool AnomalyAutoSealTiers, int AnomalyThresholdPerMin, bool CanaryAutoSealTiers, List<string> Recommendations, bool ExternalAuthEnabled = false, bool ExternalApprovalsEnabled = false);
+public sealed record ZeroTrustPostureView(int Score, string Level, VaultStatusView MainVault, List<TierVaultStatusView> Tiers, MfaStatusView Mfa, int TotalServers, int StandardServerCount, int ProductionServerCount, int CoreServerCount, int CanaryServerCount, int SharedKeyServerCount, int UniqueKeyServerCount, int PasswordServerCount, bool AnomalyAutoSealTiers, int AnomalyThresholdPerMin, bool CanaryAutoSealTiers, List<string> Recommendations, bool ExternalAuthEnabled = false, bool ExternalApprovalsEnabled = false, int SshCertServerCount = 0);
 
 public sealed record RotateUniqueKeyInput(string? Passphrase = null, bool AutoGeneratePassphrase = false, string? RestrictFromIp = null, bool DisableForwarding = false, bool RemovePreviousKey = false, string? StepUpToken = null);
 public sealed record RotateUniqueKeyResult(bool Success, string ServerId, string ServerName, string Fingerprint, bool HasPassphrase, bool RestrictedFromIp, bool RemovedPreviousKey, string Message);
@@ -683,6 +728,16 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(ExternalStepUpStartResult))]
 [JsonSerializable(typeof(ExternalStepUpStatusView))]
 [JsonSerializable(typeof(ZeroGateApprovalCreatePayload))]
+[JsonSerializable(typeof(ZeroGateKmsEnableInput))]
+[JsonSerializable(typeof(ZeroGateKmsEnableResult))]
+[JsonSerializable(typeof(ZeroGateKmsStatusView))]
+[JsonSerializable(typeof(ZeroGateKmsUnsealStartResult))]
+[JsonSerializable(typeof(ZeroGateKmsUnsealCompleteInput))]
+[JsonSerializable(typeof(ZeroGateSshCaStatusView))]
+[JsonSerializable(typeof(EnableSshCaServerInput))]
+[JsonSerializable(typeof(EnableSshCaServerResult))]
+[JsonSerializable(typeof(BatchEnableSshCaInput))]
+[JsonSerializable(typeof(BatchEnableSshCaResult))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]

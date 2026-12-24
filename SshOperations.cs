@@ -64,6 +64,7 @@ public sealed class SshOperations : IDisposable
     private readonly CommandApprovalService approvals;
     private readonly PushApprovalService pushApprovals;
     private readonly ExternalAuthService externalAuth;
+    private readonly ZeroGateKmsAndSshCaService zgSecurity;
     private readonly StagingDownloadTokenService downloadTokens;
     private readonly ILogger<SshOperations> logger;
 
@@ -81,7 +82,7 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, PushApprovalService pushApprovals, ExternalAuthService externalAuth, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, PushApprovalService pushApprovals, ExternalAuthService externalAuth, ZeroGateKmsAndSshCaService zgSecurity, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
@@ -92,6 +93,7 @@ public sealed class SshOperations : IDisposable
         this.approvals = approvals;
         this.pushApprovals = pushApprovals;
         this.externalAuth = externalAuth;
+        this.zgSecurity = zgSecurity;
         this.downloadTokens = downloadTokens;
         this.logger = logger;
         ReloadSnapshotsFromStore();
@@ -141,6 +143,7 @@ public sealed class SshOperations : IDisposable
             if (_sshSlots.TryRemove(k, out var slot)) try { slot.Dispose(); } catch { }
         foreach (var k in _sftpPool.Keys.ToList())
             if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) try { item.Dispose(); } catch { }
+        zgSecurity.ClearSshCertCache();
         _snapshots.Clear();
         lock (_alertStateLock) { _alertStates.Clear(); }
     }
@@ -427,14 +430,29 @@ public sealed class SshOperations : IDisposable
         return sb.ToString();
     }
 
-    private static Renci.SshNet.ConnectionInfo Connection(StoredServer server, AppOptions options, string? overrideHost = null, int? overridePort = null)
+    private Renci.SshNet.ConnectionInfo Connection(StoredServer server, AppOptions options, string? overrideHost = null, int? overridePort = null)
     {
         var methods = new List<AuthenticationMethod>();
         var view = server.View;
         if (view.AuthType == "password" && !string.IsNullOrEmpty(server.Credential.Password))
             methods.Add(new PasswordAuthenticationMethod(view.Username, server.Credential.Password));
         var keys = new List<IPrivateKeySource>();
-        if (view.AuthType == "privateKey" && !string.IsNullOrEmpty(server.Credential.PrivateKey))
+        if (view.AuthType == "sshCert")
+        {
+            var (privBytes, certBytes) = zgSecurity.GetOrMintEphemeralSshCertBytes(view, "serverpilot");
+            try
+            {
+                using var privMs = new MemoryStream(privBytes, writable: false);
+                using var certMs = new MemoryStream(certBytes, writable: false);
+                keys.Add(new PrivateKeyFile(privMs, null, certMs));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(privBytes);
+                CryptographicOperations.ZeroMemory(certBytes);
+            }
+        }
+        else if (view.AuthType == "privateKey" && !string.IsNullOrEmpty(server.Credential.PrivateKey))
         {
             var keyBytes = Encoding.UTF8.GetBytes(server.Credential.PrivateKey);
             try
@@ -1356,6 +1374,123 @@ public sealed class SshOperations : IDisposable
         var results = (await Task.WhenAll(tasks)).ToList();
         var succeeded = results.Count(r => r.Success);
         return new BatchExecuteResult(command, results.Count, succeeded, results.Count - succeeded, results);
+    }
+
+    private void VerifyEphemeralCertLogin(StoredServer server, byte[] privBytes, byte[] certBytes)
+    {
+        var privCopy = privBytes.ToArray();
+        var certCopy = certBytes.ToArray();
+        var tunnel = BuildJumpTunnel(server);
+        SshClient? client = null;
+        try
+        {
+            using var privMs = new MemoryStream(privCopy, writable: false);
+            using var certMs = new MemoryStream(certCopy, writable: false);
+            var pkf = new PrivateKeyFile(privMs, null, certMs);
+            var method = new PrivateKeyAuthenticationMethod(server.View.Username, pkf);
+            var targetHost = tunnel?.BoundHost ?? server.View.Host;
+            var targetPort = tunnel?.BoundPort ?? server.View.Port;
+            var proxyUrl = tunnel is not null ? null : (server.Credential.ProxyUrl ?? (string.IsNullOrWhiteSpace(server.View.Proxy) ? null : server.View.Proxy));
+
+            Renci.SshNet.ConnectionInfo conn;
+            if (string.IsNullOrWhiteSpace(proxyUrl))
+                conn = new Renci.SshNet.ConnectionInfo(targetHost, targetPort, server.View.Username, method);
+            else
+            {
+                ServerStore.ValidateProxy(proxyUrl);
+                var uri = new Uri(proxyUrl);
+                var ptype = uri.Scheme switch { "socks4" => ProxyTypes.Socks4, "socks5" => ProxyTypes.Socks5, _ => ProxyTypes.Http };
+                var pUser = string.IsNullOrEmpty(uri.UserInfo) ? "" : Uri.UnescapeDataString(uri.UserInfo.Split(':', 2)[0]);
+                var pPass = uri.UserInfo.Contains(':') ? Uri.UnescapeDataString(uri.UserInfo.Split(':', 2)[1]) : "";
+                conn = new Renci.SshNet.ConnectionInfo(targetHost, targetPort, server.View.Username, ptype, uri.Host, uri.Port, pUser, pPass, method);
+            }
+            conn.Timeout = TimeSpan.FromSeconds(12);
+            client = new SshClient(conn);
+            Pin(client, server.View);
+            client.Connect();
+            using var cmd = client.CreateCommand("id -un");
+            cmd.CommandTimeout = TimeSpan.FromSeconds(10);
+            var outUser = (cmd.Execute() ?? "").Trim();
+            if (cmd.ExitStatus != 0 || string.IsNullOrEmpty(outUser))
+                throw new InvalidOperationException($"SSH CA 证书登录成功但测试命令异常 (exit={cmd.ExitStatus})。");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(privCopy);
+            CryptographicOperations.ZeroMemory(certCopy);
+            try { client?.Dispose(); } catch { }
+            try { tunnel?.Dispose(); } catch { }
+        }
+    }
+
+    public async Task<EnableSshCaServerResult> EnableZeroGateSshCaAsync(string serverId, bool clearOldHistory, string actor, CancellationToken ct)
+    {
+        var server = store.Get(serverId);
+        if (server.View.Disabled || server.View.IsCanary)
+            throw new InvalidOperationException("已禁用或诱饵主机不支持切换 SSH CA 短期证书。");
+
+        var caStatus = await zgSecurity.GetSshCaStatusAsync(ct);
+        if (!caStatus.ZeroGateConfigured)
+            throw new InvalidOperationException(caStatus.Error ?? "请先配置并启用 ZeroGate 外置认证中心。");
+        if (!caStatus.AppEnabled || string.IsNullOrWhiteSpace(caStatus.PublicKey))
+            throw new InvalidOperationException("请先在 ZeroGate 控制台「KMS 与 SSH 证书 → OpenSSH 短期证书 CA」中为本应用开启 SSH CA 签发权限。");
+
+        // 1. Install ZeroGate CA public key on remote host safely with sshd -t verification & automatic rollback!
+        var pubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(caStatus.PublicKey.Trim() + "\n"));
+        var installScript =
+            "set -eu\n" +
+            "SUDO=''; if [ \"$(id -u)\" -ne 0 ]; then if command -v sudo >/dev/null 2>&1; then SUDO='sudo'; else echo '需要 root 或 sudo 权限配置 TrustedUserCAKeys' >&2; exit 2; fi; fi\n" +
+            $"CA_B64='{pubB64}'\n" +
+            "$SUDO mkdir -p /etc/ssh\n" +
+            "printf '%s' \"$CA_B64\" | base64 -d | $SUDO tee /etc/ssh/zerogate_user_ca.pub >/dev/null\n" +
+            "$SUDO chmod 644 /etc/ssh/zerogate_user_ca.pub\n" +
+            "CONF_D_MODE=0\n" +
+            "if [ -d /etc/ssh/sshd_config.d ] && grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/' /etc/ssh/sshd_config 2>/dev/null; then CONF_D_MODE=1; fi\n" +
+            "if [ \"$CONF_D_MODE\" -eq 1 ]; then\n" +
+            "  printf 'TrustedUserCAKeys /etc/ssh/zerogate_user_ca.pub\\n' | $SUDO tee /etc/ssh/sshd_config.d/99-zerogate-ca.conf >/dev/null\n" +
+            "  $SUDO chmod 644 /etc/ssh/sshd_config.d/99-zerogate-ca.conf\n" +
+            "  if ! $SUDO sshd -t; then $SUDO rm -f /etc/ssh/sshd_config.d/99-zerogate-ca.conf; echo 'sshd -t 校验失败，已自动回滚' >&2; exit 3; fi\n" +
+            "else\n" +
+            "  $SUDO cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.zg.bak\n" +
+            "  if ! grep -Eq '^[[:space:]]*TrustedUserCAKeys[[:space:]]+/etc/ssh/zerogate_user_ca\\.pub' /etc/ssh/sshd_config; then\n" +
+            "    printf '\\n# ZeroGate Ephemeral SSH CA\\nTrustedUserCAKeys /etc/ssh/zerogate_user_ca.pub\\n' | $SUDO tee -a /etc/ssh/sshd_config >/dev/null\n" +
+            "  fi\n" +
+            "  if ! $SUDO sshd -t; then $SUDO mv -f /etc/ssh/sshd_config.zg.bak /etc/ssh/sshd_config; echo 'sshd -t 校验失败，已自动回滚 sshd_config' >&2; exit 3; fi\n" +
+            "  $SUDO rm -f /etc/ssh/sshd_config.zg.bak\n" +
+            "fi\n" +
+            "if command -v systemctl >/dev/null 2>&1; then ($SUDO systemctl reload sshd 2>/dev/null || $SUDO systemctl reload ssh 2>/dev/null || $SUDO systemctl restart sshd 2>/dev/null || $SUDO systemctl restart ssh 2>/dev/null || true)\n" +
+            "elif command -v rc-service >/dev/null 2>&1; then ($SUDO rc-service sshd reload 2>/dev/null || $SUDO rc-service sshd restart 2>/dev/null || true)\n" +
+            "else ($SUDO service ssh reload 2>/dev/null || $SUDO service sshd reload 2>/dev/null || $SUDO kill -HUP $(cat /var/run/sshd.pid 2>/dev/null || echo 0) 2>/dev/null || true); fi\n" +
+            "echo 'ZG_CA_OK'\n";
+
+        var res = await ExecuteLoggedUnchecked(server.View.Id, installScript, 30, actor, ct);
+        if (res.ExitCode != 0 || !res.Stdout.Contains("ZG_CA_OK", StringComparison.Ordinal))
+        {
+            var errMsg = string.IsNullOrWhiteSpace(res.Stderr) ? res.Stdout.Trim() : res.Stderr.Trim();
+            throw new InvalidOperationException($"下发 ZeroGate SSH CA 信任配置失败：{(string.IsNullOrWhiteSpace(errMsg) ? $"exit={res.ExitCode}" : errMsg)}");
+        }
+
+        // 2. Mint a fresh in-memory ephemeral certificate & verify REAL SSH login BEFORE touching serverpilot.db!
+        var minted = await zgSecurity.MintFreshEphemeralSshCertAsync(server.View.Username, server.View.Host, server.View.Name, actor, ttlSeconds: 600, ct);
+        try
+        {
+            await Task.Run(() => VerifyEphemeralCertLogin(server, minted.PrivateKeyPemBytes, minted.CertificateBytes), ct);
+        }
+        finally
+        {
+            minted.Wipe();
+        }
+
+        // 3. Real SSH CA certificate login succeeded! Switch server to sshCert (zero static private key in DB!).
+        store.ApplySshCertAuth(server.View.Id, caStatus.Fingerprint ?? "", clearOldHistory, actor);
+        InvalidateServerPool(server.View.Id);
+        return new EnableSshCaServerResult(
+            true,
+            server.View.Id,
+            server.View.Name,
+            caStatus.Fingerprint ?? "",
+            minted.ValidBefore.ToString("O"),
+            $"已下发 CA 公钥并实测短期证书登录通过！{server.View.Name} 现已切换为零静态私钥模式（原 authorized_keys 应急公钥未删除，绝不失联）。");
     }
 
     private void VerifyInlineKeyLogin(StoredServer server, string privateKeyPem, string? passphrase)
