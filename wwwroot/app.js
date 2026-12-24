@@ -3659,13 +3659,14 @@ async function loadSecurityStatus() {
       <span class="badge ${st.recentFailures10m >= st.warnThreshold ? 'warn' : 'blue'}">近 10 分钟鉴权失败：${st.recentFailures10m} 次</span>
       <span class="badge blue">已知信任登录 IP：${known.length} 个</span>
       <span class="badge">策略：${st.warnThreshold} 次告警 · ${st.lockThreshold} 次封禁 ${st.lockMinutes} 分钟</span>`;
+    const scopeLabel = s => s === 'mcp' ? 'MCP 接口' : (s === 'staging-dl' ? '暂存下载' : 'Web 登录');
     blockedEl.innerHTML = blocked.length
       ? blocked.map(b => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid rgba(220,38,38,.25);border-radius:8px;margin-bottom:6px;background:var(--danger-bg,#fef2f2)">
           <div style="min-width:0">
-            <div class="mono" style="font-size:12.5px;font-weight:600;color:var(--danger)">${escapeHtml(b.ip)} <span class="badge danger" style="margin-left:4px">剩余 ${Math.ceil(b.remainingSeconds / 60)} 分钟</span></div>
+            <div class="mono" style="font-size:12.5px;font-weight:600;color:var(--danger)">${escapeHtml(b.ip)} <span class="badge warn" style="margin-left:4px">${scopeLabel(b.scope)}</span> <span class="badge danger" style="margin-left:4px">剩余 ${Math.ceil(b.remainingSeconds / 60)} 分钟</span></div>
             <div class="footnote" style="margin:2px 0 0">来源：${escapeHtml(b.lastSource || '-')} · 失败 ${b.failCount} 次${b.lockStrikes > 1 ? ` · 第 ${b.lockStrikes} 次封禁` : ''}</div>
           </div>
-          <button type="button" class="button secondary sm" data-unblock-ip="${escapeHtml(b.ip)}">解封</button>
+          <button type="button" class="button secondary sm" data-unblock-ip="${escapeHtml(b.ip)}" data-unblock-scope="${escapeHtml(b.scope || 'web')}">解封</button>
         </div>`).join('')
       : '<p class="footnote">当前无被封禁的来源 IP，面板访问状态正常。</p>';
     knownEl.innerHTML = known.length
@@ -3681,11 +3682,13 @@ $('#sec-blocked-list')?.addEventListener('click', async e => {
   const btn = e.target.closest('[data-unblock-ip]');
   if (!btn) return;
   const ip = btn.dataset.unblockIp;
-  if (!confirm(`确认解封来源 IP「${ip}」？`)) return;
+  const scope = btn.dataset.unblockScope || '';
+  const scopeHint = scope === 'mcp' ? '（MCP 接口）' : (scope === 'staging-dl' ? '（暂存下载）' : (scope ? '（Web 登录）' : ''));
+  if (!confirm(`确认解封来源 IP「${ip}」${scopeHint}？`)) return;
   btn.disabled = true;
   try {
-    await api('/api/security/unblock-ip', { method: 'POST', body: { ip } });
-    toast(`已解封 IP：${ip}`);
+    await api('/api/security/unblock-ip', { method: 'POST', body: scope ? { ip, scope } : { ip } });
+    toast(`已解封 IP：${ip}${scopeHint}`);
     await loadSecurityStatus();
   } catch (err) { toast(err.message); btn.disabled = false; }
 });

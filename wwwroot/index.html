@@ -29,7 +29,7 @@
       <button type="button" id="login-passkey-btn" class="button primary wide hidden" style="margin-bottom:10px">👆 使用指纹 / 面容 / 手机 Passkey 确认</button>
       <form id="login-mfa-form" class="hidden">
         <label>手机验证器 6 位动态码（或应急恢复码）
-          <input id="login-mfa-code" type="text" autocomplete="one-time-code" inputmode="numeric" maxlength="16" placeholder="123456 或 XXXX-XXXX">
+          <input id="login-mfa-code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="16" placeholder="123456 或 XXXX-XXXX">
         </label>
         <button class="button primary wide" type="submit">验证并进入后台 →</button>
       </form>

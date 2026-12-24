@@ -14,6 +14,24 @@ namespace ServerPilot;
 /// self-contained RFC 8949 CBOR reader, plus single-use login and step-up tokens.
 /// Zero external NuGet dependencies and works even when the Main Vault is sealed.
 /// </summary>
+public enum MfaVerifyStatus
+{
+    SuccessTotp,
+    SuccessRecoveryCode,
+    Replay,
+    ClockDrift,
+    InvalidFormat,
+    InvalidCode
+}
+
+public sealed record MfaVerifyResult(
+    MfaVerifyStatus Status,
+    int? DriftSeconds = null,
+    int? RemainingRecoveryCodes = null)
+{
+    public bool Succeeded => Status is MfaVerifyStatus.SuccessTotp or MfaVerifyStatus.SuccessRecoveryCode;
+}
+
 public sealed class MfaSecurityService
 {
     private const string Base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -166,9 +184,13 @@ public sealed class MfaSecurityService
         }
     }
 
-    public bool VerifyTotpOrRecoveryCode(string? input)
+    public bool VerifyTotpOrRecoveryCode(string? input) =>
+        VerifyTotpOrRecoveryCodeDetailed(input).Succeeded;
+
+    public MfaVerifyResult VerifyTotpOrRecoveryCodeDetailed(string? input)
     {
-        if (string.IsNullOrWhiteSpace(input)) return false;
+        if (string.IsNullOrWhiteSpace(input))
+            return new(MfaVerifyStatus.InvalidFormat);
         var clean = input.Trim();
 
         bool totpEnabled;
@@ -183,23 +205,30 @@ public sealed class MfaSecurityService
             recHashes = _config.RecoveryCodeHashes.ToList();
         }
 
-        // Try 6-digit TOTP first
+        // Try 6-digit TOTP first (only digits/spaces/hyphens allowed so recovery codes don't collide)
         var digitsOnly = new string(clean.Where(char.IsDigit).ToArray());
-        if (totpEnabled && !string.IsNullOrEmpty(encSecret) && digitsOnly.Length == TotpDigits)
+        var isTotpFormat = digitsOnly.Length == TotpDigits && clean.All(c => char.IsDigit(c) || char.IsWhiteSpace(c) || c == '-');
+        if (totpEnabled && !string.IsNullOrEmpty(encSecret) && isTotpFormat)
         {
             var secret = DecryptSecret(encSecret);
             try
             {
-                var matchedStep = VerifyTotpCode(secret, digitsOnly, DateTimeOffset.UtcNow, lastStep);
-                if (matchedStep is not null)
+                var utcNow = DateTimeOffset.UtcNow;
+                var check = CheckTotpCodeDetailed(secret, digitsOnly, utcNow, lastStep);
+                if (check.MatchedStep is long step)
                 {
                     lock (_gate)
                     {
-                        if (matchedStep.Value <= _lastAcceptedTotpStep) return false;
-                        _lastAcceptedTotpStep = matchedStep.Value;
+                        if (step <= _lastAcceptedTotpStep)
+                            return new(MfaVerifyStatus.Replay);
+                        _lastAcceptedTotpStep = step;
                     }
-                    return true;
+                    return new(MfaVerifyStatus.SuccessTotp);
                 }
+                if (check.IsReplay)
+                    return new(MfaVerifyStatus.Replay);
+                if (check.DriftSeconds is int drift)
+                    return new(MfaVerifyStatus.ClockDrift, DriftSeconds: drift);
             }
             finally
             {
@@ -207,28 +236,29 @@ public sealed class MfaSecurityService
             }
         }
 
-        // Fallback: single-use emergency recovery code
-        if (recHashes.Count > 0)
+        // Fallback: single-use emergency recovery code (8-char Crockford-like XXXX-XXXX, not SPVR-/SPVT- vault keys)
+        var isVaultRecoveryKey = clean.StartsWith("SPV", StringComparison.OrdinalIgnoreCase);
+        var norm = isVaultRecoveryKey ? "" : NormalizeRecoveryCode(clean);
+        if (!isTotpFormat && recHashes.Count > 0 && norm.Length == 8)
         {
-            var norm = NormalizeRecoveryCode(clean);
-            if (norm.Length == 8)
+            lock (_gate)
             {
-                lock (_gate)
+                for (var i = 0; i < _config.RecoveryCodeHashes.Count; i++)
                 {
-                    for (var i = 0; i < _config.RecoveryCodeHashes.Count; i++)
+                    if (VerifyRecoveryCodeHash(norm, _config.RecoveryCodeHashes[i]))
                     {
-                        if (VerifyRecoveryCodeHash(norm, _config.RecoveryCodeHashes[i]))
-                        {
-                            _config.RecoveryCodeHashes.RemoveAt(i);
-                            SaveConfigLocked();
-                            return true;
-                        }
+                        _config.RecoveryCodeHashes.RemoveAt(i);
+                        SaveConfigLocked();
+                        return new(MfaVerifyStatus.SuccessRecoveryCode, RemainingRecoveryCodes: _config.RecoveryCodeHashes.Count);
                     }
                 }
             }
         }
 
-        return false;
+        if (isTotpFormat || (norm.Length == 8 && !isVaultRecoveryKey))
+            return new(MfaVerifyStatus.InvalidCode);
+
+        return new(MfaVerifyStatus.InvalidFormat);
     }
 
     public void DisableTotp()
@@ -513,22 +543,48 @@ public sealed class MfaSecurityService
     private byte[] DecryptSecret(string enc) =>
         VaultKeyManager.DecryptAnyWithKey(_mfaLocalKey, enc, TotpKeyAad);
 
+    private sealed record TotpCheckResult(long? MatchedStep, bool IsReplay, int? DriftSeconds);
+
+    private static TotpCheckResult CheckTotpCodeDetailed(byte[] secret, string digitsOnly, DateTimeOffset utcNow, long lastAcceptedStep)
+    {
+        if (digitsOnly.Length != TotpDigits) return new(null, false, null);
+
+        var currentStep = utcNow.ToUnixTimeSeconds() / TotpStepSeconds;
+        var targetBytes = Encoding.ASCII.GetBytes(digitsOnly);
+        var sawReplay = false;
+        foreach (var delta in new[] { 0, -1, 1 })
+        {
+            var step = currentStep + delta;
+            var expected = ComputeTotp(secret, step);
+            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), targetBytes))
+            {
+                if (step <= lastAcceptedStep)
+                {
+                    sawReplay = true;
+                    continue;
+                }
+                return new(step, false, null);
+            }
+        }
+        if (sawReplay)
+            return new(null, true, null);
+
+        // Diagnostic only: detect clock drift within +/- 3 minutes (never accepted)
+        foreach (var delta in new[] { -2, 2, -3, 3, -4, 4, -5, 5, -6, 6 })
+        {
+            var step = currentStep + delta;
+            var expected = ComputeTotp(secret, step);
+            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), targetBytes))
+                return new(null, false, delta * TotpStepSeconds);
+        }
+        return new(null, false, null);
+    }
+
     private static long? VerifyTotpCode(byte[] secret, string? rawCode, DateTimeOffset utcNow, long lastAcceptedStep)
     {
         if (string.IsNullOrWhiteSpace(rawCode)) return null;
         var clean = new string(rawCode.Where(char.IsDigit).ToArray());
-        if (clean.Length != TotpDigits) return null;
-
-        var currentStep = utcNow.ToUnixTimeSeconds() / TotpStepSeconds;
-        foreach (var delta in new[] { 0, -1, 1 })
-        {
-            var step = currentStep + delta;
-            if (step <= lastAcceptedStep) continue;
-            var expected = ComputeTotp(secret, step);
-            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(clean)))
-                return step;
-        }
-        return null;
+        return CheckTotpCodeDetailed(secret, clean, utcNow, lastAcceptedStep).MatchedStep;
     }
 
     private static string ComputeTotp(byte[] secret, long counter)

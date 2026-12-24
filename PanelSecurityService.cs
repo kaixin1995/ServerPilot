@@ -15,6 +15,8 @@ public sealed class PanelSecurityService
 
     private sealed class IpState
     {
+        public string Ip = "";
+        public string Scope = "web";
         public readonly List<DateTimeOffset> Failures = [];
         public DateTimeOffset? LockedUntil;
         public int LockStrikes;
@@ -37,25 +39,55 @@ public sealed class PanelSecurityService
     public static readonly TimeSpan EscalatedLockDuration = TimeSpan.FromMinutes(60);
 
     private static string NormIp(string? ip) => string.IsNullOrWhiteSpace(ip) ? "unknown" : ip.Trim();
-
-    public LockCheckResult CheckLocked(string? ip)
+    private static string NormScope(string? scope)
     {
-        var key = NormIp(ip);
+        var s = (scope ?? "").Trim().ToLowerInvariant();
+        return s switch
+        {
+            "mcp" => "mcp",
+            "staging-dl" => "staging-dl",
+            _ => "web"
+        };
+    }
+    private static string ScopeFromSource(string? source)
+    {
+        var s = (source ?? "").Trim().ToLowerInvariant();
+        if (s.StartsWith("mcp")) return "mcp";
+        if (s.StartsWith("staging")) return "staging-dl";
+        return "web";
+    }
+    private static string StateKey(string ip, string scope) => $"{NormScope(scope)}|{NormIp(ip)}";
+    private static string ScopeDisplayLabel(string scope) => NormScope(scope) switch
+    {
+        "mcp" => "MCP 接口",
+        "staging-dl" => "暂存下载接口",
+        _ => "Web 面板"
+    };
+
+    public LockCheckResult CheckLocked(string? ip, string scope = "web")
+    {
+        var normIp = NormIp(ip);
+        var normScope = NormScope(scope);
+        var key = StateKey(normIp, normScope);
         var now = DateTimeOffset.UtcNow;
         lock (_gate)
         {
             if (_states.TryGetValue(key, out var st) && st.LockedUntil is DateTimeOffset until && until > now)
             {
                 var remain = Math.Max(1, (int)Math.Ceiling((until - now).TotalSeconds));
-                return new(true, remain, $"来源 IP ({key}) 因连续鉴权失败已被临时封禁，请在 {Math.Ceiling(remain / 60.0)} 分钟后重试。", st.Failures.Count);
+                var mins = Math.Ceiling(remain / 60.0);
+                var label = ScopeDisplayLabel(normScope);
+                return new(true, remain, $"来源 IP ({normIp}) 在{label}连续鉴权失败过多，已被临时封禁，请在 {mins} 分钟后重试。", st.Failures.Count);
             }
             return new(false, 0, "", 0);
         }
     }
 
-    public FailureOutcome RecordFailure(string? ip, string source, string? userAgent = null)
+    public FailureOutcome RecordFailure(string? ip, string source, string? userAgent = null, string? scope = null)
     {
-        var key = NormIp(ip);
+        var normIp = NormIp(ip);
+        var normScope = NormScope(scope ?? ScopeFromSource(source));
+        var key = StateKey(normIp, normScope);
         var now = DateTimeOffset.UtcNow;
         var cutoff = now - FailureWindow;
 
@@ -64,7 +96,7 @@ public sealed class PanelSecurityService
             _globalRecentFailures.RemoveAll(t => t < cutoff);
             _globalRecentFailures.Add(now);
 
-            var st = _states.GetOrAdd(key, _ => new IpState());
+            var st = _states.GetOrAdd(key, _ => new IpState { Ip = normIp, Scope = normScope });
             st.Failures.RemoveAll(t => t < cutoff);
             st.Failures.Add(now);
             st.LastSource = source;
@@ -96,7 +128,8 @@ public sealed class PanelSecurityService
 
     public LoginSuccessOutcome RecordWebLoginSuccess(string? ip, ServerStore store)
     {
-        var key = NormIp(ip);
+        var normIp = NormIp(ip);
+        var key = StateKey(normIp, "web");
         var now = DateTimeOffset.UtcNow;
         var cutoff = now - FailureWindow;
         int ipFails = 0;
@@ -116,14 +149,14 @@ public sealed class PanelSecurityService
             }
         }
 
-        var isNewIp = store.RecordKnownLoginIp(key);
+        var isNewIp = store.RecordKnownLoginIp(normIp);
         var hadRecentFailures = ipFails >= 2 || globalFails >= WarnThreshold;
         return new(isNewIp, hadRecentFailures, ipFails, globalFails);
     }
 
-    public void RecordAuthSuccess(string? ip)
+    public void RecordAuthSuccess(string? ip, string scope = "web")
     {
-        var key = NormIp(ip);
+        var key = StateKey(ip ?? "", scope);
         lock (_gate)
         {
             if (_states.TryGetValue(key, out var st))
@@ -135,21 +168,38 @@ public sealed class PanelSecurityService
         }
     }
 
-    public bool UnblockIp(string ip)
+    public bool UnblockIp(string ip, string? scope = null)
     {
-        var key = NormIp(ip);
+        var normIp = NormIp(ip);
+        var now = DateTimeOffset.UtcNow;
         lock (_gate)
         {
-            if (_states.TryGetValue(key, out var st))
+            if (!string.IsNullOrWhiteSpace(scope))
             {
-                var wasLocked = st.LockedUntil is DateTimeOffset u && u > DateTimeOffset.UtcNow;
+                var key = StateKey(normIp, scope);
+                if (_states.TryGetValue(key, out var st))
+                {
+                    var wasLocked = st.LockedUntil is DateTimeOffset u && u > now;
+                    st.Failures.Clear();
+                    st.LockedUntil = null;
+                    st.LockStrikes = 0;
+                    st.WarnedInCurrentBurst = false;
+                    return wasLocked;
+                }
+                return false;
+            }
+
+            var anyLocked = false;
+            foreach (var st in _states.Values)
+            {
+                if (!string.Equals(st.Ip, normIp, StringComparison.OrdinalIgnoreCase)) continue;
+                if (st.LockedUntil is DateTimeOffset u && u > now) anyLocked = true;
                 st.Failures.Clear();
                 st.LockedUntil = null;
                 st.LockStrikes = 0;
                 st.WarnedInCurrentBurst = false;
-                return wasLocked;
             }
-            return false;
+            return anyLocked;
         }
     }
 
@@ -163,13 +213,13 @@ public sealed class PanelSecurityService
         {
             _globalRecentFailures.RemoveAll(t => t < cutoff);
             recentFails = _globalRecentFailures.Count;
-            foreach (var (ip, st) in _states)
+            foreach (var st in _states.Values)
             {
                 st.Failures.RemoveAll(t => t < cutoff);
                 if (st.LockedUntil is DateTimeOffset until && until > now)
                 {
                     var remain = Math.Max(1, (int)Math.Ceiling((until - now).TotalSeconds));
-                    blocked.Add(new(ip, st.Failures.Count, st.LockStrikes, st.LastSource, st.LastUserAgent, until.ToString("O"), remain));
+                    blocked.Add(new(st.Ip, st.Failures.Count, st.LockStrikes, st.LastSource, st.LastUserAgent, until.ToString("O"), remain, st.Scope));
                 }
             }
         }

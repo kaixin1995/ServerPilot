@@ -182,7 +182,7 @@ app.Use(async (ctx, next) =>
         var security = ctx.RequestServices.GetRequiredService<PanelSecurityService>();
         var notifications = ctx.RequestServices.GetRequiredService<NotificationService>();
 
-        var locked = security.CheckLocked(ip);
+        var locked = security.CheckLocked(ip, "mcp");
         if (locked.IsLocked)
         {
             ctx.Response.StatusCode = 429;
@@ -261,7 +261,7 @@ app.Use(async (ctx, next) =>
             ctx.Response.StatusCode = 401; ctx.Response.Headers.WWWAuthenticate = "Bearer"; return;
         }
 
-        security.RecordAuthSuccess(ip);
+        security.RecordAuthSuccess(ip, "mcp");
 
         var (rpcMethod, initName, initVersion, toolName) = await TryInspectMcpEnvelopeAsync(ctx.Request, ctx.RequestAborted);
         if (string.IsNullOrEmpty(rpcMethod)) rpcMethod = ctx.Request.Method;
@@ -396,18 +396,31 @@ app.MapPost("/api/login/mfa", async Task<IResult> (MfaLoginVerifyInput input, Mf
     var version = mfa.PeekPendingLogin(input.MfaToken, ip);
     if (version is null)
         return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
-    if (!mfa.VerifyTotpOrRecoveryCode(input.Code))
+    var mfaRes = mfa.VerifyTotpOrRecoveryCodeDetailed(input.Code);
+    if (!mfaRes.Succeeded)
     {
+        if (mfaRes.Status == MfaVerifyStatus.Replay)
+        {
+            store.Audit("web", "-", "auth.mfa", "failed", $"MFA 动态码重放（同一 30 秒窗口已使用，不计入封禁）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+            return TypedResults.BadRequest(new ErrorResponse("该动态码已在当前 30 秒窗口使用过，请等待下一组 6 位动态码后再试。"));
+        }
+        var (reasonLabel, userMsg) = FormatMfaFailure(mfaRes);
         var fail = security.RecordFailure(ip, "web-mfa", ua);
-        store.Audit("web", "-", "auth.mfa", "failed", $"MFA 动态口令错误（10 分钟内第 {fail.FailCount} 次）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
+        store.Audit("web", "-", "auth.mfa", "failed", $"MFA 验证失败：{reasonLabel}（10 分钟内第 {fail.FailCount} 次）· UA: {ua}", clientIp: ip, alwaysRecordDetail: true);
         if (fail.JustLocked)
-            notifications.Fire("security", "🚨 安全告警：MFA 连续验证失败已封禁 IP", $"来源 IP：{ip}\n失败次数：{fail.FailCount}", highPriority: true);
-        return TypedResults.BadRequest(new ErrorResponse("6 位动态验证码或恢复码不正确。"));
+        {
+            store.Audit("web", "-", "auth.ip_blocked", "blocked", $"MFA 连续验证失败 {fail.FailCount} 次，已封禁 Web 登录 IP {ip} {fail.LockSeconds / 60} 分钟", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("security", "🚨 安全告警：MFA 连续验证失败已封禁 IP", $"来源 IP：{ip}\n失败次数：{fail.FailCount}\n原因：{reasonLabel}", highPriority: true);
+        }
+        return TypedResults.BadRequest(new ErrorResponse(userMsg));
     }
     version = mfa.ConsumePendingLogin(input.MfaToken, ip);
     if (version is null)
         return TypedResults.BadRequest(new ErrorResponse("MFA 登录会话已过期，请返回重新输入管理员密码。"));
-    await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, "密码 + TOTP/恢复码");
+    var mfaMethod = mfaRes.Status == MfaVerifyStatus.SuccessRecoveryCode
+        ? $"密码 + 应急恢复码（剩余 {mfaRes.RemainingRecoveryCodes} 个）"
+        : "密码 + TOTP 动态码";
+    await CompleteWebLoginAsync(ctx, store, security, notifications, version, ip, ua, mfaMethod);
     return TypedResults.Ok(new LoginResponse(true));
 }).RequireRateLimiting("login");
 
@@ -685,8 +698,12 @@ api.MapPost("/mfa/totp/disable", (MfaDisableInput input, MfaSecurityService mfa,
 {
     if (!passwords.Verify(input.AdminPassword ?? ""))
         throw new ArgumentException("管理员密码不正确。");
-    if (mfa.IsTotpEnabled && !mfa.VerifyTotpOrRecoveryCode(input.Code))
-        throw new ArgumentException("请输入有效的 6 位 TOTP 动态口令或恢复码以确认关闭。");
+    if (mfa.IsTotpEnabled)
+    {
+        var mfaRes = mfa.VerifyTotpOrRecoveryCodeDetailed(input.Code);
+        if (!mfaRes.Succeeded)
+            throw new ArgumentException(FormatMfaFailure(mfaRes).UserMessage);
+    }
     mfa.DisableTotp();
     store.Audit("web", "-", "mfa.totp_disable", "success", "已关闭 TOTP 动态口令", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
     notifications.Fire("security", "⚠️ 安全警告：已关闭 TOTP 动态口令", $"来源 IP：{ClientIp(ctx)}", highPriority: true);
@@ -716,8 +733,9 @@ api.MapDelete("/mfa/webauthn/{id}", (string id, string? stepUpToken, MfaSecurity
 
 api.MapPost("/mfa/step-up/totp", (MfaStepUpInput input, MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
 {
-    if (!mfa.VerifyTotpOrRecoveryCode(input.Code))
-        throw new UnauthorizedAccessException("6 位动态验证码或恢复码不正确。");
+    var mfaRes = mfa.VerifyTotpOrRecoveryCodeDetailed(input.Code);
+    if (!mfaRes.Succeeded)
+        throw new UnauthorizedAccessException(FormatMfaFailure(mfaRes).UserMessage);
     return TypedResults.Ok(new MfaStepUpResult(mfa.IssueStepUpToken(ClientIp(ctx)), 120));
 })).RequireRateLimiting("login");
 api.MapPost("/mfa/step-up/webauthn/options", (MfaSecurityService mfa, HttpContext ctx) => Safe(() =>
@@ -766,8 +784,9 @@ api.MapPost("/security/unblock-ip", (UnblockIpInput input, PanelSecurityService 
 {
     var target = (input.Ip ?? "").Trim();
     if (string.IsNullOrEmpty(target)) throw new ArgumentException("请指定要解封的 IP 地址。");
-    security.UnblockIp(target);
-    store.Audit("web", "-", "auth.ip_unblocked", "success", $"管理员手动解封 IP：{target}", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    var scope = string.IsNullOrWhiteSpace(input.Scope) ? null : input.Scope.Trim();
+    security.UnblockIp(target, scope);
+    store.Audit("web", "-", "auth.ip_unblocked", "success", $"管理员手动解封 IP：{target}{(scope is not null ? $"（作用域：{scope}）" : "（全部作用域）")}", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
     return TypedResults.Ok(new OkResponse(true));
 }));
 api.MapPost("/security/revoke-sessions", async (ServerStore store, NotificationService notifications, HttpContext ctx) =>
@@ -1075,7 +1094,7 @@ app.MapGet("/staging-dl/{token}/{fileName}", IResult (string token, string fileN
     var notifications = ctx.RequestServices.GetRequiredService<NotificationService>();
     var ip = ClientIp(ctx);
     var ua = ctx.Request.Headers.UserAgent.ToString();
-    var locked = security.CheckLocked(ip);
+    var locked = security.CheckLocked(ip, "staging-dl");
     if (locked.IsLocked)
     {
         ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
@@ -1112,7 +1131,7 @@ app.MapGet("/staging-dl/{token}/{fileName}", IResult (string token, string fileN
         return TypedResults.NotFound(new ErrorResponse("文件不存在或已过期清理。"));
     }
 
-    security.RecordAuthSuccess(ip);
+    security.RecordAuthSuccess(ip, "staging-dl");
     var len = stream.CanSeek ? stream.Length : 0;
     store.Audit("staging-dl", "-", "staging.link_download", "success", $"通过短时链接下载暂存文件：{ticket.FileName}（{len} B，第 {ticket.Downloads}/{ticket.MaxDownloads} 次，签发人：{ticket.IssuedBy}）", clientIp: ip, alwaysRecordDetail: true);
     return TypedResults.File(stream, "application/octet-stream", ticket.FileName, enableRangeProcessing: false);
@@ -1131,6 +1150,22 @@ app.Lifetime.ApplicationStopping.Register(() =>
     app.Services.GetRequiredService<VaultKeyManager>().Dispose();
 });
 app.Run();
+
+static (string ReasonLabel, string UserMessage) FormatMfaFailure(MfaVerifyResult res) => res.Status switch
+{
+    MfaVerifyStatus.Replay => (
+        "动态码重放（同一 30 秒窗口已使用）",
+        "该动态码已在当前 30 秒窗口使用过，请等待下一组 6 位动态码后再试。"),
+    MfaVerifyStatus.ClockDrift => (
+        $"疑似时钟偏差 {res.DriftSeconds:+#;-#;0}s",
+        $"验证码与服务器存在约 {Math.Abs(res.DriftSeconds ?? 0)} 秒时钟偏差，请确认手机已开启自动校准时间后重试。"),
+    MfaVerifyStatus.InvalidFormat => (
+        "格式无效（非 6 位数字或 8 位恢复码）",
+        "格式不正确：请输入 6 位动态验证码，或 8 位 MFA 应急恢复码（XXXX-XXXX），请勿误填保险库恢复密钥。"),
+    _ => (
+        "口令不匹配（可能选错验证器条目或恢复码已失效）",
+        "6 位动态验证码或恢复码不正确，请确认手机验证器中选的是当前 ServerPilot 条目。")
+};
 
 static async Task CompleteWebLoginAsync(HttpContext ctx, ServerStore store, PanelSecurityService security, NotificationService notifications, string version, string ip, string ua, string methodLabel)
 {

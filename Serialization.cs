@@ -268,9 +268,9 @@ public sealed record NotificationConfigInput(
     bool? NotifyOnSecurity = null,
     bool? NotifyOnResourceAlert = null);
 public sealed record NotificationTestResult(bool Sent, string Message);
-public sealed record BlockedIpView(string Ip, int FailCount, int LockStrikes, string LastSource, string UserAgent, string LockedUntil, int RemainingSeconds);
+public sealed record BlockedIpView(string Ip, int FailCount, int LockStrikes, string LastSource, string UserAgent, string LockedUntil, int RemainingSeconds, string Scope = "web");
 public sealed record PanelSecurityStatusView(List<BlockedIpView> BlockedIps, List<string> KnownLoginIps, int RecentFailures10m, int WarnThreshold, int LockThreshold, int LockMinutes);
-public sealed record UnblockIpInput(string? Ip);
+public sealed record UnblockIpInput(string? Ip, string? Scope = null);
 
 public sealed record BackupExportInput(string? Passphrase);
 public sealed record BackupImportInput(string? Passphrase, string? Payload, bool OverwriteExisting = false);
