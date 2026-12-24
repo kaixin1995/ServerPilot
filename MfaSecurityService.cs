@@ -145,9 +145,14 @@ public sealed class MfaSecurityService
 
         try
         {
-            var step = VerifyTotpCode(secret, code, DateTimeOffset.UtcNow, long.MinValue);
-            if (step is null)
+            var digitsOnly = new string((code ?? "").Where(char.IsDigit).ToArray());
+            var check = CheckTotpCodeDetailed(secret, digitsOnly, DateTimeOffset.UtcNow, long.MinValue);
+            if (check.MatchedStep is not long step)
+            {
+                if (check.DriftSeconds is int drift)
+                    throw new UnauthorizedAccessException($"检测到验证码与服务器存在约 {Math.Abs(drift)} 秒时钟偏差，请确认手机已开启自动校准时间后重试。");
                 throw new UnauthorizedAccessException("6 位动态验证码不正确，请确认手机时间准确后重试。");
+            }
 
             var recoveryCodes = new List<string>(8);
             var recoveryHashes = new List<string>(8);
@@ -169,7 +174,7 @@ public sealed class MfaSecurityService
                     RecoveryCodeHashes = recoveryHashes
                 };
                 SaveConfigLocked();
-                _lastAcceptedTotpStep = step.Value;
+                _lastAcceptedTotpStep = step;
                 if (_pendingTotpSecret is not null)
                 {
                     CryptographicOperations.ZeroMemory(_pendingTotpSecret);
@@ -578,13 +583,6 @@ public sealed class MfaSecurityService
                 return new(null, false, delta * TotpStepSeconds);
         }
         return new(null, false, null);
-    }
-
-    private static long? VerifyTotpCode(byte[] secret, string? rawCode, DateTimeOffset utcNow, long lastAcceptedStep)
-    {
-        if (string.IsNullOrWhiteSpace(rawCode)) return null;
-        var clean = new string(rawCode.Where(char.IsDigit).ToArray());
-        return CheckTotpCodeDetailed(secret, clean, utcNow, lastAcceptedStep).MatchedStep;
     }
 
     private static string ComputeTotp(byte[] secret, long counter)

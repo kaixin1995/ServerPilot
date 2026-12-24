@@ -410,7 +410,14 @@ app.MapPost("/api/login/mfa", async Task<IResult> (MfaLoginVerifyInput input, Mf
         if (fail.JustLocked)
         {
             store.Audit("web", "-", "auth.ip_blocked", "blocked", $"MFA 连续验证失败 {fail.FailCount} 次，已封禁 Web 登录 IP {ip} {fail.LockSeconds / 60} 分钟", clientIp: ip, alwaysRecordDetail: true);
-            notifications.Fire("security", "🚨 安全告警：MFA 连续验证失败已封禁 IP", $"来源 IP：{ip}\n失败次数：{fail.FailCount}\n原因：{reasonLabel}", highPriority: true);
+            notifications.Fire("security", "🚨 安全告警：MFA 连续验证失败已封禁 IP", $"来源 IP：{ip}\n失败次数：{fail.FailCount}\n封禁时长：{fail.LockSeconds / 60} 分钟{(fail.Escalated ? "（重复触发已升级封禁）" : "")}\n原因：{reasonLabel}", highPriority: true);
+            ctx.Response.Headers["Retry-After"] = fail.LockSeconds.ToString();
+            return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse($"连续验证失败过多，来源 IP ({ip}) 在Web 面板已被临时封禁 {fail.LockSeconds / 60} 分钟。"), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+        }
+        if (fail.JustWarned)
+        {
+            store.Audit("web", "-", "auth.brute_warn", "blocked", $"MFA 连续验证失败 {fail.FailCount} 次（接近封禁阈值 · {reasonLabel}）", clientIp: ip, alwaysRecordDetail: true);
+            notifications.Fire("security", "⚠️ 安全告警：MFA 连续验证失败", $"来源 IP：{ip}\n失败次数：10 分钟内 {fail.FailCount} 次（达 {PanelSecurityService.LockThreshold} 次将自动封禁 IP）\n原因：{reasonLabel}", highPriority: true);
         }
         return TypedResults.BadRequest(new ErrorResponse(userMsg));
     }
