@@ -2216,7 +2216,7 @@
   </div>
 </dialog>
 
-<dialog id="failed-services-dialog" style="width:min(780px,calc(100vw - 28px))">
+<dialog id="failed-services-dialog" style="width:min(860px,calc(100vw - 28px))">
   <div class="dialog-header">
     <div>
       <span class="badge danger">SYSTEMD 服务检查</span>
@@ -2236,9 +2236,9 @@
     </div>
   </div>
   <p id="svc-dlg-summary" class="footnote" style="margin-bottom:8px"></p>
-  <div class="table-wrap" style="max-height:260px;overflow-y:auto;border:1px solid var(--line);border-radius:10px">
+  <div class="table-wrap" style="max-height:280px;overflow-y:auto;border:1px solid var(--line);border-radius:10px">
     <table>
-      <thead><tr><th>单元名称</th><th>状态</th><th>说明</th><th style="width:92px"></th></tr></thead>
+      <thead><tr><th style="min-width:210px">单元名称</th><th style="width:175px;white-space:nowrap">状态</th><th>说明</th><th style="width:92px;white-space:nowrap;text-align:right">操作</th></tr></thead>
       <tbody id="svc-dlg-rows"></tbody>
     </table>
   </div>
@@ -2599,7 +2599,7 @@
   <p id="mfa-stepup-error" class="error"></p>
 </dialog>
 
-<dialog id="batch-unique-key-dialog" style="width:min(580px,calc(100vw - 28px))">
+<dialog id="batch-unique-key-dialog" style="width:min(620px,calc(100vw - 28px))">
   <form id="batch-unique-key-form">
     <div class="dialog-header">
       <div>
@@ -2608,19 +2608,22 @@
       </div>
       <button type="button" class="close" data-close="batch-unique-key-dialog"></button>
     </div>
-    <div class="field-title" style="margin-top:0">选择要转换的共享密钥主机</div>
-    <div id="batch-uk-server-list" style="max-height:180px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:12px"></div>
-    <label class="check-line"><input id="batch-uk-auto-pass" type="checkbox" checked> 自动生成 24 位强保护口令加密每台私钥（推荐）</label>
-    <label>可选：仅允许来源 IP / CIDR（写入 <code>from="..."</code>，不确定请留空防失联）
-      <input id="batch-uk-restrict-from" type="text" placeholder="留空不限制来源 IP（如 192.168.3.115）">
-    </label>
-    <label class="check-line"><input id="batch-uk-disable-fwd" type="checkbox" checked> 禁用端口转发 / X11 / Agent 转发</label>
-    <label class="check-line"><input id="batch-uk-remove-old" type="checkbox"> 实测新钥匙通过后，同时移除旧共享公钥（默认关闭更稳妥）</label>
-    <div id="batch-uk-results" class="hidden" style="margin-top:10px;max-height:180px;overflow:auto"></div>
+    <div id="batch-uk-config-box">
+      <div class="field-title" style="margin-top:0">选择要转换的共享密钥主机</div>
+      <div id="batch-uk-server-list" style="max-height:190px;overflow-y:auto;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:12px;background:var(--bg-soft,#f8fafc)"></div>
+      <label class="check-line"><input id="batch-uk-auto-pass" type="checkbox" checked> 自动生成 24 位强保护口令加密每台私钥（推荐）</label>
+      <label>可选：仅允许来源 IP / CIDR（写入 <code>from="..."</code>，不确定请留空防失联）
+        <input id="batch-uk-restrict-from" type="text" placeholder="留空不限制来源 IP（如 192.168.3.115）">
+      </label>
+      <label class="check-line"><input id="batch-uk-disable-fwd" type="checkbox" checked> 禁用端口转发 / X11 / Agent 转发</label>
+      <label class="check-line"><input id="batch-uk-remove-old" type="checkbox"> 实测新钥匙通过后，同时移除旧共享公钥（默认关闭更稳妥）</label>
+    </div>
+    <div id="batch-uk-progress" class="hidden" style="padding:12px 14px;border-radius:10px;border:1px solid rgba(37,99,235,.25);background:rgba(37,99,235,.06);color:var(--accent);font-size:13px;font-weight:500;margin-top:10px"></div>
+    <div id="batch-uk-results" class="hidden" style="margin-top:10px;max-height:340px;overflow-y:auto"></div>
     <p id="batch-uk-error" class="error"></p>
     <div class="dialog-footer">
-      <button type="button" class="button secondary" data-close="batch-unique-key-dialog">关闭</button>
-      <button type="submit" class="button primary">🔑 开始批量安全转换</button>
+      <button type="button" id="batch-uk-close-btn" class="button secondary" data-close="batch-unique-key-dialog">关闭</button>
+      <button type="submit" id="batch-uk-submit-btn" class="button primary">🔑 开始批量安全转换</button>
     </div>
   </form>
 </dialog>

@@ -4734,21 +4734,42 @@ $('#zt-batch-unique-btn')?.addEventListener('click', () => {
   const listEl = $('#batch-uk-server-list');
   if (listEl) {
     listEl.innerHTML = sharedServers.length
-      ? sharedServers.map(s => `<label class="check-line" style="margin:4px 0"><input type="checkbox" class="batch-uk-chk" value="${escapeHtml(s.id)}" checked> <strong>${escapeHtml(s.name)}</strong> <span class="footnote mono">(${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</span></label>`).join('')
-      : '<p class="footnote">当前没有在线的共享密钥主机可转换。</p>';
+      ? sharedServers.map(s => `<label class="check-line" style="margin:0;padding:5px 2px;align-items:center;gap:8px"><input type="checkbox" class="batch-uk-chk" value="${escapeHtml(s.id)}" checked> <span style="font-weight:600">${escapeHtml(s.name)}</span> <span class="footnote mono" style="margin:0">(${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</span></label>`).join('')
+      : '<p class="footnote" style="margin:0">当前没有在线的共享密钥主机可转换。</p>';
   }
+  $('#batch-uk-config-box')?.classList.remove('hidden');
+  if ($('#batch-uk-progress')) { $('#batch-uk-progress').textContent = ''; $('#batch-uk-progress').classList.add('hidden'); }
   if ($('#batch-uk-results')) { $('#batch-uk-results').innerHTML = ''; $('#batch-uk-results').classList.add('hidden'); }
   if ($('#batch-uk-error')) $('#batch-uk-error').textContent = '';
+  const submitBtn = $('#batch-uk-submit-btn');
+  if (submitBtn) {
+    submitBtn.classList.toggle('hidden', sharedServers.length === 0);
+    submitBtn.disabled = false;
+    submitBtn.textContent = '🔑 开始批量安全转换';
+  }
+  if ($('#batch-uk-close-btn')) {
+    $('#batch-uk-close-btn').className = 'button secondary';
+    $('#batch-uk-close-btn').textContent = '关闭';
+  }
   $('#batch-unique-key-dialog')?.showModal();
 });
 
 $('#batch-unique-key-form')?.addEventListener('submit', async e => {
   e.preventDefault();
-  const b = e.submitter;
+  const submitBtn = $('#batch-uk-submit-btn') || e.submitter;
+  const progEl = $('#batch-uk-progress');
+  const out = $('#batch-uk-results');
   const ids = [...document.querySelectorAll('.batch-uk-chk:checked')].map(el => el.value);
   if (!ids.length) { $('#batch-uk-error').textContent = '请至少选择 1 台主机。'; return; }
-  if (b) b.disabled = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '⏳ 正在逐台转换并实测…';
+  }
   $('#batch-uk-error').textContent = '';
+  if (progEl) {
+    progEl.textContent = `⏳ 正在为 ${ids.length} 台主机逐台生成专属 Ed25519 密钥并实测 SSH 登录（约需 ${ids.length * 2}–${ids.length * 4} 秒），请稍候…`;
+    progEl.classList.remove('hidden');
+  }
   try {
     const stepUpToken = await requestStepUpTokenIfNeeded(`批量将 ${ids.length} 台主机转为一机一密`);
     const res = await api('/api/servers/batch-rotate-unique-key', {
@@ -4762,23 +4783,37 @@ $('#batch-unique-key-form')?.addEventListener('submit', async e => {
         stepUpToken
       }
     });
-    const out = $('#batch-uk-results');
+    if (progEl) progEl.classList.add('hidden');
+    $('#batch-uk-config-box')?.classList.add('hidden');
+    const allOk = res.failed === 0 && res.succeeded > 0;
+    const summaryBanner = `<div style="padding:10px 12px;border-radius:10px;margin-bottom:10px;font-size:13.5px;font-weight:600;border:1px solid ${allOk ? 'rgba(22,163,74,.3)' : 'rgba(217,119,6,.35)'};background:${allOk ? 'rgba(22,163,74,.08)' : 'rgba(217,119,6,.08)'};color:${allOk ? '#15803d' : '#b45309'}">${allOk ? `🎉 全部 ${res.succeeded} 台主机已成功转为「一机一密」并实测 SSH 登录通过！` : `批量转换完成：成功 ${res.succeeded} 台，失败 ${res.failed} 台（失败主机已自动回滚，未失联）`}</div>`;
     if (out) {
       out.classList.remove('hidden');
-      out.innerHTML = (res.results || []).map(r => `
-        <div style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;background:var(--bg-soft,#f8fafc)">
+      out.innerHTML = summaryBanner + (res.results || []).map(r => `
+        <div style="padding:9px 12px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;background:var(--bg-soft,#f8fafc)">
           <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
             <strong>${escapeHtml(r.serverName)}</strong>
-            <span class="badge ${r.success ? 'ok' : 'danger'}">${r.success ? '✅ 实测已切换' : '❌ 已回滚/失败'}</span>
+            <span class="badge ${r.success ? 'ok' : 'danger'}" style="white-space:nowrap">${r.success ? '✅ 实测已切换' : '❌ 已回滚/失败'}</span>
           </div>
-          <div class="footnote" style="margin:3px 0 0">${escapeHtml(r.message)}</div>
+          <div class="footnote" style="margin:4px 0 0;line-height:1.5">${escapeHtml(r.message)}</div>
         </div>`).join('');
+    }
+    if (submitBtn) submitBtn.classList.add('hidden');
+    if ($('#batch-uk-close-btn')) {
+      $('#batch-uk-close-btn').className = 'button primary';
+      $('#batch-uk-close-btn').textContent = '完成并关闭';
     }
     toast(`批量转换完成：成功 ${res.succeeded} 台${res.failed ? `，失败 ${res.failed} 台` : ''}`);
     await Promise.all([loadZeroTrustStatus(), loadServers(), loadSharedKeys()]);
   } catch (err) {
+    if (progEl) progEl.classList.add('hidden');
     $('#batch-uk-error').textContent = err.message;
-  } finally { if (b) b.disabled = false; }
+  } finally {
+    if (submitBtn && !submitBtn.classList.contains('hidden')) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '🔑 开始批量安全转换';
+    }
+  }
 });
 
 $('#test-notify-btn').onclick = async e => {
@@ -4875,10 +4910,10 @@ async function loadFailedServicesList() {
       const isBad = (u.active || '').toLowerCase() === 'failed' || (u.sub || '').toLowerCase() === 'failed';
       const cls = isBad ? 'danger' : ((u.active || '').toLowerCase() === 'active' ? 'ok' : '');
       return `<tr>
-        <td class="mono" style="font-size:12px;font-weight:600">${escapeHtml(u.unit)}</td>
-        <td><span class="badge ${cls}">${escapeHtml(u.active)} / ${escapeHtml(u.sub)}</span> <span class="footnote" style="margin:0">${escapeHtml(u.load)}</span></td>
-        <td style="font-size:12.5px;color:var(--ink-secondary)">${escapeHtml(u.description || '—')}</td>
-        <td style="text-align:right"><button type="button" class="link-button" data-svc-log="${escapeHtml(u.unit)}">查看日志</button></td>
+        <td class="mono" style="font-size:12px;font-weight:600;word-break:break-all">${escapeHtml(u.unit)}</td>
+        <td style="white-space:nowrap"><span class="badge ${cls}">${escapeHtml(u.active)} / ${escapeHtml(u.sub)}</span> <span class="footnote" style="margin:0 0 0 4px">${escapeHtml(u.load)}</span></td>
+        <td style="font-size:12.5px;color:var(--ink-secondary);line-height:1.45">${escapeHtml(u.description || '—')}</td>
+        <td style="text-align:right;white-space:nowrap"><button type="button" class="link-button" style="white-space:nowrap" data-svc-log="${escapeHtml(u.unit)}">查看日志</button></td>
       </tr>`;
     }).join('');
   } catch (err) {

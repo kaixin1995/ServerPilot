@@ -2695,9 +2695,9 @@ public sealed class SshOperations : IDisposable
         }
         var sb = new StringBuilder("export LC_ALL=C; if ! command -v systemctl >/dev/null 2>&1; then echo '__NO_SYSTEMD__'; exit 0; fi; ");
         if (failedOnly && cleanUnit is null)
-            sb.Append("systemctl list-units --all --no-pager --no-legend --state=failed");
+            sb.Append("systemctl list-units --plain --all --no-pager --no-legend --state=failed");
         else
-            sb.Append("systemctl list-units --type=service --all --no-pager --no-legend");
+            sb.Append("systemctl list-units --plain --type=service --all --no-pager --no-legend");
         if (cleanUnit is not null) sb.Append(" -- ").Append(ShellQuote(cleanUnit.EndsWith(".service", StringComparison.OrdinalIgnoreCase) ? cleanUnit : cleanUnit + ".service"));
         var res = await Logged(id, actor, "service.status", s => ExecuteCoreAsync(s, sb.ToString(), 20, ct), cleanUnit ?? (failedOnly ? "failed" : "all"));
         if (res.Stdout.Contains("__NO_SYSTEMD__", StringComparison.Ordinal))
@@ -2706,7 +2706,9 @@ public sealed class SshOperations : IDisposable
         foreach (var rawLine in res.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var line = rawLine.Trim();
-            if (line.StartsWith("●", StringComparison.Ordinal)) line = line[1..].TrimStart();
+            // Strip leading status glyph (● / * / × / • / ○) emitted by older systemd or LC_ALL=C
+            while (line.Length > 0 && line[0] is '●' or '*' or '×' or '•' or '○' or '!')
+                line = line[1..].TrimStart();
             var parts = Regex.Split(line, @"\s+", RegexOptions.None, TimeSpan.FromSeconds(1));
             if (parts.Length < 4) continue;
             var desc = parts.Length > 4 ? string.Join(' ', parts.Skip(4)) : "";
