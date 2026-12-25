@@ -439,7 +439,7 @@ function syncLoginOidcButton() {
   wrap.classList.toggle('hidden', !show);
   if (show) {
     const label = currentSessionMeta.externalAuthName || 'ZeroGate 零信任中心';
-    btn.textContent = `🛡️ 使用 ${label} 登录`;
+    btn.textContent = `使用 ${label} 登录`;
   }
 }
 
@@ -467,7 +467,7 @@ function showAuthPanel(isSetup) {
   $('#auth-title').textContent = isSetup ? '设置管理员密码' : '登录管理控制台';
   $('#auth-desc').textContent = isSetup
     ? '此密码用于登录网页后台（后续可在 MCP 接入页签发独立 AI 令牌），需 8–1024 个非空白 ASCII 字符。'
-    : '使用管理员账号访问服务器、终端和安全设置。';
+    : '请输入管理员密码。';
   syncLoginOidcButton();
 }
 const showLogin = () => showAuthPanel(false);
@@ -1130,33 +1130,24 @@ function renderServers() {
     const isCanary = !!s.isCanary;
     const snap = (isDisabled || isTierLocked) ? null : snapshots.get(s.id);
     const isCollecting = !isDisabled && !isTierLocked && !isCanary && collectingSnapshots.has(s.id);
-    const dotCls = isDisabled ? 'disabled' : (snap ? (snap.online ? 'online' : 'offline') : '');
     const jumpName = s.jumpServerId ? byId.get(s.jumpServerId) : null;
     const sharedKeyName = s.sharedKeyId ? keyById.get(s.sharedKeyId) : null;
-    const latCls = snap?.latencyMs >= 180 ? 'warn' : (snap?.latencyMs <= 50 ? 'ok' : 'blue');
-    const latencyBadge = isDisabled
-      ? '<span class="badge">已禁用</span>'
-      : (isTierLocked
-        ? '<span class="badge warn">🔒 已锁定</span>'
-        : (isCollecting && !snap?.online
-          ? '<span class="badge blue">采集中…</span>'
-          : (snap?.online
-            ? `<span class="badge ${latCls}" title="网络延迟 (TCP RTT)">${snap.latencyMs}ms</span>`
-            : (snap && !snap.online ? `<span class="badge danger" title="${escapeHtml(snap.error || '')}">离线</span>` : ''))));
+    const state = isDisabled ? 'disabled' : isTierLocked ? 'locked' : snap && !snap.online ? 'offline'
+      : isServerAlert(s, snap) ? 'alert' : snap?.online ? 'online' : 'pending';
+    const label = { disabled: '已停用', locked: '已锁定', offline: '离线', alert: '预警', online: '在线', pending: '未采集' }[state];
+    const stateLabel = isCollecting && !snap?.online ? '采集中' : label;
+    const osLine = snap?.online ? snap.osName : '';
+    const uptime = snap?.online ? (snap.uptime || '').replace(/^up\s+/i, '') : '';
 
-    const osLine = snap?.online
-      ? [snap.osName, snap.uptime ? `运行 ${snap.uptime}` : ''].filter(Boolean).join(' · ')
-      : (s.notes || (isDisabled ? '已禁用停用（暂不扫描）' : (isTierLocked ? '安全域已锁定，请先临时解锁后查看与操作' : 'SSH 主机')));
-
-    // Clean low-noise asset metadata line (separated from alert/tag badges)
     const metaParts = [];
     const authLabel = s.authType === 'sshCert'
-      ? '🎫 SSH CA 短期证书'
-      : (sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '一机一密/独立私钥'));
+      ? 'SSH CA 证书'
+      : (sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '独立私钥'));
     metaParts.push(authLabel);
-    if (s.securityTier === 'production') metaParts.push(s.tierLocked ? '生产域 🔒已锁定' : '生产域 🔓已解锁');
-    if (s.securityTier === 'core') metaParts.push(s.tierLocked ? '核心域 🔒禁MCP' : '核心域 🔓禁MCP');
-    if (s.isCanary) metaParts.push('🪤 诱饵');
+    if (s.securityTier === 'production') metaParts.push('生产域');
+    if (s.securityTier === 'core') metaParts.push('核心域 · 禁止 MCP');
+    if (s.isCanary) metaParts.push('诱饵主机');
+    if (jumpName) metaParts.push('跳板：' + jumpName);
     if (s.provider || s.region) metaParts.push([s.provider, s.region].filter(Boolean).join(' · '));
     const cycle = fmtBillingCycle(s.billingCycle);
     if (s.renewalPrice || cycle) metaParts.push([s.renewalPrice, cycle].filter(Boolean).join('/'));
@@ -1167,21 +1158,20 @@ function renderServers() {
     // Semantic badges: expiry alerts, service failures, and custom tags only
     const exp = getExpiryInfo(s.expiresAt);
     const expBadge = exp ? `<span class="badge ${exp.cls}" title="到期日: ${escapeHtml(s.expiresAt)}">${escapeHtml(exp.text)}</span>` : '';
-    const tagsHtml = (s.tags || '').split(',').filter(Boolean).map(t => `<span class="badge">${escapeHtml(t.trim())}</span>`).join('');
+    const tagsHtml = (s.tags || '').split(',').filter(Boolean).map(t => `<span class="probe-tag">${escapeHtml(t.trim())}</span>`).join('');
     const failMeta = snap?.online && snap.failedServices > 0
       ? `<button type="button" class="badge danger" data-action="failed-services" data-id="${s.id}" title="点击查看异常服务列表与日志">异常服务 ${snap.failedServices} ▾</button>`
       : '';
     const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
-    const cardCls = isDisabled ? ' disabled' : (snap && !snap.online ? ' offline' : '');
     const rightAction = (isDisabled || isTierLocked || isCanary)
       ? ''
-      : `<button type="button" class="link-button secondary-action" style="padding:2px 6px;font-size:11px" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>`;
+      : `<button type="button" class="link-button probe-refresh" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>`;
     const footActions = isDisabled
       ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>
          <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（测试 / 启用 / 删除）">···</button>`
       : (isTierLocked
-        ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">🔓 解锁</button>
+        ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">解锁</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（解锁 / 禁用 / 删除）">···</button>`
         : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
@@ -1189,27 +1179,34 @@ function renderServers() {
            ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`);
 
-    return `<article class="probe-card${cardCls}">
+    return `<article class="probe-card" data-host-state="${state}">
       <div class="probe-head">
-        <div class="probe-head-left">
-          <div class="server-icon">${lineIcon('server')}<span class="status-dot ${dotCls}"></span></div>
-          <div class="probe-head-title">
-            <div class="server-name">${escapeHtml(s.name)}${jumpName ? `<span class="badge blue">跳板: ${escapeHtml(jumpName)}</span>` : ''}</div>
-            <div class="probe-host mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
-            <div class="server-sub">${escapeHtml(osLine)}</div>
-          </div>
+        <div class="probe-head-title">
+          <h3 class="server-name">${escapeHtml(s.name)}</h3>
+          <div class="probe-host mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
         </div>
         <div class="probe-head-right">
-          ${latencyBadge}
+          <span class="probe-status">${stateLabel}</span>
+          ${snap?.online && snap.latencyMs != null ? '<span class="probe-latency" title="网络延迟">' + snap.latencyMs + ' ms</span>' : ''}
           ${rightAction}
         </div>
       </div>
-      <div class="probe-asset-line">${assetLineHtml}</div>
-      ${(expBadge || failMeta || tagsHtml) ? `<div class="probe-badges">${expBadge}${failMeta}${tagsHtml}</div>` : ''}
-      <div class="probe-metrics">${renderResBars(snap, s.id, isDisabled)}</div>
+      <div class="probe-details">
+        ${osLine ? '<div class="probe-os">' + escapeHtml(osLine) + '</div>' : ''}
+        ${uptime ? '<div class="probe-uptime">运行 ' + escapeHtml(uptime) + '</div>' : ''}
+        <div class="probe-asset-line">${assetLineHtml}</div>
+        ${(expBadge || failMeta || tagsHtml) ? '<div class="probe-badges">' + expBadge + failMeta + tagsHtml + '</div>' : ''}
+      </div>
+      <div class="probe-metrics">${snap?.online ? renderResBars(snap, s.id) : `<span class="probe-unavailable${state === 'offline' ? ' probe-error' : ''}">${escapeHtml(
+        state === 'locked' ? '解锁安全域后可采集'
+          : isDisabled ? '不采集状态，不对 MCP 开放'
+          : isCollecting ? '正在读取主机资源…'
+          : state === 'offline' ? (snap?.error || '无法连接主机')
+          : '刷新后查看主机资源'
+      )}</span>`}</div>
       ${renderNetStrip(s, snap)}
       <div class="probe-foot">
-        <div class="probe-meta-line">${dockerMeta}${!dockerMeta && s.notes ? `<span>${escapeHtml(s.notes)}</span>` : ''}</div>
+        <div class="probe-meta-line">${dockerMeta}${s.notes ? '<span>' + escapeHtml(s.notes) + '</span>' : ''}</div>
         <div class="row-actions">${footActions}</div>
       </div>
     </article>`;
@@ -1244,7 +1241,7 @@ function renderServers() {
          <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
          <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
       : (isTierLocked
-        ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">🔓 解锁</button>
+        ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">解锁</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
         : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
