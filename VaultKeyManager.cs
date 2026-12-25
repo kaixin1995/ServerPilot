@@ -20,6 +20,7 @@ public sealed class VaultKeyManager : IDisposable
     private static readonly byte[] RecoverySlotAad = Encoding.UTF8.GetBytes("ServerPilot-vault-slot-recovery-v1");
     private static readonly byte[] KeyCheckContext = Encoding.UTF8.GetBytes("ServerPilot-key-check-v1");
     private static readonly byte[] AutoBackupContext = Encoding.UTF8.GetBytes("ServerPilot-key-autobackup-v1");
+    private static readonly byte[] LegacyEnvBackupAad = Encoding.UTF8.GetBytes("ServerPilot-legacy-env-backup-v1");
 
     private readonly AppOptions _options;
     private readonly object _lock = new();
@@ -118,6 +119,167 @@ public sealed class VaultKeyManager : IDisposable
 
     public bool EnvKeyStillPresent =>
         !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SERVERPILOT_ENCRYPTION_KEY"));
+
+    public LegacyEnvCleanupResult BackupAndCleanupLegacyEnvKey(string? backupPassphrase = null)
+    {
+        byte[]? backupKey = null;
+        string keyId;
+        lock (_lock)
+        {
+            if (_sealedMeta is null)
+                throw new InvalidOperationException("请先启用保险库密封或 ZeroGate 远程 KMS 托管，再清理旧环境变量密钥。");
+            if (_dek is null)
+                throw new VaultSealedException("请先解封保险库，再执行旧环境变量加密备份与清理。");
+            keyId = _keyId;
+            if (string.IsNullOrWhiteSpace(backupPassphrase))
+                backupKey = HMACSHA256.HashData(_dek, AutoBackupContext);
+        }
+
+        try
+        {
+            var candidateDirs = new List<string>();
+            void AddDir(string? d)
+            {
+                if (string.IsNullOrWhiteSpace(d)) return;
+                try
+                {
+                    var full = Path.GetFullPath(d);
+                    if (Directory.Exists(full) && !candidateDirs.Contains(full, StringComparer.OrdinalIgnoreCase))
+                        candidateDirs.Add(full);
+                }
+                catch { }
+            }
+            AddDir(AppContext.BaseDirectory);
+            AddDir(Directory.GetCurrentDirectory());
+            AddDir(Path.GetDirectoryName(Path.GetFullPath(_options.DataDirectory)));
+
+            var envFileNames = new[] { "runtime.env", ".env", "serverpilot.env" };
+            var matchedFiles = new List<(string Path, string NewContent, List<string> RemovedLines)>();
+            var removedLinesAll = new List<string>();
+
+            foreach (var dir in candidateDirs)
+            {
+                foreach (var name in envFileNames)
+                {
+                    var fullPath = Path.Combine(dir, name);
+                    if (!File.Exists(fullPath)) continue;
+                    string raw;
+                    try { raw = File.ReadAllText(fullPath, Encoding.UTF8); }
+                    catch { continue; }
+
+                    var newline = raw.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+                    var hasTrailingNewline = raw.EndsWith('\n');
+                    var lines = raw.Replace("\r\n", "\n").Split('\n');
+                    if (hasTrailingNewline && lines.Length > 0 && lines[^1].Length == 0)
+                        lines = lines[..^1];
+
+                    var kept = new List<string>(lines.Length);
+                    var removed = new List<string>();
+                    foreach (var line in lines)
+                    {
+                        if (IsLegacyEncryptionKeyEnvLine(line))
+                            removed.Add(line);
+                        else
+                            kept.Add(line);
+                    }
+                    if (removed.Count == 0) continue;
+
+                    var newContent = string.Join(newline, kept) + (kept.Count > 0 && hasTrailingNewline ? newline : "");
+                    matchedFiles.Add((fullPath, newContent, removed));
+                    removedLinesAll.AddRange(removed);
+                }
+            }
+
+            var procEnvKey = Environment.GetEnvironmentVariable("SERVERPILOT_ENCRYPTION_KEY");
+            if (matchedFiles.Count == 0 && string.IsNullOrWhiteSpace(procEnvKey))
+            {
+                return new LegacyEnvCleanupResult(false, 0, [], null, "未检测到旧环境变量 SERVERPILOT_ENCRYPTION_KEY 残留。");
+            }
+
+            // 1. Encrypted backup BEFORE modifying any file
+            var now = DateTimeOffset.UtcNow;
+            var backupDir = Path.Combine(_options.DataDirectory, "backups");
+            Directory.CreateDirectory(backupDir);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(backupDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var payload = new LegacyEnvBackupPayload(
+                now.ToString("O"),
+                keyId,
+                string.IsNullOrWhiteSpace(procEnvKey) ? null : procEnvKey,
+                matchedFiles.Select(m => m.Path).ToList(),
+                removedLinesAll);
+            var plainBytes = JsonSerializer.SerializeToUtf8Bytes(payload, StorageJsonContext.Default.LegacyEnvBackupPayload);
+            LegacyEnvBackupEnvelope envelope;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(backupPassphrase))
+                {
+                    var salt = RandomNumberGenerator.GetBytes(SaltBytes);
+                    var derived = Rfc2898DeriveBytes.Pbkdf2(backupPassphrase, salt, Pbkdf2Iterations, HashAlgorithmName.SHA256, KeyBytes);
+                    try
+                    {
+                        var cipher = EncryptV2WithKey(derived, plainBytes, LegacyEnvBackupAad);
+                        envelope = new LegacyEnvBackupEnvelope(1, now.ToString("O"), "pbkdf2-aes256gcm", "AES-256-GCM", "PBKDF2-SHA256", Pbkdf2Iterations, Convert.ToBase64String(salt), cipher);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(derived); }
+                }
+                else
+                {
+                    var cipher = EncryptV2WithKey(backupKey!, plainBytes, LegacyEnvBackupAad);
+                    envelope = new LegacyEnvBackupEnvelope(1, now.ToString("O"), "vault-dek-aes256gcm", "AES-256-GCM", "HKDF/HMAC-DEK", 0, null, cipher);
+                }
+            }
+            finally { CryptographicOperations.ZeroMemory(plainBytes); }
+
+            var backupName = $"legacy-env-key-{now:yyyyMMdd-HHmmss}.enc.json";
+            var backupPath = Path.Combine(backupDir, backupName);
+            WriteTextAtomic(backupPath, JsonSerializer.Serialize(envelope, StorageJsonContext.Default.LegacyEnvBackupEnvelope));
+
+            // 2. Atomically strip SERVERPILOT_ENCRYPTION_KEY from each matched env file
+            var cleanedPaths = new List<string>();
+            foreach (var (path, newContent, _) in matchedFiles)
+            {
+                WriteTextAtomic(path, newContent);
+                cleanedPaths.Add(path);
+            }
+
+            if (cleanedPaths.Count > 0)
+            {
+                Environment.SetEnvironmentVariable("SERVERPILOT_ENCRYPTION_KEY", null);
+                var names = string.Join("、", cleanedPaths.Select(Path.GetFileName));
+                return new LegacyEnvCleanupResult(
+                    true,
+                    cleanedPaths.Count,
+                    cleanedPaths,
+                    $"backups/{backupName}",
+                    $"已将旧环境变量加密备份至 data/backups/{backupName}，并自动清理了 {names} 与当前进程残留。");
+            }
+
+            return new LegacyEnvCleanupResult(
+                false,
+                0,
+                [],
+                $"backups/{backupName}",
+                $"已加密备份旧密钥至 data/backups/{backupName}；但当前目录未找到含该变量的 runtime.env/.env 文件（可能由 systemd 或 Docker 外部注入），请从外部容器/服务配置中移除后重启。");
+        }
+        finally
+        {
+            if (backupKey is not null) CryptographicOperations.ZeroMemory(backupKey);
+        }
+    }
+
+    private static bool IsLegacyEncryptionKeyEnvLine(string line)
+    {
+        var span = line.AsSpan().TrimStart();
+        if (span.IsEmpty || span[0] == '#') return false;
+        if (span.StartsWith("export ", StringComparison.Ordinal) || span.StartsWith("export\t", StringComparison.Ordinal))
+            span = span[7..].TrimStart();
+        if (!span.StartsWith("SERVERPILOT_ENCRYPTION_KEY", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var rest = span["SERVERPILOT_ENCRYPTION_KEY".Length..].TrimStart();
+        return !rest.IsEmpty && rest[0] == '=';
+    }
 
     public (string IssuerUrl, string ClientId, string ClientSecret, string KeyId, string WrappedDek)? GetZeroGateKmsMeta()
     {

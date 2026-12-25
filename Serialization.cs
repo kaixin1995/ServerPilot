@@ -474,6 +474,9 @@ public sealed record ZeroGateKmsEnableResult(string RecoveryKey, string KmsKeyId
 public sealed record ZeroGateKmsStatusView(bool LocalKmsEnabled, bool IsSealed, string? KmsKeyId, string? LeaseId, bool EnvKeyStillPresent, bool ZeroGateConfigured, bool RemoteProvisioned, bool RemoteFrozen, bool RemoteRequireApproval, string? LastUnsealAt, string? LastUnsealIp, string? RemoteError = null);
 public sealed record ZeroGateKmsUnsealStartResult(string Status, string? TicketId = null, string? ApprovePageUrl = null, string? ChallengeCode = null, List<string>? ChannelsSent = null, int ExpiresIn = 0, string? Message = null);
 public sealed record ZeroGateKmsUnsealCompleteInput(string? TicketId);
+public sealed record LegacyEnvCleanupResult(bool Cleaned, int FilesCleaned, List<string> CleanedFiles, string? BackupFile, string Message);
+internal sealed record LegacyEnvBackupPayload(string CreatedAt, string KeyId, string? EnvKey, List<string> SourceFiles, List<string> RemovedLines);
+internal sealed record LegacyEnvBackupEnvelope(int Version, string CreatedAt, string Mode, string Cipher, string Kdf, int Iterations, string? Salt, string Ciphertext);
 public sealed record ZeroGateSshCaStatusView(bool ZeroGateConfigured, bool AppEnabled, string? PublicKey = null, string? Fingerprint = null, List<string>? AllowedPrincipals = null, int MaxTtlSeconds = 0, bool RequireApproval = false, int SshCertServerCount = 0, string? Error = null);
 public sealed record EnableSshCaServerInput(bool ClearOldCredentialHistory = false, string? StepUpToken = null);
 public sealed record EnableSshCaServerResult(bool Success, string ServerId, string ServerName, string CaFingerprint, string CertValidBefore, string Message);
@@ -533,6 +536,8 @@ public sealed record KeyVaultManifest(int Version, string ExportedAt, string Cip
 [JsonSerializable(typeof(AutoBackupKeyPairFile))]
 [JsonSerializable(typeof(KeyVaultBackupBundle))]
 [JsonSerializable(typeof(KeyVaultManifest))]
+[JsonSerializable(typeof(LegacyEnvBackupPayload))]
+[JsonSerializable(typeof(LegacyEnvBackupEnvelope))]
 internal sealed partial class StorageJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
@@ -733,6 +738,7 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(ZeroGateKmsStatusView))]
 [JsonSerializable(typeof(ZeroGateKmsUnsealStartResult))]
 [JsonSerializable(typeof(ZeroGateKmsUnsealCompleteInput))]
+[JsonSerializable(typeof(LegacyEnvCleanupResult))]
 [JsonSerializable(typeof(ZeroGateSshCaStatusView))]
 [JsonSerializable(typeof(EnableSshCaServerInput))]
 [JsonSerializable(typeof(EnableSshCaServerResult))]

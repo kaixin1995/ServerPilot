@@ -680,13 +680,28 @@ api.MapPost("/vault/zerogate-kms/enable", async (ZeroGateKmsEnableInput input, V
         var dekB64 = vault.ExportDekBase64ForKmsWrap();
         var (kmsKeyId, wrappedDek, leaseId) = await zg.WrapDekWithZeroGateAsync(dekB64, input.RequireApproval, ct);
         var (recoveryKey, _) = vault.EnableZeroGateKmsSeal(ext.IssuerUrl, ext.ClientId, ext.ClientSecret, kmsKeyId, wrappedDek, pass, leaseId);
+        LegacyEnvCleanupResult? envCleanup = null;
+        if (vault.EnvKeyStillPresent)
+        {
+            try { envCleanup = vault.BackupAndCleanupLegacyEnvKey(pass); }
+            catch { }
+        }
+        var cleanupAuditNote = envCleanup is { Cleaned: true } ? $"；已自动加密备份至 {envCleanup.BackupFile} 并清理旧环境变量" : "";
         store.Audit("web", "-", "vault.enable_zerogate_kms", "success",
-            $"已切换为 ZeroGate 远程 KMS 托管解封（KMS KeyID={kmsKeyId}，启动审批={input.RequireApproval}，已签发离线应急恢复密钥）",
+            $"已切换为 ZeroGate 远程 KMS 托管解封（KMS KeyID={kmsKeyId}，启动审批={input.RequireApproval}，已签发离线应急恢复密钥{cleanupAuditNote}）",
             clientIp: ClientIp(ctx), alwaysRecordDetail: true);
         notifications.Fire("sensitive", "🛡️ 零信任升级：已启用 ZeroGate 远程 KMS 托管解封",
-            $"ZeroGate KMS KeyID：{kmsKeyId}\n启动手机审批：{(input.RequireApproval ? "已开启" : "自动解封")}\n来源 IP：{ClientIp(ctx)}\n提示：请妥善离线保存恢复密钥，并移除 runtime.env 中的旧 SERVERPILOT_ENCRYPTION_KEY。", highPriority: true);
+            $"ZeroGate KMS KeyID：{kmsKeyId}\n启动手机审批：{(input.RequireApproval ? "已开启" : "自动解封")}\n来源 IP：{ClientIp(ctx)}\n{(envCleanup is { Cleaned: true } ? $"旧环境变量：{envCleanup.Message}" : "提示：请妥善离线保存恢复密钥。")}", highPriority: true);
         return TypedResults.Ok(new ZeroGateKmsEnableResult(recoveryKey, kmsKeyId, leaseId, vault.EnvKeyStillPresent, store.GetVaultStatus()));
     })).RequireRateLimiting("login");
+
+api.MapPost("/vault/cleanup-legacy-env", (VaultKeyManager vault, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    var res = vault.BackupAndCleanupLegacyEnvKey();
+    if (res.Cleaned || !string.IsNullOrEmpty(res.BackupFile))
+        store.Audit("web", "-", "vault.cleanup_legacy_env", res.Cleaned ? "success" : "partial", res.Message, clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(res);
+})).RequireRateLimiting("login");
 
 api.MapPost("/vault/zerogate-kms/unseal/start", async (VaultKeyManager vault, ServerStore store, SshOperations ssh, ZeroGateKmsAndSshCaService zg, NotificationService notifications, HttpContext ctx, CancellationToken ct) =>
     await SafeAsync(async () =>
@@ -697,6 +712,15 @@ api.MapPost("/vault/zerogate-kms/unseal/start", async (VaultKeyManager vault, Se
         {
             store.RunPostUnsealMaintenance();
             ssh.ReloadSnapshotsFromStore();
+            if (vault.EnvKeyStillPresent)
+            {
+                try
+                {
+                    var envRes = vault.BackupAndCleanupLegacyEnvKey();
+                    if (envRes.Cleaned) store.Audit("system", "-", "vault.cleanup_legacy_env", "success", envRes.Message, clientIp: ip, alwaysRecordDetail: true);
+                }
+                catch { }
+            }
             store.Audit("web", "-", "vault.unseal_kms", "success", "已通过 ZeroGate 远程 KMS 自动解封并载入内存 DEK", clientIp: ip, alwaysRecordDetail: true);
             notifications.Fire("sensitive", "🔓 ServerPilot 已通过 ZeroGate KMS 解封", $"来源 IP：{ip}", highPriority: true);
         }
@@ -712,6 +736,15 @@ api.MapPost("/vault/zerogate-kms/unseal/complete", async (ZeroGateKmsUnsealCompl
         {
             store.RunPostUnsealMaintenance();
             ssh.ReloadSnapshotsFromStore();
+            if (vault.EnvKeyStillPresent)
+            {
+                try
+                {
+                    var envRes = vault.BackupAndCleanupLegacyEnvKey();
+                    if (envRes.Cleaned) store.Audit("system", "-", "vault.cleanup_legacy_env", "success", envRes.Message, clientIp: ip, alwaysRecordDetail: true);
+                }
+                catch { }
+            }
             store.Audit("web", "-", "vault.unseal_kms", "success", $"ZeroGate 审批单 #{input.TicketId} 通过，已完成远程 KMS 解封", clientIp: ip, alwaysRecordDetail: true);
             notifications.Fire("sensitive", "🔓 ServerPilot 已通过 ZeroGate 审批解封", $"审批单：#{input.TicketId}\n来源 IP：{ip}", highPriority: true);
         }
@@ -770,6 +803,15 @@ api.MapPost("/vault/unseal", IResult (VaultUnsealInput input, VaultKeyManager va
         security.RecordAuthSuccess(ip);
         store.RunPostUnsealMaintenance();
         ssh.ReloadSnapshotsFromStore();
+        if (vault.EnvKeyStillPresent)
+        {
+            try
+            {
+                var envRes = vault.BackupAndCleanupLegacyEnvKey();
+                if (envRes.Cleaned) store.Audit("system", "-", "vault.cleanup_legacy_env", "success", envRes.Message, clientIp: ip, alwaysRecordDetail: true);
+            }
+            catch { }
+        }
         var method = input.UseRecoveryKey ? "离线恢复密钥" : "Vault 主口令";
         store.Audit("web", "-", "vault.unseal", "success", $"已使用{method}解封保险库并载入内存 DEK", clientIp: ip, alwaysRecordDetail: true);
         notifications.Fire("sensitive", "🔓 安全通知：ServerPilot 保险库已解封",

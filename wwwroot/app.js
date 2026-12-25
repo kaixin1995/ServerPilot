@@ -4236,6 +4236,23 @@ $('#vault-kms-goto-ext-btn')?.addEventListener('click', () => {
   setTimeout(() => $('#ext-auth-issuer')?.focus(), 250);
 });
 
+$('#vault-cleanup-env-btn')?.addEventListener('click', async e => {
+  const b = e.currentTarget;
+  b.disabled = true;
+  const orig = b.textContent;
+  b.textContent = '⏳ 正在加密备份并清理…';
+  try {
+    const r = await api('/api/vault/cleanup-legacy-env', { method: 'POST', body: {} });
+    toast(r.message || '旧环境变量已加密备份并清理');
+    await Promise.all([loadVaultStatus(), loadZeroGateKmsStatus(), loadZeroTrustStatus()]);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    b.disabled = false;
+    b.textContent = orig;
+  }
+});
+
 $('#vault-zg-kms-form')?.addEventListener('submit', async e => {
   e.preventDefault();
   const b = $('#vault-kms-submit-btn') || e.submitter;

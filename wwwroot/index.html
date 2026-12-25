@@ -820,8 +820,9 @@
           <div id="vault-summary-badges" class="toolbar" style="margin-bottom:10px;flex-wrap:wrap"></div>
           <div id="vault-zg-kms-meta" class="toolbar" style="margin-bottom:12px;flex-wrap:wrap;gap:6px"></div>
 
-          <div id="vault-zg-kms-env-warn" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px solid rgba(217,119,6,.38);background:rgba(217,119,6,.08);color:#92400e;font-size:12.5px;line-height:1.55;margin-bottom:12px">
-            ⚠️ <strong>检测到旧环境变量 <code>SERVERPILOT_ENCRYPTION_KEY</code> 仍存在！</strong> 在确认您已妥善离线保存 <code>SPVR-...</code> 恢复密钥后，请从部署脚本/<code>runtime.env</code> 移除该环境变量并重启服务，即可彻底消除本机残留密钥。
+          <div id="vault-zg-kms-env-warn" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px solid rgba(217,119,6,.38);background:rgba(217,119,6,.08);color:#92400e;font-size:12.5px;line-height:1.55;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <span>⚠️ <strong>检测到旧环境变量 <code>SERVERPILOT_ENCRYPTION_KEY</code> 仍存在！</strong> 点击右侧按钮将自动加密备份至 <code>data/backups/</code> 并清理 <code>runtime.env</code> 残留。</span>
+            <button type="button" id="vault-cleanup-env-btn" class="button secondary sm">🧹 加密备份并清理旧变量</button>
           </div>
 
           <div id="vault-zg-kms-need-ext" class="hidden" style="padding:10px 12px;border-radius:8px;border:1px dashed var(--line);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
