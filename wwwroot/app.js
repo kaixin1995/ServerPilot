@@ -3486,7 +3486,31 @@ $('#token-rows').onclick = async e => {
   }
 };
 
-// --- MCP Client Discovery & Attribution ---
+// --- MCP Section Tabs & Client Discovery / Attribution ---
+const MCP_SECTION_TABS = ['tokens', 'clients', 'tools'];
+function switchMcpSection(tab) {
+  const target = MCP_SECTION_TABS.includes(tab) ? tab : 'tokens';
+  $$('.mcp-tab').forEach(btn => {
+    const active = btn.dataset.mcpSection === target;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  $$('.mcp-tab-pane').forEach(pane => {
+    pane.classList.toggle('hidden', pane.dataset.mcpPane !== target);
+  });
+  try { sessionStorage.setItem('sp_mcp_tab', target); } catch {}
+}
+$$('.mcp-tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    switchMcpSection(btn.dataset.mcpSection);
+    if (btn.dataset.mcpSection === 'clients') loadMcpClients();
+  });
+});
+try {
+  const savedMcpTab = sessionStorage.getItem('sp_mcp_tab');
+  if (savedMcpTab && MCP_SECTION_TABS.includes(savedMcpTab)) switchMcpSection(savedMcpTab);
+} catch {}
+
 async function loadMcpClients() {
   try {
     mcpClients = await api('/api/mcp-clients');
@@ -3501,6 +3525,11 @@ function renderMcpClients() {
   const activeCnt = authed.filter(c => c.toolCount > 0).length;
   const warnCnt = authed.filter(c => c.authKind === 'admin_password' || c.multiIpWarning || c.multiClientWarning).length;
   const failCnt = mcpClients.filter(c => c.authKind === 'auth_failed').length;
+  const tabBadge = $('#mcp-tab-badge-clients');
+  if (tabBadge) {
+    tabBadge.textContent = String(mcpClients.length);
+    tabBadge.className = `settings-tab-pill${failCnt > 0 ? ' danger' : (warnCnt > 0 ? ' warn' : (mcpClients.length > 0 ? ' ok' : ''))}`;
+  }
   if (sumEl) {
     sumEl.classList.toggle('hidden', mcpClients.length === 0);
     sumEl.innerHTML = `

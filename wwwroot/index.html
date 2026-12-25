@@ -504,110 +504,122 @@
         </div>
       </div>
 
-      <div class="panel">
-        <div class="panel-heading">
-          <div>
-            <h2>独立 MCP 令牌</h2>
-            <p>每个令牌可单独吊销、设置过期时间、限制只读或仅可见指定标签的服务器</p>
+      <div class="settings-tabs-bar" role="tablist" aria-label="MCP 模块切换">
+        <button type="button" class="settings-tab mcp-tab active" id="mcp-tab-tokens" data-mcp-section="tokens" role="tab" aria-selected="true" aria-controls="mcp-pane-tokens">🔑 独立令牌与接入</button>
+        <button type="button" class="settings-tab mcp-tab" id="mcp-tab-clients" data-mcp-section="clients" role="tab" aria-selected="false" aria-controls="mcp-pane-clients">📡 已接入 AI 工具与溯源 <span class="settings-tab-pill" id="mcp-tab-badge-clients">0</span></button>
+        <button type="button" class="settings-tab mcp-tab" id="mcp-tab-tools" data-mcp-section="tools" role="tab" aria-selected="false" aria-controls="mcp-pane-tools">🧰 工具清单与 AI 规范</button>
+      </div>
+
+      <div class="settings-tab-pane mcp-tab-pane" id="mcp-pane-tokens" data-mcp-pane="tokens" role="tabpanel" aria-labelledby="mcp-tab-tokens">
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>独立 MCP 令牌</h2>
+              <p>每个令牌可单独吊销、设置过期时间、限制只读或仅可见指定标签的服务器</p>
+            </div>
+          </div>
+          <div class="table-wrap" tabindex="0">
+            <table>
+              <thead>
+                <tr><th>名称</th><th>前缀</th><th>权限</th><th>可见范围</th><th>过期 / 最后使用</th><th>状态</th><th></th></tr>
+              </thead>
+              <tbody id="token-rows"></tbody>
+            </table>
+            <div id="empty-tokens" class="empty hidden">
+              <strong>尚未创建独立 MCP 令牌</strong>
+              <p>建议为每个 AI 客户端创建独立令牌，替代共用管理员密码。</p>
+            </div>
           </div>
         </div>
-        <div class="table-wrap" tabindex="0">
-          <table>
-            <thead>
-              <tr><th>名称</th><th>前缀</th><th>权限</th><th>可见范围</th><th>过期 / 最后使用</th><th>状态</th><th></th></tr>
-            </thead>
-            <tbody id="token-rows"></tbody>
-          </table>
-          <div id="empty-tokens" class="empty hidden">
-            <strong>尚未创建独立 MCP 令牌</strong>
-            <p>建议为每个 AI 客户端创建独立令牌，替代共用管理员密码。</p>
+
+        <div class="panel padded" style="margin-bottom:0">
+          <h2 style="margin-bottom:4px">端点与客户端接入</h2>
+          <p class="footnote" style="margin-top:0;margin-bottom:14px">在 AI 客户端填入 Streamable HTTP 地址与上方签发的独立 Bearer 令牌，接入后会自动读取服务说明与工具描述。</p>
+          <div class="field-title" style="margin-top:0">Streamable HTTP 端点地址</div>
+          <div class="copyline">
+            <code id="mcp-url"></code>
+            <button type="button" id="copy-url" class="button secondary sm">复制地址</button>
+          </div>
+
+          <div class="field-title">快速接入示例</div>
+          <div class="tabs" style="margin-bottom:10px">
+            <button type="button" data-mcp-tab="codex" class="active">Codex (config.toml)</button>
+            <button type="button" data-mcp-tab="claude">Claude Code (CLI)</button>
+          </div>
+          <pre id="mcp-snippet-codex" class="code-block"></pre>
+          <pre id="mcp-snippet-claude" class="code-block hidden"></pre>
+
+          <div class="hint" style="margin-top:16px">
+            <div>
+              <strong>AI 是如何自动学会使用的？</strong>
+              <p>ServerPilot 在 MCP 握手阶段（<code>ServerInstructions</code>）和 <code>tools/list</code> 接口中，已经向 Codex / Claude Code / Antigravity 等 AI 客户端自动注入了工具说明、参数含义、只读/读写权限边界、Command Guard 防误删说明与 SHA-256 并发修改校验规则。</p>
+            </div>
           </div>
         </div>
       </div>
 
-      <div class="panel">
-        <div class="panel-heading">
-          <div>
-            <h2>MCP 客户端与调用记录</h2>
-            <p>自动从认证与 MCP 握手/调用流量中识别接入的 AI 客户端，排查令牌共用、管理员密码直连与 401 异常试探（保留最近 30 天）</p>
+      <div class="settings-tab-pane mcp-tab-pane hidden" id="mcp-pane-clients" data-mcp-pane="clients" role="tabpanel" aria-labelledby="mcp-tab-clients">
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-heading">
+            <div>
+              <h2>已接入的 AI 工具与调用溯源</h2>
+              <p>自动从认证与 MCP 握手/调用流量中识别接入的 AI 客户端，排查令牌共用、管理员密码直连与 401 异常试探（超过 7 天未连接自动清理）</p>
+            </div>
+            <div class="toolbar">
+              <select id="mcp-client-filter" class="control-sm" style="width:155px">
+                <option value="all">全部记录</option>
+                <option value="active">活跃调用中</option>
+                <option value="handshake">仅握手待命</option>
+                <option value="warn">共用 / 密码提醒</option>
+                <option value="failed">仅 401 拦截</option>
+              </select>
+              <button type="button" id="refresh-mcp-clients" class="button secondary sm">↻ 刷新</button>
+              <button type="button" id="clear-mcp-clients" class="button danger-btn sm">清空记录</button>
+            </div>
           </div>
-          <div class="toolbar">
-            <select id="mcp-client-filter" class="control-sm" style="width:155px">
-              <option value="all">全部记录</option>
-              <option value="active">活跃调用中</option>
-              <option value="handshake">仅握手待命</option>
-              <option value="warn">共用 / 密码提醒</option>
-              <option value="failed">仅 401 拦截</option>
-            </select>
-            <button type="button" id="refresh-mcp-clients" class="button secondary sm">↻ 刷新</button>
-            <button type="button" id="clear-mcp-clients" class="button danger-btn sm">清空记录</button>
-          </div>
-        </div>
-        <div id="mcp-clients-summary" class="mcp-client-summary hidden"></div>
-        <div class="table-wrap" tabindex="0">
-          <table>
-            <thead>
-              <tr><th>AI 客户端</th><th>认证凭证</th><th>来源 IP</th><th>接入深度与调用统计</th><th>首次 / 最后活跃</th><th></th></tr>
-            </thead>
-            <tbody id="mcp-client-rows"></tbody>
-          </table>
-          <div id="empty-mcp-clients" class="empty hidden">
-            <strong>暂未发现外部 AI 客户端访问记录</strong>
-            <p>当 Codex、Claude Code、Cursor 等工具启动并连接 <code>/mcp</code> 后，将自动出现在此处。</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="panel padded">
-        <h2 style="margin-bottom:4px">端点与客户端接入</h2>
-        <p class="footnote" style="margin-top:0;margin-bottom:14px">在 AI 客户端填入 Streamable HTTP 地址与上方签发的独立 Bearer 令牌，接入后会自动读取服务说明与工具描述。</p>
-        <div class="field-title" style="margin-top:0">Streamable HTTP 端点地址</div>
-        <div class="copyline">
-          <code id="mcp-url"></code>
-          <button type="button" id="copy-url" class="button secondary sm">复制地址</button>
-        </div>
-
-        <div class="field-title">快速接入示例</div>
-        <div class="tabs" style="margin-bottom:10px">
-          <button type="button" data-mcp-tab="codex" class="active">Codex (config.toml)</button>
-          <button type="button" data-mcp-tab="claude">Claude Code (CLI)</button>
-        </div>
-        <pre id="mcp-snippet-codex" class="code-block"></pre>
-        <pre id="mcp-snippet-claude" class="code-block hidden"></pre>
-
-        <div class="hint" style="margin-top:16px">
-          <div>
-            <strong>AI 是如何自动学会使用的？</strong>
-            <p>ServerPilot 在 MCP 握手阶段（<code>ServerInstructions</code>）和 <code>tools/list</code> 接口中，已经向 Codex / Claude Code / Antigravity 等 AI 客户端自动注入了工具说明、参数含义、只读/读写权限边界、Command Guard 防误删说明与 SHA-256 并发修改校验规则。</p>
+          <div id="mcp-clients-summary" class="mcp-client-summary hidden"></div>
+          <div class="table-wrap" tabindex="0">
+            <table>
+              <thead>
+                <tr><th>AI 客户端</th><th>认证凭证</th><th>来源 IP</th><th>接入深度与调用统计</th><th>首次 / 最后活跃</th><th></th></tr>
+              </thead>
+              <tbody id="mcp-client-rows"></tbody>
+            </table>
+            <div id="empty-mcp-clients" class="empty hidden">
+              <strong>暂未发现外部 AI 客户端访问记录</strong>
+              <p>当 Codex、Claude Code、Cursor 等工具启动并连接 <code>/mcp</code> 后，将自动出现在此处（超过 7 天未活跃的记录会自动移除）。</p>
+            </div>
           </div>
         </div>
       </div>
 
-      <div class="panel padded">
-        <div class="field-title" style="margin-top:0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-          <span>可选：补充到项目 AGENTS.md / CLAUDE.md 的习惯约定</span>
-          <button type="button" id="copy-mcp-prompt" class="button secondary sm">复制规范提示词</button>
-        </div>
-        <pre id="mcp-ai-guide" class="code-block" style="margin-bottom:20px"></pre>
-
-        <div class="field-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
-          <span>已开放 MCP 工具详细说明（22 项）</span>
-          <div id="mcp-tool-filters" class="toolbar">
-            <button type="button" class="button sm primary" data-tool-cat="all">全部 (22)</button>
-            <button type="button" class="button sm secondary" data-tool-cat="probe">探针与信息</button>
-            <button type="button" class="button sm secondary" data-tool-cat="inspect">只读巡检/日志</button>
-            <button type="button" class="button sm secondary" data-tool-cat="exec">命令与批量</button>
-            <button type="button" class="button sm secondary" data-tool-cat="job">后台任务</button>
-            <button type="button" class="button sm secondary" data-tool-cat="file">文件与文本</button>
+      <div class="settings-tab-pane mcp-tab-pane hidden" id="mcp-pane-tools" data-mcp-pane="tools" role="tabpanel" aria-labelledby="mcp-tab-tools">
+        <div class="panel padded" style="margin-bottom:0">
+          <div class="field-title" style="margin-top:0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <span>可选：补充到项目 AGENTS.md / CLAUDE.md 的习惯约定</span>
+            <button type="button" id="copy-mcp-prompt" class="button secondary sm">复制规范提示词</button>
           </div>
-        </div>
-        <div class="mcp-tools-scroll" tabindex="0" aria-label="MCP 工具清单">
-          <table>
-            <thead>
-              <tr><th>工具命令</th><th>权限</th><th>功能说明与使用场景</th><th>关键参数</th></tr>
-            </thead>
-            <tbody id="mcp-tools-rows"></tbody>
-          </table>
+          <pre id="mcp-ai-guide" class="code-block" style="margin-bottom:20px"></pre>
+
+          <div class="field-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+            <span>已开放 MCP 工具详细说明（22 项）</span>
+            <div id="mcp-tool-filters" class="toolbar">
+              <button type="button" class="button sm primary" data-tool-cat="all">全部 (22)</button>
+              <button type="button" class="button sm secondary" data-tool-cat="probe">探针与信息</button>
+              <button type="button" class="button sm secondary" data-tool-cat="inspect">只读巡检/日志</button>
+              <button type="button" class="button sm secondary" data-tool-cat="exec">命令与批量</button>
+              <button type="button" class="button sm secondary" data-tool-cat="job">后台任务</button>
+              <button type="button" class="button sm secondary" data-tool-cat="file">文件与文本</button>
+            </div>
+          </div>
+          <div class="mcp-tools-scroll" tabindex="0" aria-label="MCP 工具清单">
+            <table>
+              <thead>
+                <tr><th>工具命令</th><th>权限</th><th>功能说明与使用场景</th><th>关键参数</th></tr>
+              </thead>
+              <tbody id="mcp-tools-rows"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>

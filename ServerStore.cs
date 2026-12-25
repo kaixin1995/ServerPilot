@@ -789,19 +789,23 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         return s.Length > 1000 ? s[..1000] + "…" : s;
     }
 
+    public const int McpClientRetentionDays = 7;
+
     public void CleanupAudit()
     {
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-30).ToString("O");
+        var auditCutoff = DateTimeOffset.UtcNow.AddDays(-30).ToString("O");
+        var clientCutoff = DateTimeOffset.UtcNow.AddDays(-McpClientRetentionDays).ToString("O");
         using var c = Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "DELETE FROM audit WHERE at < $cutoff";
-        cmd.Parameters.AddWithValue("$cutoff", cutoff);
+        cmd.Parameters.AddWithValue("$cutoff", auditCutoff);
         cmd.ExecuteNonQuery();
 
         using var cleanClients = c.CreateCommand();
         cleanClients.CommandText = "DELETE FROM mcp_clients WHERE last_seen_at < $cutoff";
-        cleanClients.Parameters.AddWithValue("$cutoff", cutoff);
-        cleanClients.ExecuteNonQuery();
+        cleanClients.Parameters.AddWithValue("$cutoff", clientCutoff);
+        if (cleanClients.ExecuteNonQuery() > 0)
+            _mcpIdentityCache.Clear();
     }
 
     private static (string Where, Dictionary<string, object> Params) BuildAuditFilter(string? server, string? actor, string? result, string? query, string? category = null)
