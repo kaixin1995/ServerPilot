@@ -674,8 +674,8 @@ api.MapPost("/vault/zerogate-kms/enable", async (ZeroGateKmsEnableInput input, V
             throw new ArgumentException("离线应急解封口令不能与管理员登录密码相同，必须独立设置。");
 
         var ext = store.GetExternalAuthConfig();
-        if (!ext.Enabled || string.IsNullOrWhiteSpace(ext.IssuerUrl) || string.IsNullOrWhiteSpace(ext.ClientId) || string.IsNullOrWhiteSpace(ext.ClientSecret))
-            throw new InvalidOperationException("请先在「身份验证与防入侵」中启用并保存 ZeroGate 地址、Client ID 与 Client Secret。");
+        if (string.IsNullOrWhiteSpace(ext.IssuerUrl) || string.IsNullOrWhiteSpace(ext.ClientId) || string.IsNullOrWhiteSpace(ext.ClientSecret))
+            throw new InvalidOperationException("请先在「ZeroGate 安全中心」保存 ZeroGate 地址、Client ID 与 Client Secret。");
 
         var dekB64 = vault.ExportDekBase64ForKmsWrap();
         var (kmsKeyId, wrappedDek, leaseId) = await zg.WrapDekWithZeroGateAsync(dekB64, input.RequireApproval, ct);
@@ -1054,7 +1054,7 @@ api.MapPut("/external-auth/config", (ExternalAuthConfigInput input, ServerStore 
     var res = store.SaveExternalAuthConfig(input);
     externalAuth.InvalidateCache();
     var fullCfg = store.GetExternalAuthConfig();
-    if (fullCfg.Enabled && vault.IsZeroGateKmsMode)
+    if (!string.IsNullOrWhiteSpace(fullCfg.IssuerUrl) && !string.IsNullOrWhiteSpace(fullCfg.ClientId) && !string.IsNullOrWhiteSpace(fullCfg.ClientSecret) && vault.IsZeroGateKmsMode)
         vault.SyncZeroGateCredentialsIfKmsMode(fullCfg.IssuerUrl, fullCfg.ClientId, fullCfg.ClientSecret);
     return TypedResults.Ok(res);
 }));

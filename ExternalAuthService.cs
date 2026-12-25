@@ -113,7 +113,7 @@ public sealed class ExternalAuthService : IDisposable
         get
         {
             var c = GetConfigSafe();
-            return c.Enabled && c.UseForApprovals
+            return c.UseForApprovals
                 && !string.IsNullOrWhiteSpace(c.IssuerUrl)
                 && !string.IsNullOrWhiteSpace(c.ClientId)
                 && !string.IsNullOrWhiteSpace(c.ClientSecret);
@@ -617,8 +617,8 @@ public sealed class ExternalAuthService : IDisposable
     {
         PrunePending();
         var cfg = _store.GetExternalAuthConfig();
-        if (!cfg.Enabled || !cfg.UseForApprovals || string.IsNullOrWhiteSpace(cfg.IssuerUrl) || string.IsNullOrWhiteSpace(cfg.ClientId) || string.IsNullOrWhiteSpace(cfg.ClientSecret))
-            throw new InvalidOperationException("尚未启用外置 ZeroGate 统一审批中心（请确认已勾选「接入统一审批中心」并配置 Client ID 与 Client Secret）。");
+        if (!cfg.UseForApprovals || string.IsNullOrWhiteSpace(cfg.IssuerUrl) || string.IsNullOrWhiteSpace(cfg.ClientId) || string.IsNullOrWhiteSpace(cfg.ClientSecret))
+            throw new InvalidOperationException("尚未启用外置 ZeroGate 统一审批中心（请确认已勾选「启用 ZeroGate 统一审批中心」并保存地址、Client ID 与 Client Secret）。");
 
         var created = await CreateExternalApprovalAsync(
             cfg,

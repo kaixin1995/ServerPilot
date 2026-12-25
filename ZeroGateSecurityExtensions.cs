@@ -54,8 +54,8 @@ public sealed class ZeroGateKmsAndSshCaService : IDisposable
             throw new VaultSealedException("保险库处于锁定状态，且未找到 ZeroGate KMS 元数据。请使用离线恢复密钥或应急口令解封。");
 
         var cfg = _store.GetExternalAuthConfig();
-        if (!cfg.Enabled || string.IsNullOrWhiteSpace(cfg.IssuerUrl) || string.IsNullOrWhiteSpace(cfg.ClientId) || string.IsNullOrWhiteSpace(cfg.ClientSecret))
-            throw new InvalidOperationException("请先在「身份验证与防入侵」中启用并配置 ZeroGate 地址、Client ID 与 Client Secret。");
+        if (string.IsNullOrWhiteSpace(cfg.IssuerUrl) || string.IsNullOrWhiteSpace(cfg.ClientId) || string.IsNullOrWhiteSpace(cfg.ClientSecret))
+            throw new InvalidOperationException("请先在「ZeroGate 安全中心」保存 ZeroGate 地址、Client ID 与 Client Secret。");
         return (cfg.IssuerUrl.Trim().TrimEnd('/'), cfg.ClientId.Trim(), cfg.ClientSecret.Trim());
     }
 

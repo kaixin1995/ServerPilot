@@ -5405,15 +5405,29 @@ async function loadExternalAuthConfig() {
       $('#ext-auth-client-secret').placeholder = c.hasClientSecret ? '已加密保存（留空保留原 Secret）' : '输入 ZeroGate 生成的 Client Secret';
     }
     if ($('#ext-auth-allowed-subjects')) $('#ext-auth-allowed-subjects').value = c.allowedSubjects || '';
+    const hasCreds = !!(c.issuerUrl && c.clientId && c.hasClientSecret);
+    const activeAny = !!(c.enabled || (hasCreds && c.useForApprovals));
     const badge = $('#ext-auth-status-badge');
     if (badge) {
-      badge.className = `badge ${c.enabled ? 'ok' : 'warn'}`;
-      badge.textContent = c.enabled
-        ? (c.useForApprovals ? '已启用（OIDC + 统一审批）' : '已启用（仅 OIDC 登录）')
-        : '未接入';
+      if (c.enabled && c.useForApprovals) {
+        badge.className = 'badge ok';
+        badge.textContent = '已启用（OIDC + 统一审批）';
+      } else if (c.enabled) {
+        badge.className = 'badge ok';
+        badge.textContent = '已启用（仅 OIDC 登录）';
+      } else if (hasCreds && c.useForApprovals) {
+        badge.className = 'badge ok';
+        badge.textContent = '已接入（统一审批 / KMS / CA）';
+      } else if (hasCreds) {
+        badge.className = 'badge blue';
+        badge.textContent = '已接入凭据（KMS / CA 可用）';
+      } else {
+        badge.className = 'badge warn';
+        badge.textContent = '未接入';
+      }
     }
     const banner = $('#ext-auth-active-banner');
-    if (banner) banner.classList.toggle('hidden', !c.enabled);
+    if (banner) banner.classList.toggle('hidden', !activeAny);
     const localFold = $('#mfa-local-fallback-fold');
     const localFoldPill = $('#local-mfa-fold-pill');
     const localFoldTitle = $('#local-mfa-fold-title');
@@ -5458,7 +5472,7 @@ $('#external-auth-form')?.addEventListener('submit', async e => {
     });
     const localFold = $('#mfa-local-fallback-fold');
     if (localFold) delete localFold.dataset.userToggled;
-    await Promise.all([loadExternalAuthConfig(), loadZeroTrustStatus()]);
+    await Promise.all([loadExternalAuthConfig(), loadZeroTrustStatus(), loadZeroGateKmsStatus(), loadSshCaStatus()]);
     try {
       const sess = await api('/api/session');
       if (sess) {

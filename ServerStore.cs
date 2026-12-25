@@ -3505,8 +3505,9 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         var tiers = new List<TierVaultStatusView> { prodStatus, coreStatus };
 
         var extAuth = GetExternalAuthConfig();
+        var zeroGateCreds = !string.IsNullOrWhiteSpace(extAuth.IssuerUrl) && !string.IsNullOrWhiteSpace(extAuth.ClientId) && !string.IsNullOrWhiteSpace(extAuth.ClientSecret);
         var zeroGateLogin = extAuth.Enabled && !string.IsNullOrWhiteSpace(extAuth.IssuerUrl) && !string.IsNullOrWhiteSpace(extAuth.ClientId);
-        var zeroGateApprovals = zeroGateLogin && extAuth.UseForApprovals && !string.IsNullOrWhiteSpace(extAuth.ClientSecret);
+        var zeroGateApprovals = zeroGateCreds && extAuth.UseForApprovals;
 
         var score = 0;
         var recs = new List<string>();
@@ -3519,6 +3520,11 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
 
         // 2. ZeroGate 统一认证审批 + 本地 TOTP 兜底 (35 分)
         if (zeroGateLogin && zeroGateApprovals) score += 35;
+        else if (zeroGateApprovals)
+        {
+            score += 31;
+            recs.Add("已接入 ZeroGate 统一审批中心；可按需勾选「启用 ZeroGate 统一登录（OIDC）」获得 Passkey 指纹一键登录。");
+        }
         else if (zeroGateLogin)
         {
             score += 28;
