@@ -1165,7 +1165,7 @@ function renderServers() {
     const dockerMeta = snap?.online && snap.dockerTotal != null ? `<span>Docker ${snap.dockerRunning}/${snap.dockerTotal}</span>` : '';
     const rightAction = (isDisabled || isTierLocked || isCanary)
       ? ''
-      : `<button type="button" class="link-button probe-refresh" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} title="刷新此主机探针">↻</button>`;
+      : `<button type="button" class="link-button probe-refresh" data-action="snapshot" data-id="${s.id}" ${isCollecting ? 'disabled' : ''} aria-label="刷新主机状态" title="刷新主机状态">${lineIcon('refresh')}</button>`;
     const footActions = isDisabled
       ? `<button class="link-button pill-primary" data-action="enable" data-id="${s.id}" title="重新启用此服务器">启用</button>
          <button class="link-button" data-action="edit" data-id="${s.id}">编辑</button>
@@ -1174,39 +1174,39 @@ function renderServers() {
         ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">解锁</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（解锁 / 禁用 / 删除）">···</button>`
-        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
+        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">${lineIcon('terminal')} 工作台</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
            ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`);
 
+    const net = renderNetStrip(s, snap);
     return `<article class="probe-card" data-host-state="${state}">
       <div class="probe-head">
-        <div class="probe-head-title">
-          <h3 class="server-name">${escapeHtml(s.name)}</h3>
-          <div class="probe-host mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
-        </div>
+        <h3 class="server-name">${escapeHtml(s.name)}</h3>
         <div class="probe-head-right">
           <span class="probe-status">${stateLabel}</span>
           ${snap?.online && snap.latencyMs != null ? '<span class="probe-latency" title="网络延迟">' + snap.latencyMs + ' ms</span>' : ''}
           ${rightAction}
         </div>
+        <div class="probe-host mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
       </div>
-      <div class="probe-details">
-        ${osLine ? '<div class="probe-os">' + escapeHtml(osLine) + '</div>' : ''}
-        ${uptime ? '<div class="probe-uptime">运行 ' + escapeHtml(uptime) + '</div>' : ''}
-        <div class="probe-asset-line">${assetLineHtml}</div>
-        ${(expBadge || failMeta || tagsHtml) ? '<div class="probe-badges">' + expBadge + failMeta + tagsHtml + '</div>' : ''}
-      </div>
-      <div class="probe-metrics">${snap?.online ? renderResBars(snap, s.id) : `<span class="probe-unavailable${state === 'offline' ? ' probe-error' : ''}">${escapeHtml(
+      <div class="probe-metrics${net ? '' : ' no-network'}">${snap?.online ? renderResBars(snap, s.id) : `<span class="probe-unavailable${state === 'offline' ? ' probe-error' : ''}">${lineIcon(isTierLocked ? 'shield' : 'server')}${escapeHtml(
         state === 'locked' ? '解锁安全域后可采集'
           : isDisabled ? '不采集状态，不对 MCP 开放'
           : isCollecting ? '正在读取主机资源…'
           : state === 'offline' ? (snap?.error || '无法连接主机')
           : '刷新后查看主机资源'
       )}</span>`}</div>
-      ${renderNetStrip(s, snap)}
+      ${net}
+      <div class="probe-details">
+        ${(expBadge || failMeta || tagsHtml) ? '<div class="probe-badges">' + expBadge + failMeta + tagsHtml + '</div>' : ''}
+        ${osLine ? '<div class="probe-os">' + escapeHtml(osLine) + '</div>' : ''}
+        ${uptime ? '<div class="probe-uptime">运行 ' + escapeHtml(uptime) + '</div>' : ''}
+        <div class="probe-asset-line">${assetLineHtml}</div>
+        ${s.notes ? '<div class="probe-notes">' + escapeHtml(s.notes) + '</div>' : ''}
+      </div>
       <div class="probe-foot">
-        <div class="probe-meta-line">${dockerMeta}${s.notes ? '<span>' + escapeHtml(s.notes) + '</span>' : ''}</div>
+        <div class="probe-meta-line">${dockerMeta}</div>
         <div class="row-actions">${footActions}</div>
       </div>
     </article>`;

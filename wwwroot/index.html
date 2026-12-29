@@ -190,10 +190,9 @@
       <div class="page-heading">
         <div>
           <h1>服务器</h1>
-          <p>管理 SSH 连接，查看主机资源和状态。</p>
         </div>
         <div class="page-actions">
-          <button id="refresh-all-snapshots" class="button secondary">↻ 刷新主机状态</button>
+          <button id="refresh-all-snapshots" class="button secondary">刷新状态</button>
           <button id="open-import-ssh" class="button secondary">导入 SSH Config</button>
           <button id="add-server" class="button primary">＋ 添加服务器</button>
         </div>
@@ -202,7 +201,7 @@
       <div class="metrics">
         <div class="metric">
           <div class="metric-head">
-            <small>主机在线</small>
+            <small>在线主机</small>
             <div class="metric-icon" data-metric-icon="server"></div>
           </div>
           <strong id="metric-online" class="ok">—</strong>
@@ -210,7 +209,7 @@
         </div>
         <div class="metric">
           <div class="metric-head">
-            <small>集群算力</small>
+            <small>在线主机配置</small>
             <div class="metric-icon" data-metric-icon="grid"></div>
           </div>
           <strong id="metric-capacity">—</strong>
@@ -218,7 +217,7 @@
         </div>
         <div class="metric">
           <div class="metric-head">
-            <small>实时吞吐与预警</small>
+            <small>实时网速</small>
             <div class="metric-icon" data-metric-icon="transfer"></div>
           </div>
           <strong id="metric-net" class="metric-net-val">—</strong>
@@ -230,18 +229,15 @@
             <div class="metric-icon" data-metric-icon="connect"></div>
           </div>
           <strong id="metric-tokens">0</strong>
-          <p>支持只读巡检与按标签隔离权限</p>
+          <p>未过期且未吊销</p>
         </div>
       </div>
 
-      <div class="panel">
+      <div class="panel inventory">
         <div class="panel-heading">
-          <div>
-            <h2>主机清单</h2>
-
-          </div>
+          <h2>主机清单</h2>
           <div class="toolbar">
-            <input id="search" class="search" placeholder="搜索名称、地址、地区或标签">
+            <input id="search" type="search" class="search" aria-label="搜索主机" placeholder="搜索主机…" title="按名称、地址、地区或标签搜索">
             <select id="probe-interval" title="探针自动刷新频率" style="width:118px">
               <option value="0">手动刷新</option>
               <option value="10">10s 探针</option>
