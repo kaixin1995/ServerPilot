@@ -429,19 +429,97 @@ function startApprovalPolling() {
 window.addEventListener('focus', () => { if (approvalPollTimer) pollPendingApprovals(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && approvalPollTimer) pollPendingApprovals(); });
 
-let currentSessionMeta = { externalAuthEnabled: false, externalAuthName: '', externalAuthApprovals: false };
+let currentSessionMeta = { externalAuthEnabled: false, externalAuthName: '', externalAuthApprovals: false, offlineEmergencyReady: false, offlineEmergencyHasKms: false };
 
 function syncLoginOidcButton() {
   const wrap = $('#login-oidc-wrap');
   const btn = $('#login-oidc-btn');
+  const offBtn = $('#login-offline-phone-btn');
   if (!wrap || !btn) return;
-  const show = !$('#login-form')?.classList.contains('hidden') && !!currentSessionMeta.externalAuthEnabled;
-  wrap.classList.toggle('hidden', !show);
-  if (show) {
+  const showOidc = !$('#login-form')?.classList.contains('hidden') && !!currentSessionMeta.externalAuthEnabled;
+  const showOff = !$('#login-form')?.classList.contains('hidden') && !!currentSessionMeta.offlineEmergencyReady;
+  wrap.classList.toggle('hidden', !showOidc && !showOff);
+  btn.classList.toggle('hidden', !showOidc);
+  if (showOidc) {
     const label = currentSessionMeta.externalAuthName || 'ZeroGate 零信任中心';
     btn.textContent = `使用 ${label} 登录`;
   }
+  if (offBtn) {
+    offBtn.classList.toggle('hidden', !showOff);
+    offBtn.textContent = currentSessionMeta.offlineEmergencyHasKms
+      ? 'ZeroGate 失联？手机离线应急扫码（含 KMS 解封）'
+      : 'ZeroGate 失联？手机离线应急扫码';
+  }
 }
+
+let offlinePhonePollTimer = null;
+function stopOfflinePhonePoll() {
+  if (offlinePhonePollTimer) { clearInterval(offlinePhonePollTimer); offlinePhonePollTimer = null; }
+}
+async function openOfflinePhoneDialog() {
+  const dlg = $('#offline-phone-dialog');
+  if (!dlg) return;
+  if (!dlg.open) dlg.showModal();
+  await loadOfflinePhoneChallenge();
+}
+async function loadOfflinePhoneChallenge() {
+  stopOfflinePhonePoll();
+  const stage = $('#offline-phone-stage');
+  const errEl = $('#offline-phone-error');
+  if (errEl) errEl.textContent = '';
+  if (stage) stage.innerHTML = '<p class="muted" style="text-align:center;padding:16px 0">正在生成一次性硬件指纹离线挑战…</p>';
+  try {
+    const ch = await api('/api/auth/offline/challenge', { method: 'POST', body: '{}' });
+    let rem = ch.expiresIn || 120;
+    if (stage) {
+      stage.innerHTML = `
+        <div style="text-align:center;background:#fff;padding:12px;border-radius:10px;border:1px solid var(--line);margin-bottom:10px">
+          <canvas id="offline-phone-canvas"></canvas>
+        </div>
+        <p class="footnote" style="text-align:center;margin:0 0 10px">等待手机指纹签发… 剩余 <strong id="offline-phone-rem">${rem}</strong>s</p>
+        <details>
+          <summary class="footnote" style="cursor:pointer">手机无法直连本站？手动粘贴离线回填码 (zgoff1.)</summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">
+            <textarea id="offline-phone-paste" rows="3" placeholder="粘贴手机显示的 zgoff1.... 回填码" class="mono"></textarea>
+            <button type="button" id="offline-phone-paste-btn" class="button primary wide">验证回填码并登录</button>
+          </div>
+        </details>`;
+      const cv = $('#offline-phone-canvas');
+      if (cv && window.ZeroGateQR) window.ZeroGateQR.renderToCanvas(cv, ch.qrUri, 200);
+      $('#offline-phone-paste-btn')?.addEventListener('click', async () => {
+        const token = ($('#offline-phone-paste')?.value || '').trim();
+        if (!token) return;
+        try {
+          await api('/api/auth/offline/verify', { method: 'POST', body: JSON.stringify({ token }) });
+          stopOfflinePhonePoll();
+          $('#offline-phone-dialog')?.close();
+          location.reload();
+        } catch (e) { if (errEl) errEl.textContent = e.message; }
+      });
+    }
+    offlinePhonePollTimer = setInterval(async () => {
+      rem = Math.max(0, rem - 2);
+      const rEl = $('#offline-phone-rem');
+      if (rEl) rEl.textContent = String(rem);
+      if (rem <= 0) { stopOfflinePhonePoll(); if (errEl) errEl.textContent = '离线挑战已过期，请刷新二维码'; return; }
+      try {
+        const st = await api(`/api/auth/offline/status?challengeId=${encodeURIComponent(ch.challengeId)}`);
+        if (st.status === 'approved') {
+          stopOfflinePhonePoll();
+          $('#offline-phone-dialog')?.close();
+          location.reload();
+        }
+      } catch {}
+    }, 2000);
+  } catch (e) {
+    if (stage) stage.innerHTML = '';
+    if (errEl) errEl.textContent = e.message || '生成离线应急挑战失败';
+  }
+}
+$('#login-offline-phone-btn')?.addEventListener('click', openOfflinePhoneDialog);
+$('#offline-phone-refresh')?.addEventListener('click', loadOfflinePhoneChallenge);
+$('#offline-phone-close')?.addEventListener('click', () => { stopOfflinePhonePoll(); $('#offline-phone-dialog')?.close(); });
+$('#offline-phone-cancel')?.addEventListener('click', () => { stopOfflinePhonePoll(); $('#offline-phone-dialog')?.close(); });
 
 // --- Auth & Navigation ---
 function showAuthPanel(isSetup) {
@@ -1139,10 +1217,13 @@ function renderServers() {
     const osLine = snap?.online ? snap.osName : '';
     const uptime = snap?.online ? (snap.uptime || '').replace(/^up\s+/i, '') : '';
 
+    const isAgent = s.transport === 'agent';
     const metaParts = [];
-    const authLabel = s.authType === 'sshCert'
-      ? 'SSH CA 证书'
-      : (sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '独立私钥'));
+    const authLabel = isAgent
+      ? 'Windows · Agent TLS'
+      : (s.authType === 'sshCert'
+        ? 'SSH CA 证书'
+        : (sharedKeyName ? `密钥: ${sharedKeyName}` : (s.authType === 'password' ? '密码认证' : '独立私钥')));
     metaParts.push(authLabel);
     if (s.securityTier === 'production') metaParts.push('生产域');
     if (s.securityTier === 'core') metaParts.push('核心域 · 禁止 MCP');
@@ -1174,9 +1255,9 @@ function renderServers() {
         ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">解锁</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（解锁 / 禁用 / 删除）">···</button>`
-        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">${lineIcon('terminal')} 工作台</button>
+        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与文件工作台">${lineIcon('terminal')} 工作台</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
-           ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
+           ${allowDirectConnect && !isAgent ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作（工作台 / 测试 / 编辑 / 禁用 / 删除）">···</button>`);
 
     const net = renderNetStrip(s, snap);
@@ -1188,7 +1269,7 @@ function renderServers() {
           ${snap?.online && snap.latencyMs != null ? '<span class="probe-latency" title="网络延迟">' + snap.latencyMs + ' ms</span>' : ''}
           ${rightAction}
         </div>
-        <div class="probe-host mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
+        <div class="probe-host mono">${isAgent ? 'agent://' + escapeHtml(s.host) + ':' + s.port : escapeHtml(s.username) + '@' + escapeHtml(s.host) + ':' + s.port}</div>
       </div>
       <div class="probe-metrics${net ? '' : ' no-network'}">${snap?.online ? renderResBars(snap, s.id) : `<span class="probe-unavailable${state === 'offline' ? ' probe-error' : ''}">${lineIcon(isTierLocked ? 'shield' : 'server')}${escapeHtml(
         state === 'locked' ? '解锁安全域后可采集'
@@ -1213,6 +1294,7 @@ function renderServers() {
   }).join('');
 
   if (serverViewMode === 'table') $('#server-rows').innerHTML = filtered.map(s => {
+    const isAgent = s.transport === 'agent';
     const isDisabled = !!s.disabled;
     const isTierLocked = !!s.tierLocked;
     const snap = (isDisabled || isTierLocked) ? null : snapshots.get(s.id);
@@ -1244,9 +1326,9 @@ function renderServers() {
         ? `<button class="link-button pill-primary" data-action="unlock-tier" data-id="${s.id}" title="临时解锁此安全域后查看与操作">解锁</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`
-        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与 SFTP 工作台">工作台</button>
+        : `<button class="link-button pill-primary" data-action="terminal" data-id="${s.id}" title="打开终端与文件工作台">工作台</button>
            <button class="link-button" data-action="toggle-disable" data-id="${s.id}" title="暂时禁用：从 MCP 隐藏并停止扫描">禁用</button>
-           ${allowDirectConnect ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
+           ${allowDirectConnect && !isAgent ? `<button class="link-button secondary-action" data-action="direct" data-id="${s.id}" title="高风险：需经弹窗强确认后下发一次性直连凭证">直连</button>` : ''}
            <button class="link-button secondary-action" data-row-more="${s.id}" title="更多操作">···</button>`);
     return `<tr class="${isDisabled ? 'row-disabled' : ''}">
       <td>
@@ -1254,16 +1336,18 @@ function renderServers() {
           <div class="server-icon">${lineIcon('server')}<span class="status-dot ${dotCls}"></span></div>
           <div>
             <div class="server-name">${escapeHtml(s.name)}${jumpName ? `<span class="badge blue">跳板: ${escapeHtml(jumpName)}</span>` : ''}</div>
-            <div class="server-sub">${escapeHtml(s.notes || (snap?.osName || (isDisabled ? '已禁用' : (isTierLocked ? '安全域已锁定' : 'SSH 主机'))))}</div>
+            <div class="server-sub">${escapeHtml(s.notes || (snap?.osName || (isDisabled ? '已禁用' : (isTierLocked ? '安全域已锁定' : (isAgent ? 'Windows Agent 主机' : 'SSH 主机')))))}</div>
           </div>
         </div>
       </td>
       <td>
-        <div class="mono" style="font-size:12.5px">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
+        <div class="mono" style="font-size:12.5px">${isAgent ? 'agent://' + escapeHtml(s.host) + ':' + s.port : escapeHtml(s.username) + '@' + escapeHtml(s.host) + ':' + s.port}</div>
         <div class="server-sub">
-          ${s.authType === 'sshCert'
-            ? '<span class="badge ok">🎫 SSH CA 短期证书</span>'
-            : (sharedKeyName ? `<span class="badge blue">密钥: ${escapeHtml(sharedKeyName)}</span>` : `<span class="badge key">${s.authType === 'password' ? '密码' : '独立私钥'}</span>`)}
+          ${isAgent
+            ? '<span class="badge blue">Windows · Agent TLS</span>'
+            : (s.authType === 'sshCert'
+              ? '<span class="badge ok">🎫 SSH CA 短期证书</span>'
+              : (sharedKeyName ? `<span class="badge blue">密钥: ${escapeHtml(sharedKeyName)}</span>` : `<span class="badge key">${s.authType === 'password' ? '密码' : '独立私钥'}</span>`))}
           ${tierBadge}
           ${canaryBadge}
           ${s.useServiceKey ? '<span class="badge">服务端密钥</span>' : ''}
@@ -1323,16 +1407,44 @@ $('#refresh-all-snapshots').onclick = async e => {
 // --- Add / Edit Server Modal & Standalone SSH Key Management ---
 function authFields() {
   const f = $('#server-form').elements;
+  const transport = f.namedItem('transport')?.value || 'ssh';
+  const isAgent = transport === 'agent';
   const auth = f.namedItem('authType').value;
-  const isKey = auth === 'privateKey';
-  const isPass = auth === 'password';
-  const isCert = auth === 'sshCert';
+  const isKey = !isAgent && auth === 'privateKey';
+  const isPass = !isAgent && auth === 'password';
+  const isCert = !isAgent && auth === 'sshCert';
+
+  $('#ssh-username-wrap')?.classList.toggle('hidden', isAgent);
+  $('#ssh-auth-wrap')?.classList.toggle('hidden', isAgent);
+  $('#ssh-extra-checks')?.classList.toggle('hidden', isAgent);
+  $('#agent-token-fields')?.classList.toggle('hidden', !isAgent);
   $('#key-fields').classList.toggle('hidden', !isKey);
   $('#password-fields').classList.toggle('hidden', !isPass);
   $('#sshca-fields')?.classList.toggle('hidden', !isCert);
   const usingShared = isKey && !!$('#shared-key-select').value;
   $('#manual-key-fields').classList.toggle('hidden', usingShared);
+
+  const userInput = f.namedItem('username');
+  if (userInput) userInput.required = !isAgent;
+  if ($('#port-label-text')) $('#port-label-text').textContent = isAgent ? 'Agent TLS 端口' : 'SSH 端口';
+  if ($('#fp-label-text')) $('#fp-label-text').textContent = isAgent ? 'Agent TLS 证书 SHA256 指纹' : 'SSH 主机 SHA256 指纹';
+  if ($('#fp-hint-text')) $('#fp-hint-text').textContent = isAgent
+    ? '点击下方获取候选 TLS 指纹，并与 Windows 上 ServerPilot.Agent --info 输出核对。'
+    : '点击下方获取候选指纹，通过可信渠道核对无误后填入。';
+  const allowedEl = f.namedItem('allowedRemotePaths');
+  if (allowedEl) allowedEl.placeholder = isAgent ? 'C:\\App\nD:\\Logs' : '/var/www\n/home/deploy';
 }
+$('#server-form').elements.namedItem('transport')?.addEventListener('change', () => {
+  const f = $('#server-form').elements;
+  const isNew = !f.namedItem('id').value;
+  if (isNew) {
+    const isAgent = f.namedItem('transport').value === 'agent';
+    const curPort = Number(f.namedItem('port').value);
+    if (isAgent && curPort === 22) f.namedItem('port').value = 9527;
+    else if (!isAgent && curPort === 9527) f.namedItem('port').value = 22;
+  }
+  authFields();
+});
 $('#server-form').elements.namedItem('authType').onchange = authFields;
 $('#shared-key-select').onchange = authFields;
 $('#goto-keys-page').onclick = () => {
@@ -1897,7 +2009,8 @@ $('#probe-host').onclick = async e => {
   $('#apply-probe-fp').classList.add('hidden');
   $('#probe-result').textContent = '正在获取候选指纹…';
   try {
-    const r = await api('/api/servers/probe', { method: 'POST', body: { host: x.namedItem('host').value, port: Number(x.namedItem('port').value) } });
+    const transport = x.namedItem('transport')?.value || 'ssh';
+    const r = await api('/api/servers/probe', { method: 'POST', body: { host: x.namedItem('host').value, port: Number(x.namedItem('port').value), transport } });
     lastProbeFp = r.fingerprint;
     $('#probe-result').textContent = `${r.algorithm}  ${r.fingerprint}。请通过可信渠道核对无误后再使用。`;
     $('#apply-probe-fp').classList.remove('hidden');
@@ -1913,7 +2026,7 @@ $('#apply-probe-fp').onclick = () => {
 function populateJumpSelect(currentServerId = '', selectedJumpId = '') {
   const sel = $('#jump-server-select');
   sel.innerHTML = '<option value="">直连（不使用跳板机）</option>' +
-    servers.filter(s => s.id !== currentServerId)
+    servers.filter(s => s.id !== currentServerId && s.transport !== 'agent')
       .map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.host)}:${s.port})</option>`).join('');
   sel.value = selectedJumpId || '';
 }
@@ -1985,13 +2098,15 @@ function editServer(s, prefill = null) {
   $('#apply-probe-fp').classList.add('hidden');
   $('#probe-result').textContent = '';
   const src = s || prefill || {};
+  const initTransport = src.transport || 'ssh';
   for (const [name, value] of Object.entries({
     id: s?.id || '',
+    transport: initTransport,
     name: src.name || '',
     host: src.host || '',
-    port: src.port || 22,
+    port: src.port || (initTransport === 'agent' ? 9527 : 22),
     username: src.username || '',
-    authType: src.authType || 'privateKey',
+    authType: (src.authType && src.authType !== 'agentToken') ? src.authType : 'privateKey',
     hostFingerprint: src.hostFingerprint || '',
     tags: src.tags || '',
     notes: src.notes || '',
@@ -2004,19 +2119,24 @@ function editServer(s, prefill = null) {
     renewalPrice: src.renewalPrice || '',
     trafficLimitGb: src.trafficLimitGb ?? '',
     trafficResetDay: src.trafficResetDay ?? ''
-  })) x.namedItem(name).value = value;
+  })) {
+    const el = x.namedItem(name);
+    if (el) el.value = value;
+  }
   $('#asset-details').open = !!(src.provider || src.region || src.expiresAt || src.billingCycle || src.renewalPrice || src.trafficLimitGb || src.trafficResetDay);
   x.namedItem('tryKeyboard').checked = !!s?.tryKeyboard;
   x.namedItem('useServiceKey').checked = !!s?.useServiceKey;
   x.namedItem('disabled').checked = !!s?.disabled;
   if (x.namedItem('securityTier')) x.namedItem('securityTier').value = s?.securityTier || 'standard';
   if (x.namedItem('isCanary')) x.namedItem('isCanary').checked = !!s?.isCanary;
-  $('#server-rotate-unique-wrap')?.classList.toggle('hidden', !s || !!s.tierLocked);
-  $('#server-enable-sshca-btn')?.classList.toggle('hidden', !s || !!s.tierLocked || s.authType === 'sshCert');
+  const isSshServer = initTransport !== 'agent';
+  $('#server-rotate-unique-wrap')?.classList.toggle('hidden', !s || !!s.tierLocked || !isSshServer);
+  $('#server-enable-sshca-btn')?.classList.toggle('hidden', !s || !!s.tierLocked || !isSshServer || s.authType === 'sshCert');
   $('#server-dialog-title').textContent = s ? '编辑服务器' : '添加服务器';
   $('#server-error').textContent = '';
   x.namedItem('privateKey').placeholder = s ? '留空以保留原私钥' : '粘贴私钥内容，仅在服务器端加密保存';
   x.namedItem('password').placeholder = s ? '留空以保留原密码' : '仅在服务器端加密保存';
+  if (x.namedItem('agentToken')) x.namedItem('agentToken').placeholder = s ? '留空以保留原 Agent 密钥' : '粘贴 spag_... 独立密钥（仅服务器端加密保存）';
   populateJumpSelect(s?.id || '', src.jumpServerId || '');
   loadSharedKeys(s?.sharedKeyId || '').then(() => authFields()).catch(err => toast(err.message));
   $('#server-cred-history-box').open = false;
@@ -2028,6 +2148,217 @@ function editServer(s, prefill = null) {
 $('#add-server').onclick = () => editServer();
 $('#empty-add').onclick = () => editServer();
 
+// --- One-Click Windows Agent Enrollment (pwsh download + install + auto-register) ---
+let activeWinEnrollId = '';
+let winEnrollPollTimer = null;
+let winEnrollSeenIds = new Set();
+
+function stopWinEnrollPoll() {
+  if (winEnrollPollTimer) { clearInterval(winEnrollPollTimer); winEnrollPollTimer = null; }
+}
+
+function renderWinEnrollBinaryInfo(info) {
+  const el = $('#win-enroll-bin-info');
+  if (!el) return;
+  if (!info?.available) {
+    el.innerHTML = '<strong style="color:var(--danger,#dc2626)">尚未托管 ServerPilot.Agent.exe</strong><div class="footnote" style="margin:2px 0 0">请点击右侧上传编译好的 <code>ServerPilot.Agent.exe</code>，或在服务端目录运行 <code>dotnet publish Agent/ServerPilot.Agent.csproj -c Release -r win-x64 -o Agent/publish/win-x64</code>。</div>';
+    return;
+  }
+  el.innerHTML = `<div><span class="badge ok">已就绪</span> <strong>ServerPilot.Agent.exe</strong> <span class="mono">v${escapeHtml(info.version)}</span> · ${fmtBytes(info.sizeBytes)}</div>
+    <div class="footnote mono" style="margin:3px 0 0">SHA-256: ${escapeHtml((info.sha256 || '').slice(0, 24))}… · 来源: ${escapeHtml(info.source || '')}</div>`;
+}
+
+async function loadWinEnrollBinaryInfo() {
+  try {
+    const info = await api('/api/agent/binary');
+    renderWinEnrollBinaryInfo(info);
+    return info;
+  } catch (err) {
+    $('#win-enroll-bin-info').textContent = '检查失败：' + err.message;
+    return null;
+  }
+}
+
+async function pollWinEnrollStatus() {
+  if (!activeWinEnrollId || !$('#win-enroll-dialog')?.open) {
+    stopWinEnrollPoll();
+    return;
+  }
+  try {
+    const st = await api(`/api/agent/enroll/${encodeURIComponent(activeWinEnrollId)}`);
+    const cd = $('#win-enroll-countdown');
+    const live = $('#win-enroll-live');
+    if (cd) {
+      if (st.revoked) cd.textContent = '已作废';
+      else if (st.expired) cd.textContent = '已过期';
+      else if (!st.active) cd.textContent = `已完成（${st.uses}/${st.maxUses} 台）`;
+      else cd.textContent = `有效中 · 剩余 ${st.remainingSeconds} 秒 · 已接入 ${st.uses}/${st.maxUses} 台`;
+    }
+    const list = st.registered || [];
+    let hasNew = false;
+    for (const item of list) {
+      const key = `${item.serverId}@${item.enrolledAt}`;
+      if (!winEnrollSeenIds.has(key)) {
+        winEnrollSeenIds.add(key);
+        hasNew = true;
+      }
+    }
+    if (hasNew) {
+      await Promise.all([loadServers(), loadWinEnrollHistory()]);
+      const newest = list[list.length - 1];
+      toast(`Windows 主机「${newest.serverName}」(${newest.host}:${newest.port}) 已通过双向认证自动接入！`);
+      setTimeout(() => collectSnapshots([newest.serverId], { silent: true }), 1000);
+    }
+    if (live) {
+      if (list.length > 0) {
+        live.innerHTML = `<strong style="color:var(--ok,#16a34a)">已自动接入 ${list.length} 台主机：</strong>` +
+          list.map(x => `<div class="mono" style="margin-top:4px">✓ ${escapeHtml(x.serverName)} — ${escapeHtml(x.host)}:${x.port} ${x.updated ? '（已更新凭证）' : '（新增）'}</div>`).join('');
+      } else if (!st.active) {
+        live.textContent = st.revoked ? '此接入命令已手动作废。' : '接入命令已过期，请重新生成。';
+      } else {
+        live.textContent = '等待目标 Windows 执行命令并自动回传…（每 2.5 秒自动检测）';
+      }
+    }
+    if (!st.active) stopWinEnrollPoll();
+  } catch {
+    stopWinEnrollPoll();
+  }
+}
+
+async function loadWinEnrollHistory() {
+  const listEl = $('#win-enroll-history-list');
+  const sumEl = $('#win-enroll-history-summary');
+  if (!listEl) return;
+  try {
+    const items = await api('/api/agent/enroll');
+    const activeCnt = (items || []).filter(x => x.active).length;
+    if (sumEl) sumEl.textContent = `近期 / 待认领的接入票据（${activeCnt} 条待认领 · 共 ${(items || []).length} 条）`;
+    if (!items?.length) {
+      listEl.innerHTML = '<p class="footnote">暂无接入票据记录。</p>';
+      return;
+    }
+    listEl.innerHTML = items.map(t => {
+      const badge = t.active
+        ? `<span class="badge ok">待认领 · 剩 ${Math.ceil(t.remainingSeconds / 60)}m</span>`
+        : (t.revoked ? '<span class="badge">已作废</span>' : (t.uses >= t.maxUses ? '<span class="badge blue">已完成</span>' : '<span class="badge">已过期</span>'));
+      const names = (t.registered || []).map(r => `${r.serverName}(${r.host})`).join(', ');
+      return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;background:var(--surface)">
+        <div style="min-width:0;font-size:12.5px">
+          <div><span class="mono">#${escapeHtml(t.id)}</span> ${badge} <span class="footnote" style="margin-left:6px">${t.uses}/${t.maxUses} 台 · 端口 ${t.defaultPort}${t.defaultName ? ' · ' + escapeHtml(t.defaultName) : ''}</span></div>
+          ${names ? `<div class="footnote mono" style="margin:2px 0 0">已接入：${escapeHtml(names)}</div>` : `<div class="footnote" style="margin:2px 0 0">创建于 ${fmtDate(t.createdAt)}</div>`}
+        </div>
+        ${t.active ? `<button type="button" class="button danger-btn sm" data-revoke-enroll="${escapeHtml(t.id)}">作废</button>` : ''}
+      </div>`;
+    }).join('');
+  } catch (err) {
+    listEl.innerHTML = `<p class="error">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+$('#win-enroll-history-list')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-revoke-enroll]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await api(`/api/agent/enroll/${encodeURIComponent(btn.dataset.revokeEnroll)}`, { method: 'DELETE' });
+    toast('票据已作废');
+    await loadWinEnrollHistory();
+    if (activeWinEnrollId === btn.dataset.revokeEnroll) await pollWinEnrollStatus();
+  } catch (err) { toast(err.message); }
+  finally { btn.disabled = false; }
+});
+
+async function openWinEnrollDialog() {
+  stopWinEnrollPoll();
+  activeWinEnrollId = '';
+  winEnrollSeenIds = new Set();
+  $('#win-enroll-error').textContent = '';
+  $('#win-enroll-result').classList.add('hidden');
+  const urlInput = $('#win-enroll-base-url');
+  if (urlInput && !urlInput.value) urlInput.value = location.origin;
+  $('#win-enroll-dialog').showModal();
+  await Promise.all([loadWinEnrollBinaryInfo(), loadWinEnrollHistory()]);
+}
+
+$('#open-win-enroll')?.addEventListener('click', openWinEnrollDialog);
+$('#switch-to-win-enroll')?.addEventListener('click', () => {
+  $('#server-dialog').close();
+  openWinEnrollDialog();
+});
+$('#win-enroll-dialog')?.addEventListener('close', stopWinEnrollPoll);
+
+$('#win-enroll-bin-upload')?.addEventListener('change', async e => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  const form = new FormData();
+  form.append('file', file);
+  $('#win-enroll-bin-info').textContent = `正在上传 ${file.name} (${fmtBytes(file.size)})…`;
+  try {
+    const info = await api('/api/agent/binary', { method: 'POST', body: form });
+    renderWinEnrollBinaryInfo(info);
+    toast(`已更新托管 Windows Agent v${info.version}`);
+  } catch (err) {
+    $('#win-enroll-error').textContent = err.message;
+    await loadWinEnrollBinaryInfo();
+  }
+});
+
+$('#win-enroll-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target;
+  const btn = $('#win-enroll-gen-btn');
+  btn.disabled = true;
+  $('#win-enroll-error').textContent = '';
+  try {
+    const raw = Object.fromEntries(new FormData(f));
+    const res = await api('/api/agent/enroll', {
+      method: 'POST',
+      body: {
+        baseUrl: raw.baseUrl,
+        port: Number(raw.port || 9527),
+        name: raw.name || '',
+        tags: raw.tags || '',
+        ttlSeconds: Number(raw.ttlSeconds || 600),
+        maxUses: Number(raw.maxUses || 1),
+        allowOverwrite: raw.allowOverwrite === 'on',
+        insecureHub: raw.insecureHub === 'on'
+      }
+    });
+    activeWinEnrollId = res.id;
+    winEnrollSeenIds = new Set();
+    $('#win-enroll-cmd').textContent = res.command;
+    $('#win-enroll-result').classList.remove('hidden');
+    $('#win-enroll-live').textContent = '等待目标 Windows 执行命令并自动回传…（每 2.5 秒自动检测）';
+    renderWinEnrollBinaryInfo(res.binary);
+    stopWinEnrollPoll();
+    pollWinEnrollStatus();
+    loadWinEnrollHistory();
+    winEnrollPollTimer = setInterval(pollWinEnrollStatus, 2500);
+    toast('已生成双向认证一键接入命令，请复制到目标 Windows 管理员 PowerShell 执行');
+  } catch (err) {
+    $('#win-enroll-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#win-enroll-copy-btn')?.addEventListener('click', () => {
+  const cmd = $('#win-enroll-cmd')?.textContent || '';
+  if (cmd) copyText(cmd, 'PowerShell 一键接入命令已复制');
+});
+
+$('#win-enroll-revoke-btn')?.addEventListener('click', async () => {
+  if (!activeWinEnrollId) return;
+  try {
+    await api(`/api/agent/enroll/${encodeURIComponent(activeWinEnrollId)}`, { method: 'DELETE' });
+    toast('接入命令已立即作废');
+    await pollWinEnrollStatus();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
 $('#server-form').onsubmit = async e => {
   e.preventDefault();
   const f = e.target, id = f.elements.namedItem('id').value, b = e.submitter;
@@ -2035,6 +2366,17 @@ $('#server-form').onsubmit = async e => {
   $('#server-error').textContent = '';
   try {
     const data = Object.fromEntries(new FormData(f));
+    data.transport = data.transport || 'ssh';
+    data.osType = data.transport === 'agent' ? 'windows' : 'linux';
+    if (data.transport === 'agent') {
+      data.authType = 'agentToken';
+      data.username = data.username || 'agent';
+      data.password = data.agentToken || '';
+      data.privateKey = '';
+      data.passphrase = '';
+      data.sharedKeyId = '';
+    }
+    delete data.agentToken;
     data.port = Number(data.port);
     data.tryKeyboard = data.tryKeyboard === 'on';
     data.useServiceKey = data.useServiceKey === 'on';
@@ -2109,18 +2451,29 @@ $('#import-rows').onclick = e => {
 };
 
 // --- Server Row Actions & Workspace Modal ---
+const isWinHost = s => !!(s && (s.transport === 'agent' || s.osType === 'windows'));
+let activeWinSubTab = 'services';
+
 function openWorkspace(s, initialTab = 'terminal') {
   selected = s;
+  const isWin = isWinHost(s);
   $('#operation-form').reset();
   $('#operation-dialog').classList.remove('fullscreen');
   $('#toggle-workspace-fullscreen').textContent = '全屏';
   $('#operation-title').textContent = s.name;
-  $('#operation-subtitle').textContent = `${s.username}@${s.host}:${s.port}`;
+  $('#operation-subtitle').textContent = isWin ? `Windows Agent · ${s.host}:${s.port}` : `${s.username}@${s.host}:${s.port}`;
+  $('#workspace-direct-btn')?.classList.toggle('hidden', isWin || !allowDirectConnect);
+  $('#op-tab-windows-btn')?.classList.toggle('hidden', !isWin);
+  $('#op-tab-jobs-btn')?.classList.toggle('hidden', isWin);
+  $('#command-shell')?.classList.toggle('hidden', !isWin);
+  $('#command-input').placeholder = isWin ? '例如：ipconfig /all 或 Get-Service（切换上方 CMD / PowerShell）' : '例如：uname -a && df -h';
+  $('#sftp-path').placeholder = isWin ? '留空列出盘符，或输入 C:\\App' : '/etc/nginx';
   $('#command-result').textContent = '执行结果将显示在这里。';
   $('#transfer-result').textContent = '';
   $('#job-result').textContent = '';
   $('#job-output').textContent = '选中任务的状态和输出将显示在这里。';
   $('#sftp-editor').classList.add('hidden');
+  currentSftpPath = (s.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || (isWin ? '' : '/');
   populateSnippetDropdowns();
   loadStagingDatalist();
   $('#operation-dialog').showModal();
@@ -2132,14 +2485,15 @@ function switchWorkspaceTab(tab) {
   hideTermPasteBox();
   if (tab !== 'jobs') stopJobPoll();
   $$('[data-tab]').forEach(x => x.classList.toggle('active', x.dataset.tab === tab));
-  ['terminal', 'sftp', 'command', 'jobs', 'snapshot', 'transfer'].forEach(t =>
-    $('#tab-' + t).classList.toggle('hidden', t !== tab));
+  ['terminal', 'sftp', 'command', 'windows', 'jobs', 'snapshot', 'transfer'].forEach(t =>
+    $('#tab-' + t)?.classList.toggle('hidden', t !== tab));
 
   if (tab === 'terminal') {
     if (!termWs || termWs.readyState > 1) connectTerminal();
     else fitTerminal();
   }
-  if (tab === 'sftp') loadSftpDir(currentSftpPath || '/');
+  if (tab === 'sftp') loadSftpDir(currentSftpPath ?? (isWinHost(selected) ? '' : '/'));
+  if (tab === 'windows') loadWindowsOpsSub(activeWinSubTab);
   if (tab === 'jobs') loadJobs();
   if (tab === 'snapshot') renderSnapshotTab();
 }
@@ -2194,7 +2548,7 @@ async function runServerAction(s, action, btn = null) {
       else openWorkspace(s, 'terminal');
     }
     if (action === 'sftp') {
-      const defPath = (s.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || '/';
+      const defPath = (s.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || (isWinHost(s) ? '' : '/');
       if (window.SPWorkspace) window.SPWorkspace.openServer(s, { mode: 'sftp', path: defPath });
       else { currentSftpPath = defPath; openWorkspace(s, 'sftp'); }
     }
@@ -2269,10 +2623,11 @@ function renderQuickJumpList(query = '') {
     const statusDot = s.disabled
       ? '<span class="badge">已禁用</span>'
       : (snap ? (snap.online ? '<span class="badge ok">在线</span>' : '<span class="badge danger">离线</span>') : '');
+    const isAgent = s.transport === 'agent';
     return `<div class="quick-jump-item${idx === 0 ? ' active' : ''}" data-qj-id="${s.id}">
       <div style="min-width:0">
         <div class="server-name">${escapeHtml(s.name)} ${statusDot}</div>
-        <div class="server-sub mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}${s.region ? ' · ' + escapeHtml(s.region) : ''}</div>
+        <div class="server-sub mono">${isAgent ? 'agent://' + escapeHtml(s.host) + ':' + s.port : escapeHtml(s.username) + '@' + escapeHtml(s.host) + ':' + s.port}${s.region ? ' · ' + escapeHtml(s.region) : ''}</div>
       </div>
       <div class="quick-jump-actions">
         ${s.disabled
@@ -2280,7 +2635,7 @@ function renderQuickJumpList(query = '') {
              <button type="button" class="button secondary sm" data-qj-act="edit" data-qj-id="${s.id}">编辑</button>`
           : `<button type="button" class="button primary sm" data-qj-act="terminal" data-qj-id="${s.id}">工作台</button>
              <button type="button" class="button secondary sm" data-qj-act="toggle-disable" data-qj-id="${s.id}">禁用</button>
-             ${allowDirectConnect ? `<button type="button" class="button secondary sm" data-qj-act="direct" data-qj-id="${s.id}">直连</button>` : ''}`}
+             ${allowDirectConnect && !isAgent ? `<button type="button" class="button secondary sm" data-qj-act="direct" data-qj-id="${s.id}">直连</button>` : ''}`}
       </div>
     </div>`;
   }).join('');
@@ -2640,8 +2995,29 @@ $('#term-send-snippet').onclick = () => {
   xterm?.focus();
 };
 
-// --- Visual SFTP File Browser ---
+// --- Visual SFTP / Windows File Browser ---
+function joinRemotePath(base, name, isWin) {
+  if (isWin) {
+    if (!base) return name;
+    return base.endsWith('\\') ? base + name : base + '\\' + name;
+  }
+  return base === '/' ? '/' + name : base.replace(/\/+$/, '') + '/' + name;
+}
+
 function renderBreadcrumbs(path) {
+  if (isWinHost(selected)) {
+    let html = `<button type="button" data-crumb="">此电脑 (盘符)</button>`;
+    if (path) {
+      const parts = path.replace(/\//g, '\\').split('\\').filter(Boolean);
+      let acc = '';
+      for (let i = 0; i < parts.length; i++) {
+        acc = i === 0 ? parts[0] + '\\' : (acc.endsWith('\\') ? acc + parts[i] : acc + '\\' + parts[i]);
+        html += `<span>\\</span><button type="button" data-crumb="${escapeHtml(acc)}">${escapeHtml(parts[i])}</button>`;
+      }
+    }
+    $('#sftp-breadcrumbs').innerHTML = html;
+    return;
+  }
   const parts = path.split('/').filter(Boolean);
   let html = `<button type="button" data-crumb="/">/</button>`;
   let acc = '';
@@ -2654,15 +3030,16 @@ function renderBreadcrumbs(path) {
 
 async function loadSftpDir(path) {
   if (!selected) return;
-  const target = (path || '/').trim() || '/';
+  const isWin = isWinHost(selected);
+  const target = isWin ? (path ?? '').trim() : ((path || '/').trim() || '/');
   $('#sftp-status').textContent = '加载目录中…';
   try {
     const r = await api(`/api/servers/${selected.id}/sftp/list`, { method: 'POST', body: { remotePath: target } });
-    currentSftpPath = r.path;
-    $('#sftp-path').value = r.path;
-    $('#sftp-up').disabled = !r.parentPath;
-    $('#sftp-up').dataset.parent = r.parentPath || '';
-    renderBreadcrumbs(r.path);
+    currentSftpPath = r.path ?? '';
+    $('#sftp-path').value = currentSftpPath;
+    $('#sftp-up').disabled = r.parentPath == null;
+    $('#sftp-up').dataset.parent = r.parentPath ?? '';
+    renderBreadcrumbs(currentSftpPath);
     $('#sftp-rows').innerHTML = r.entries.length
       ? r.entries.map(e => `<tr>
           <td>
@@ -2693,7 +3070,7 @@ async function loadSftpDir(path) {
 $('#sftp-go').onclick = () => loadSftpDir($('#sftp-path').value);
 $('#sftp-path').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); loadSftpDir($('#sftp-path').value); } });
 $('#sftp-refresh').onclick = () => loadSftpDir(currentSftpPath);
-$('#sftp-up').onclick = () => { if ($('#sftp-up').dataset.parent) loadSftpDir($('#sftp-up').dataset.parent); };
+$('#sftp-up').onclick = () => { if (!$('#sftp-up').disabled) loadSftpDir($('#sftp-up').dataset.parent); };
 $('#sftp-breadcrumbs').onclick = e => {
   const b = e.target.closest('button[data-crumb]');
   if (b) loadSftpDir(b.dataset.crumb);
@@ -2701,9 +3078,11 @@ $('#sftp-breadcrumbs').onclick = e => {
 
 $('#sftp-mkdir').onclick = async () => {
   if (!selected) return;
+  const isWin = isWinHost(selected);
+  if (isWin && !currentSftpPath) return toast('请先进入某个盘符目录后再新建文件夹');
   const name = prompt('输入新文件夹名称：');
   if (!name || !name.trim()) return;
-  const full = currentSftpPath === '/' ? '/' + name.trim() : currentSftpPath + '/' + name.trim();
+  const full = joinRemotePath(currentSftpPath, name.trim(), isWin);
   try {
     await api(`/api/servers/${selected.id}/sftp/mkdir`, { method: 'POST', body: { remotePath: full } });
     toast('目录已创建');
@@ -2800,8 +3179,11 @@ $('#sftp-rows').onclick = async e => {
     const oldPath = renBtn.dataset.sftpRename;
     const nextName = prompt('输入新名称：', renBtn.dataset.name);
     if (!nextName || !nextName.trim() || nextName.trim() === renBtn.dataset.name) return;
-    const parent = oldPath.slice(0, oldPath.lastIndexOf('/')) || '/';
-    const newPath = parent === '/' ? '/' + nextName.trim() : parent + '/' + nextName.trim();
+    const isWin = isWinHost(selected);
+    const sep = isWin ? '\\' : '/';
+    const lastSep = oldPath.lastIndexOf(sep);
+    const parent = lastSep >= 0 ? oldPath.slice(0, lastSep) : (isWin ? '' : '/');
+    const newPath = joinRemotePath(isWin && /^[A-Za-z]:$/.test(parent) ? parent + '\\' : (parent || '/'), nextName.trim(), isWin);
     try {
       await api(`/api/servers/${selected.id}/sftp/rename`, { method: 'POST', body: { oldPath, newPath } });
       toast('已重命名');
@@ -2836,11 +3218,12 @@ $('#run-command').onclick = async e => {
   if (!command.trim()) return toast('请输入命令');
   e.target.disabled = true;
   $('#command-result').textContent = '正在执行，请稍候…';
+  const shell = isWinHost(selected) ? ($('#command-shell')?.value || 'cmd') : null;
   try {
     const r = await runWithGuard(
       confirmDangerous => api(`/api/servers/${selected.id}/execute`, {
         method: 'POST',
-        body: { command, timeoutSeconds: Number($('#command-timeout').value), confirmDangerous }
+        body: { command, timeoutSeconds: Number($('#command-timeout').value), confirmDangerous, shell }
       }),
       command,
       `${selected.name} (${selected.host})`
@@ -2850,6 +3233,145 @@ $('#run-command').onclick = async e => {
     $('#command-result').textContent = err.message;
   } finally { e.target.disabled = false; }
 };
+
+// --- Windows Native Operations Tab (Services, Processes, Ports, Events, Tasks) ---
+async function loadWindowsOpsSub(sub) {
+  if (!selected || !isWinHost(selected)) return;
+  activeWinSubTab = sub;
+  $$('[data-win-sub]').forEach(b => b.classList.toggle('active', b.dataset.winSub === sub));
+  const isEv = sub === 'events';
+  $('#win-event-log')?.classList.toggle('hidden', !isEv);
+  $('#win-event-level')?.classList.toggle('hidden', !isEv);
+  const filter = ($('#win-ops-filter')?.value || '').trim();
+  const statusEl = $('#win-ops-status');
+  const headEl = $('#win-ops-head');
+  const rowsEl = $('#win-ops-rows');
+  statusEl.textContent = '加载中…';
+  rowsEl.innerHTML = '';
+
+  try {
+    if (sub === 'services') {
+      headEl.innerHTML = '<tr><th>服务名</th><th>显示名称</th><th>状态</th><th>启动类型</th><th>操作</th></tr>';
+      const qs = filter ? `?unit=${encodeURIComponent(filter)}` : '';
+      const r = await api(`/api/servers/${selected.id}/services${qs}`);
+      const units = r.units || [];
+      statusEl.textContent = `共 ${units.length} 个 Windows 服务`;
+      rowsEl.innerHTML = units.slice(0, 300).map(u => `<tr>
+        <td class="mono" style="font-size:12px">${escapeHtml(u.unit)}</td>
+        <td>${escapeHtml(u.description)}</td>
+        <td><span class="badge ${u.active === 'active' ? 'ok' : ''}">${escapeHtml(u.sub)}</span></td>
+        <td style="font-size:12px">${escapeHtml(u.load)}</td>
+        <td><div class="row-actions">
+          ${u.active !== 'active' ? `<button type="button" class="link-button" data-win-svc="${escapeHtml(u.unit)}" data-act="start">启动</button>` : `<button type="button" class="link-button" data-win-svc="${escapeHtml(u.unit)}" data-act="restart">重启</button><button type="button" class="link-button danger" data-win-svc="${escapeHtml(u.unit)}" data-act="stop">停止</button>`}
+        </div></td>
+      </tr>`).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">无匹配服务</td></tr>';
+    } else if (sub === 'processes') {
+      headEl.innerHTML = '<tr><th>PID</th><th>进程名</th><th>内存 (MB)</th><th>CPU (s)</th><th>路径</th><th>操作</th></tr>';
+      const qs = new URLSearchParams({ limit: '100' });
+      if (filter) qs.set('filter', filter);
+      const r = await api(`/api/servers/${selected.id}/processes?${qs}`);
+      const list = r.processes || [];
+      statusEl.textContent = `共 ${list.length} 个进程（按内存降序）`;
+      rowsEl.innerHTML = list.map(p => `<tr>
+        <td class="mono">${p.pid}</td>
+        <td><strong>${escapeHtml(p.name)}</strong>${p.windowTitle ? `<div class="footnote" style="margin:0">${escapeHtml(p.windowTitle)}</div>` : ''}</td>
+        <td class="mono">${p.memoryMb}</td>
+        <td class="mono">${p.cpuSeconds}</td>
+        <td class="mono" style="font-size:11.5px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(p.path || '')}">${escapeHtml(p.path || '—')}</td>
+        <td><button type="button" class="link-button danger" data-win-kill="${p.pid}" data-name="${escapeHtml(p.name)}">结束</button></td>
+      </tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px">无匹配进程</td></tr>';
+    } else if (sub === 'ports') {
+      headEl.innerHTML = '<tr><th>协议</th><th>本地地址</th><th>远端地址</th><th>状态</th><th>PID / 进程</th></tr>';
+      const qs = filter ? `?filter=${encodeURIComponent(filter)}` : '';
+      const r = await api(`/api/servers/${selected.id}/ports${qs}`);
+      const list = r.ports || [];
+      statusEl.textContent = `共 ${list.length} 条 TCP/UDP 端口记录`;
+      rowsEl.innerHTML = list.slice(0, 400).map(p => `<tr>
+        <td><span class="badge">${escapeHtml(p.protocol)}</span></td>
+        <td class="mono" style="font-size:12px">${escapeHtml(p.localAddress)}:${p.localPort}</td>
+        <td class="mono" style="font-size:12px">${escapeHtml(p.remoteAddress)}:${p.remotePort}</td>
+        <td><span class="badge ${p.state === 'Listen' ? 'ok' : ''}">${escapeHtml(p.state)}</span></td>
+        <td style="font-size:12px" title="${escapeHtml(p.executablePath || '')}"><span class="mono">${p.pid}</span> · ${escapeHtml(p.processName)}</td>
+      </tr>`).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">无匹配端口</td></tr>';
+    } else if (sub === 'events') {
+      headEl.innerHTML = '<tr><th>时间</th><th>级别</th><th>来源 / ID</th><th>详情</th></tr>';
+      const qs = new URLSearchParams({ logName: $('#win-event-log')?.value || 'System', maxCount: '60' });
+      const lv = $('#win-event-level')?.value;
+      if (lv) qs.set('level', lv);
+      if (filter) qs.set('provider', filter);
+      const r = await api(`/api/servers/${selected.id}/event-logs?${qs}`);
+      const list = r.events || [];
+      statusEl.textContent = `${r.logName} 日志最近 ${list.length} 条`;
+      rowsEl.innerHTML = list.map(ev => `<tr>
+        <td class="mono" style="font-size:11.5px;white-space:nowrap">${escapeHtml(ev.timeCreated)}</td>
+        <td><span class="badge ${/error|critical|错误|严重/i.test(ev.level) ? 'danger' : (/warn|警告/i.test(ev.level) ? 'warn' : '')}">${escapeHtml(ev.level)}</span></td>
+        <td style="font-size:12px">${escapeHtml(ev.provider)} <span class="mono">#${ev.eventId}</span></td>
+        <td style="font-size:12px;max-width:420px;word-break:break-word">${escapeHtml(ev.message)}</td>
+      </tr>`).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:20px">无匹配事件日志</td></tr>';
+    } else if (sub === 'tasks') {
+      headEl.innerHTML = '<tr><th>任务名</th><th>状态</th><th>下次运行</th><th>上次结果</th><th>操作</th></tr>';
+      const qs = filter ? `?filter=${encodeURIComponent(filter)}` : '';
+      const r = await api(`/api/servers/${selected.id}/tasks${qs}`);
+      const list = r.tasks || [];
+      statusEl.textContent = `共 ${list.length} 个计划任务`;
+      rowsEl.innerHTML = list.map(t => `<tr>
+        <td class="mono" style="font-size:12px" title="${escapeHtml(t.taskToRun)}">${escapeHtml(t.name)}</td>
+        <td><span class="badge">${escapeHtml(t.status)}</span></td>
+        <td style="font-size:12px">${escapeHtml(t.nextRunTime)}</td>
+        <td class="mono" style="font-size:12px">${escapeHtml(t.lastResult)}</td>
+        <td><div class="row-actions">
+          <button type="button" class="link-button" data-win-task="${escapeHtml(t.name)}" data-act="run">运行</button>
+          <button type="button" class="link-button" data-win-task="${escapeHtml(t.name)}" data-act="enable">启用</button>
+          <button type="button" class="link-button danger" data-win-task="${escapeHtml(t.name)}" data-act="disable">禁用</button>
+        </div></td>
+      </tr>`).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px">无匹配计划任务</td></tr>';
+    }
+  } catch (err) {
+    statusEl.textContent = err.message;
+    toast(err.message);
+  }
+}
+
+$$('[data-win-sub]').forEach(b => b.onclick = () => loadWindowsOpsSub(b.dataset.winSub));
+$('#win-ops-refresh')?.addEventListener('click', () => loadWindowsOpsSub(activeWinSubTab));
+$('#win-event-log')?.addEventListener('change', () => loadWindowsOpsSub('events'));
+$('#win-event-level')?.addEventListener('change', () => loadWindowsOpsSub('events'));
+$('#win-ops-filter')?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); loadWindowsOpsSub(activeWinSubTab); } });
+$('#win-ops-rows')?.addEventListener('click', async e => {
+  if (!selected) return;
+  const svcBtn = e.target.closest('[data-win-svc]');
+  if (svcBtn) {
+    const serviceName = svcBtn.dataset.winSvc, action = svcBtn.dataset.act;
+    if (!confirm(`确认对服务「${serviceName}」执行 ${action}？`)) return;
+    try {
+      const r = await api(`/api/servers/${selected.id}/services/control`, { method: 'POST', body: { serviceName, action, confirmDangerous: true } });
+      toast(r.message || '操作成功');
+      await loadWindowsOpsSub('services');
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  const killBtn = e.target.closest('[data-win-kill]');
+  if (killBtn) {
+    const pid = Number(killBtn.dataset.winKill), name = killBtn.dataset.name;
+    if (!confirm(`确认强制结束进程「${name}」(PID ${pid})？`)) return;
+    try {
+      const r = await api(`/api/servers/${selected.id}/processes/kill`, { method: 'POST', body: { pid, confirmDangerous: true } });
+      toast(r.message || '进程已终止');
+      await loadWindowsOpsSub('processes');
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  const taskBtn = e.target.closest('[data-win-task]');
+  if (taskBtn) {
+    const taskName = taskBtn.dataset.winTask, action = taskBtn.dataset.act;
+    if (!confirm(`确认对计划任务「${taskName}」执行 ${action}？`)) return;
+    try {
+      const r = await api(`/api/servers/${selected.id}/tasks/control`, { method: 'POST', body: { taskName, action, confirmDangerous: true } });
+      toast(r.message || '操作成功');
+      await loadWindowsOpsSub('tasks');
+    } catch (err) { toast(err.message); }
+  }
+});
 
 // --- Background Jobs (Kill + Auto Poll + Cleanup) ---
 function stopJobPoll() {
@@ -6182,7 +6704,9 @@ window.SPCore = {
       currentSessionMeta = {
         externalAuthEnabled: !!session.externalAuthEnabled,
         externalAuthName: session.externalAuthName || '',
-        externalAuthApprovals: !!session.externalAuthApprovals
+        externalAuthApprovals: !!session.externalAuthApprovals,
+        offlineEmergencyReady: !!session.offlineEmergencyReady,
+        offlineEmergencyHasKms: !!session.offlineEmergencyHasKms
       };
     }
     if (session.authenticated) {

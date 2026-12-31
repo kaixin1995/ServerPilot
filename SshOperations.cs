@@ -16,28 +16,44 @@ namespace ServerPilot;
 public sealed record CommandResult(int? ExitCode, string? ExitSignal, string Stdout, string Stderr, bool OutputTruncated);
 public sealed record TextReadResult(string Content, long Size, long Offset, long BytesRead, long? NextOffset, bool IsBinary, string? Sha256 = null);
 
-public sealed class TerminalSession : IDisposable
+public abstract class TerminalSession : IDisposable
+{
+    public abstract int Read(byte[] buffer, int offset, int count);
+    public abstract void Write(byte[] buffer, int offset, int count);
+    public abstract void Resize(int cols, int rows);
+    public abstract void Dispose();
+}
+
+public sealed class SshTerminalSession : TerminalSession
 {
     public SshClient Client { get; }
     public ShellStream Stream { get; }
     private readonly IDisposable? _tunnel;
     private int _disposed;
 
-    internal TerminalSession(SshClient client, ShellStream stream, IDisposable? tunnel)
+    internal SshTerminalSession(SshClient client, ShellStream stream, IDisposable? tunnel)
     {
         Client = client;
         Stream = stream;
         _tunnel = tunnel;
     }
 
-    public void Resize(int cols, int rows)
+    public override int Read(byte[] buffer, int offset, int count) => Stream.Read(buffer, offset, count);
+
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        Stream.Write(buffer, offset, count);
+        Stream.Flush();
+    }
+
+    public override void Resize(int cols, int rows)
     {
         var c = (uint)Math.Clamp(cols, 20, 400);
         var r = (uint)Math.Clamp(rows, 5, 200);
         try { Stream.ChangeWindowSize(c, r, 0, 0); } catch { }
     }
 
-    public void Dispose()
+    public override void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { Stream.Dispose(); } catch { }
@@ -66,6 +82,7 @@ public sealed class SshOperations : IDisposable
     private readonly ExternalAuthService externalAuth;
     private readonly ZeroGateKmsAndSshCaService zgSecurity;
     private readonly StagingDownloadTokenService downloadTokens;
+    private readonly AgentOperations agent;
     private readonly ILogger<SshOperations> logger;
 
     private sealed class ServerAlertState
@@ -82,7 +99,7 @@ public sealed class SshOperations : IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _authKeyLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _evictionTimer;
 
-    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, PushApprovalService pushApprovals, ExternalAuthService externalAuth, ZeroGateKmsAndSshCaService zgSecurity, StagingDownloadTokenService downloadTokens, ILogger<SshOperations> logger)
+    public SshOperations(ServerStore store, AppOptions options, VaultKeyManager vault, TierVaultManager tierVault, PanelSecurityService security, NotificationService notifications, CommandApprovalService approvals, PushApprovalService pushApprovals, ExternalAuthService externalAuth, ZeroGateKmsAndSshCaService zgSecurity, StagingDownloadTokenService downloadTokens, AgentOperations agent, ILogger<SshOperations> logger)
     {
         this.store = store;
         this.options = options;
@@ -95,10 +112,18 @@ public sealed class SshOperations : IDisposable
         this.externalAuth = externalAuth;
         this.zgSecurity = zgSecurity;
         this.downloadTokens = downloadTokens;
+        this.agent = agent;
         this.logger = logger;
+        this.agent.ConfigureHostBridge(OpenJumpTunnelForTarget, GuardServerAccess, EnsureCommandAllowedAsync);
         ReloadSnapshotsFromStore();
         store.ServerChanged += InvalidateServerPool;
         _evictionTimer = new Timer(_ => EvictIdle(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
+    }
+
+    internal (string Host, int Port, IDisposable? Tunnel) OpenJumpTunnelForTarget(StoredServer target)
+    {
+        var tunnel = BuildJumpTunnel(target);
+        return (tunnel?.BoundHost ?? target.View.Host, tunnel?.BoundPort ?? target.View.Port, tunnel);
     }
 
     public void ReloadSnapshotsFromStore(HashSet<string>? onlyServerIds = null)
@@ -135,6 +160,7 @@ public sealed class SshOperations : IDisposable
             _snapshots.TryRemove(sid, out _);
             lock (_alertStateLock) { _alertStates.TryRemove(sid, out _); }
         }
+        agent.CloseConnectionsForServers(serverIds);
     }
 
     public void CloseAllConnectionsForSeal()
@@ -143,6 +169,7 @@ public sealed class SshOperations : IDisposable
             if (_sshSlots.TryRemove(k, out var slot)) try { slot.Dispose(); } catch { }
         foreach (var k in _sftpPool.Keys.ToList())
             if (_sftpPool.TryRemove(k, out var st)) while (st.TryPop(out var item)) try { item.Dispose(); } catch { }
+        agent.CloseAllConnectionsForSeal();
         zgSecurity.ClearSshCertCache();
         _snapshots.Clear();
         lock (_alertStateLock) { _alertStates.Clear(); }
@@ -692,6 +719,8 @@ public sealed class SshOperations : IDisposable
     private async Task<T> Logged<T>(string serverId, string actor, string action, Func<StoredServer, Task<T>> perform, string? detail = null, Func<T, int?>? exitCodeSelector = null, bool alwaysRecordDetail = false)
     {
         var server = store.Get(serverId);
+        if (server.View.Transport != "ssh")
+            throw new NotSupportedException("SSH 一机一密轮换仅适用于 Linux SSH 服务器；Windows Agent 可在目标机使用 --rotate-token 轮换随机密钥。");
         GuardServerAccess(server, actor);
         var sw = Stopwatch.StartNew();
         try
@@ -710,17 +739,25 @@ public sealed class SshOperations : IDisposable
         }
     }
 
-    // --- Core SSH Ops ---
-    public Task<ConnectionTestResult> Test(string id, string actor) => Logged(id, actor, "ssh.test", async s =>
+    // --- Core SSH / Windows Agent Ops ---
+    public Task<ConnectionTestResult> Test(string id, string actor)
     {
-        var sw = Stopwatch.StartNew();
-        await ExecuteCoreAsync(s, ":", 15, CancellationToken.None);
-        sw.Stop();
-        return new ConnectionTestResult(true, s.View.Name, sw.ElapsedMilliseconds);
-    });
+        var srv = store.Get(id);
+        if (srv.View.Transport == "agent")
+            return agent.TestAsync(srv, actor);
+        return Logged(id, actor, "ssh.test", async s =>
+        {
+            var sw = Stopwatch.StartNew();
+            await ExecuteCoreAsync(s, ":", 15, CancellationToken.None);
+            sw.Stop();
+            return new ConnectionTestResult(true, s.View.Name, sw.ElapsedMilliseconds);
+        });
+    }
 
-    public Task<ProbeResult> Probe(string host, int port)
+    public Task<ProbeResult> Probe(string host, int port, string? transport = null)
     {
+        if (string.Equals(transport, "agent", StringComparison.OrdinalIgnoreCase))
+            return agent.ProbeAsync(host, port);
         if (string.IsNullOrWhiteSpace(host) || host.Length > 255 || host.Any(char.IsWhiteSpace) || host.Contains('/') || host.Contains('@') || port is < 1 or > 65535)
             throw new ArgumentException("服务器地址或端口无效。");
         return Task.Run(() =>
@@ -735,12 +772,14 @@ public sealed class SshOperations : IDisposable
         });
     }
 
-    public async Task<CommandResult> Execute(string id, string command, int seconds, string actor, CancellationToken ct, bool confirmDangerous = false)
+    public async Task<CommandResult> Execute(string id, string command, int seconds, string actor, CancellationToken ct, bool confirmDangerous = false, string? shell = null, string? workingDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(command) || command.Length > 32768) throw new ArgumentException("命令为空或过长。");
         if (seconds is < 1 or > 1800) throw new ArgumentException("超时应在 1–1800 秒之间。");
         var stored = store.Get(id);
-        await EnsureCommandAllowedAsync(stored.View.Name, command, actor, confirmDangerous, ct);
+        if (stored.View.Transport == "agent")
+            return await agent.ExecuteAsync(stored, command, seconds, actor, ct, confirmDangerous, shell, workingDirectory);
+        await EnsureCommandAllowedAsync(stored.View.Name, command, actor, confirmDangerous, stored.View.OsType, ct);
         return await ExecuteLoggedUnchecked(id, command, seconds, actor, ct);
     }
 
@@ -768,12 +807,16 @@ public sealed class SshOperations : IDisposable
         return res;
     }
 
-    internal async Task EnsureCommandAllowedAsync(string serverLabel, string command, string actor, bool confirmDangerous, CancellationToken ct = default)
+    internal Task EnsureCommandAllowedAsync(string serverLabel, string command, string actor, bool confirmDangerous, CancellationToken ct = default)
+        => EnsureCommandAllowedAsync(serverLabel, command, actor, confirmDangerous, "linux", ct);
+
+    internal async Task EnsureCommandAllowedAsync(string serverLabel, string command, string actor, bool confirmDangerous, string osType, CancellationToken ct = default)
     {
+        var isWindows = string.Equals(osType, "windows", StringComparison.OrdinalIgnoreCase);
         var isMcp = actor.StartsWith("mcp:", StringComparison.OrdinalIgnoreCase);
         if (isMcp)
         {
-            var bypassMatch = CommandGuard.EvaluateSshBypass(command);
+            var bypassMatch = isWindows ? CommandGuard.EvaluateWindowsBypass(command) : CommandGuard.EvaluateSshBypass(command);
             if (bypassMatch is not null)
             {
                 var bypassAnalysis = CommandExplainer.Explain(command, bypassMatch);
@@ -781,15 +824,15 @@ public sealed class SshOperations : IDisposable
                     ? $"[L1-防绕过] {bypassMatch.Rule} · 含义：{bypassAnalysis.Summary} · 影响：{bypassAnalysis.Impact} | 命令：{command}"
                     : $"[L1-防绕过] {bypassMatch.Rule} · 含义：{bypassAnalysis.Summary} · 影响：{bypassAnalysis.Impact}";
                 store.Audit(actor, serverLabel, "security.anti_bypass", "blocked", bypassDetail, alwaysRecordDetail: true);
-                notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 绕过面板直连/操作 SSH 密钥（{serverLabel}）",
+                notifications.Fire("security", $"🚨 安全拦截：已阻止 AI 绕过面板直连/操作凭据（{serverLabel}）",
                     $"来源：{actor}\n含义：{bypassAnalysis.Summary}\n影响：{bypassAnalysis.Impact}\n规则：{bypassMatch.Rule}\n原命令：{ServerStore.RedactDetail(command)}", highPriority: true);
                 throw new CommandGuardException(
-                    $"[L1 安全强制拦截 - {bypassMatch.Rule}] {bypassMatch.Reason}（禁止 AI 绕过 ServerPilot 创建密钥或建立直连，不可审批绕过。）",
+                    $"[L1 安全强制拦截 - {bypassMatch.Rule}] {bypassMatch.Reason}（禁止 AI 绕过 ServerPilot 获取凭据或建立直连，不可审批绕过。）",
                     "L1", bypassMatch.Rule, bypassAnalysis.Summary, bypassAnalysis.Impact);
             }
         }
         if (!store.GetCommandGuardEnabled()) return;
-        var match = CommandGuard.Evaluate(command, true, store.GetCommandGuardCustomRules());
+        var match = CommandGuard.Evaluate(command, true, store.GetCommandGuardCustomRules(), osType);
         if (match is null) return;
 
         var analysis = CommandExplainer.Explain(command, match);
@@ -920,10 +963,12 @@ public sealed class SshOperations : IDisposable
         return (Encoding.UTF8.GetString(buffer.ToArray()), truncated);
     }
 
-    // --- WebSSH Interactive Terminal ---
-    public TerminalSession OpenTerminal(string id, int cols, int rows, string actor)
+    // --- WebSSH / Windows ConPTY Interactive Terminal ---
+    public TerminalSession OpenTerminal(string id, int cols, int rows, string actor, string? shell = null)
     {
         var server = store.Get(id);
+        if (server.View.Transport == "agent")
+            return agent.OpenTerminalAsync(server, cols, rows, actor, shell).GetAwaiter().GetResult();
         GuardServerAccess(server, actor, countTowardBurst: true);
         var c = (uint)Math.Clamp(cols, 20, 400);
         var r = (uint)Math.Clamp(rows, 5, 200);
@@ -937,7 +982,7 @@ public sealed class SshOperations : IDisposable
             client.Connect();
             var stream = client.CreateShellStream("xterm-256color", c, r, 0, 0, 65536);
             store.Audit(actor, server.View.Name, "ssh.terminal", "success");
-            return new TerminalSession(client, stream, tunnel);
+            return new SshTerminalSession(client, stream, tunnel);
         }
         catch
         {
@@ -968,6 +1013,38 @@ public sealed class SshOperations : IDisposable
                 null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "服务器已禁用，跳过扫描");
         }
         GuardServerAccess(server, actor, countTowardBurst: actor.StartsWith("mcp", StringComparison.OrdinalIgnoreCase));
+        if (server.View.Transport == "agent")
+        {
+            var agentSw = Stopwatch.StartNew();
+            try
+            {
+                var snap = await agent.CollectSnapshotDataAsync(server, actor, lite, ct);
+                if (lite && _snapshots.TryGetValue(server.View.Id, out var prevAgent) && prevAgent.Online)
+                {
+                    snap = snap with
+                    {
+                        ListeningPortsCount = prevAgent.ListeningPortsCount,
+                        ListeningPorts = prevAgent.ListeningPorts,
+                        FailedServices = prevAgent.FailedServices
+                    };
+                }
+                _snapshots[server.View.Id] = snap;
+                store.SaveSnapshot(snap);
+                UpdateAlertStateOnOnline(server.View, snap.LatencyMs, snap.MemPercent, snap.DiskPercent);
+                return snap;
+            }
+            catch (Exception e)
+            {
+                agentSw.Stop();
+                var snap = new ServerSnapshot(
+                    server.View.Id, server.View.Name, false, agentSw.ElapsedMilliseconds, DateTimeOffset.UtcNow.ToString("O"),
+                    null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, Errors.Public(e));
+                _snapshots[server.View.Id] = snap;
+                store.SaveSnapshot(snap);
+                UpdateAlertStateOnOffline(server.View, Errors.Public(e));
+                return snap;
+            }
+        }
         _snapshots.TryGetValue(server.View.Id, out var prev);
         var hasRecentNetBaseline = lite && prev is { Online: true, NetRxTotalBytes: not null, NetTxTotalBytes: not null }
             && DateTimeOffset.TryParse(prev.CheckedAt, out var prevCheckedAt)
@@ -1342,8 +1419,41 @@ public sealed class SshOperations : IDisposable
             }
         }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
+    private void UpdateAlertStateOnOnline(ServerView view, long latencyMs, double? memPct, double? diskPct)
+    {
+        bool fireRecoveredOnline = false, fireResourceAlert = false, fireResourceRecovered = false;
+        lock (_alertStateLock)
+        {
+            var alertState = _alertStates.GetOrAdd(view.Id, _ => new ServerAlertState());
+            if (alertState.Online == false) fireRecoveredOnline = true;
+            alertState.Online = true;
+            var overHigh = (diskPct.HasValue && diskPct.Value >= 90) || (memPct.HasValue && memPct.Value >= 90);
+            var belowRecover = (!diskPct.HasValue || diskPct.Value < 85) && (!memPct.HasValue || memPct.Value < 85);
+            if (!alertState.ResourceAlertActive && overHigh) { alertState.ResourceAlertActive = true; fireResourceAlert = true; }
+            else if (alertState.ResourceAlertActive && belowRecover) { alertState.ResourceAlertActive = false; fireResourceRecovered = true; }
+        }
+        if (fireRecoveredOnline)
+            notifications.Fire("alert", $"服务器已恢复在线：{view.Name}", $"主机 {view.Host}:{view.Port} 已恢复连接（延迟 {latencyMs}ms）。");
+        if (fireResourceAlert)
+            notifications.Fire("resource", $"服务器资源告警：{view.Name}", $"内存：{memPct?.ToString("0.0") ?? "-"}%，磁盘：{diskPct?.ToString("0.0") ?? "-"}%");
+        else if (fireResourceRecovered)
+            notifications.Fire("resource", $"服务器资源告警已恢复：{view.Name}", $"内存：{memPct?.ToString("0.0") ?? "-"}%，磁盘：{diskPct?.ToString("0.0") ?? "-"}%");
+    }
+
+    private void UpdateAlertStateOnOffline(ServerView view, string error)
+    {
+        bool fireOffline = false;
+        lock (_alertStateLock)
+        {
+            var alertState = _alertStates.GetOrAdd(view.Id, _ => new ServerAlertState());
+            if (alertState.Online != false) { alertState.Online = false; fireOffline = true; }
+        }
+        if (fireOffline)
+            notifications.Fire("alert", $"服务器离线告警：{view.Name}", $"主机 {view.Host}:{view.Port} 连接失败：{error}");
+    }
+
     // --- Batch Execute ---
-    public async Task<BatchExecuteResult> BatchExecute(List<ServerView> targets, string command, int timeoutSeconds, string actor, CancellationToken ct, bool confirmDangerous = false)
+    public async Task<BatchExecuteResult> BatchExecute(List<ServerView> targets, string command, int timeoutSeconds, string actor, CancellationToken ct, bool confirmDangerous = false, string? shell = null)
     {
         if (string.IsNullOrWhiteSpace(command) || command.Length > 32768) throw new ArgumentException("命令为空或过长。");
         if (timeoutSeconds is < 1 or > 1800) throw new ArgumentException("超时应在 1–1800 秒之间。");
@@ -1351,7 +1461,10 @@ public sealed class SshOperations : IDisposable
         if (targets.Count == 0) throw new ArgumentException("未匹配到启用的目标服务器（已禁用的服务器不会执行）。");
 
         var targetLabel = targets.Count == 1 ? targets[0].Name : $"批量({targets.Count}台)";
-        await EnsureCommandAllowedAsync(targetLabel, command, actor, confirmDangerous, ct);
+        if (targets.Any(t => t.OsType != "windows"))
+            await EnsureCommandAllowedAsync(targetLabel, command, actor, confirmDangerous, "linux", ct);
+        if (targets.Any(t => t.OsType == "windows"))
+            await EnsureCommandAllowedAsync(targetLabel, command, actor, confirmDangerous, "windows", ct);
 
         using var sem = new SemaphoreSlim(6);
         var tasks = targets.Select(async srv =>
@@ -1360,7 +1473,16 @@ public sealed class SshOperations : IDisposable
             var sw = Stopwatch.StartNew();
             try
             {
-                var r = await ExecuteLoggedUnchecked(srv.Id, command, timeoutSeconds, actor, ct);
+                CommandResult r;
+                if (srv.Transport == "agent")
+                {
+                    var stored = store.Get(srv.Id);
+                    r = await agent.ExecuteAsync(stored, command, timeoutSeconds, actor, ct, confirmDangerous: true, shell: shell);
+                }
+                else
+                {
+                    r = await ExecuteLoggedUnchecked(srv.Id, command, timeoutSeconds, actor, ct);
+                }
                 sw.Stop();
                 return new BatchItemResult(srv.Id, srv.Name, r.ExitCode == 0, r.ExitCode, r.ExitSignal, r.Stdout, r.Stderr, r.OutputTruncated, sw.ElapsedMilliseconds, null);
             }
@@ -1426,6 +1548,8 @@ public sealed class SshOperations : IDisposable
     public async Task<EnableSshCaServerResult> EnableZeroGateSshCaAsync(string serverId, bool clearOldHistory, string actor, CancellationToken ct)
     {
         var server = store.Get(serverId);
+        if (server.View.Transport != "ssh")
+            throw new NotSupportedException("ZeroGate SSH CA 短期证书仅适用于 Linux SSH 服务器；Windows Agent 已默认使用单机独立随机密钥 + TLS 指纹钉扎。");
         if (server.View.Disabled || server.View.IsCanary)
             throw new InvalidOperationException("已禁用或诱饵主机不支持切换 SSH CA 短期证书。");
 
@@ -1593,8 +1717,8 @@ public sealed class SshOperations : IDisposable
             throw new InvalidOperationException("该密钥缺少可用公钥。");
         var idSet = (serverIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (idSet.Count == 0) throw new ArgumentException("请至少选择一台目标服务器。");
-        var targets = store.List().Where(s => !s.Disabled && !s.TierLocked && (idSet.Contains(s.Id) || idSet.Contains(s.Name))).ToList();
-        if (targets.Count == 0) throw new ArgumentException("未找到启用且已解锁的目标服务器（已禁用或锁定安全域的服务器不会下发公钥）。");
+        var targets = store.List().Where(s => s.Transport == "ssh" && !s.Disabled && !s.TierLocked && (idSet.Contains(s.Id) || idSet.Contains(s.Name))).ToList();
+        if (targets.Count == 0) throw new ArgumentException("未找到启用且已解锁的 SSH 目标服务器（Windows Agent 与已禁用/锁定主机不会下发 SSH 公钥）。");
 
         var parts = key.PublicKey.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var matchToken = parts.Length >= 2 ? parts[0] + " " + parts[1] : key.PublicKey;
@@ -1727,6 +1851,8 @@ public sealed class SshOperations : IDisposable
     public async Task<RotateUniqueKeyResult> RotateServerToUniqueKeyAsync(string serverId, RotateUniqueKeyInput input, string actor, CancellationToken ct)
     {
         var server = store.Get(serverId);
+        if (server.View.Transport != "ssh")
+            throw new NotSupportedException("SSH 一机一密轮换仅适用于 Linux SSH 服务器；Windows Agent 可在目标机使用 --rotate-token 轮换随机密钥。");
         GuardServerAccess(server, actor);
         if (server.View.Disabled)
             throw new InvalidOperationException("已禁用的服务器无法执行密钥轮换。");
@@ -1897,6 +2023,8 @@ public sealed class SshOperations : IDisposable
         if (ttlSeconds is < 15 or > 600)
             throw new ArgumentException("短时直连有效期应在 15–600 秒之间。");
         var stored = store.Get(serverId);
+        if (stored.View.Transport != "ssh")
+            throw new NotSupportedException("一次性短时 SSH 直连仅适用于 Linux SSH 服务器。");
         if (stored.View.Disabled)
             throw new ArgumentException("该服务器已被禁用，禁止下发直连凭证。");
         var leaseId = Guid.NewGuid().ToString("N")[..12];
@@ -2337,9 +2465,12 @@ public sealed class SshOperations : IDisposable
         return new StagingDownloadLinkResult(stagingFile, fi.Length, downloadUrl, relativePath, expiresAt, ttlSeconds, singleUse, maxDownloads, suggestedCommand);
     }
 
-    // --- SFTP File Browser Operations ---
+    // --- SFTP / Windows Agent File Browser Operations ---
     public Task<DirectoryListResult> ListDirectory(string id, string remotePath, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.ListDirectoryAsync(stored, remotePath, actor);
         var path = string.IsNullOrWhiteSpace(remotePath) ? "/" : remotePath.Trim();
         RemotePath(path);
         var normalized = NormalizeRemote(path);
@@ -2377,6 +2508,9 @@ public sealed class SshOperations : IDisposable
 
     public Task<OkResponse> CreateDirectory(string id, string remotePath, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.CreateDirectoryAsync(stored, remotePath, actor);
         RemotePath(remotePath);
         var normalized = NormalizeRemote(remotePath);
         return Logged(id, actor, "sftp.mkdir", s => Task.Run(() => WithSftp(s, sftp =>
@@ -2390,6 +2524,9 @@ public sealed class SshOperations : IDisposable
 
     public Task<OkResponse> RenameRemote(string id, string oldPath, string newPath, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.RenameRemoteAsync(stored, oldPath, newPath, actor);
         RemotePath(oldPath); RemotePath(newPath);
         var oldNorm = NormalizeRemote(oldPath); var newNorm = NormalizeRemote(newPath);
         if (oldNorm == "/" || newNorm == "/") throw new ArgumentException("不能重命名根目录。");
@@ -2406,6 +2543,9 @@ public sealed class SshOperations : IDisposable
 
     public Task<OkResponse> DeleteRemote(string id, string remotePath, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.DeleteRemoteAsync(stored, remotePath, actor);
         RemotePath(remotePath);
         var normalized = NormalizeRemote(remotePath);
         if (normalized == "/") throw new ArgumentException("不能删除根目录。");
@@ -2422,6 +2562,9 @@ public sealed class SshOperations : IDisposable
 
     public Task<OkResponse> ChmodRemote(string id, string remotePath, string mode, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            throw new NotSupportedException("Windows 主机不支持 POSIX chmod 权限位操作。");
         RemotePath(remotePath);
         var normalized = NormalizeRemote(remotePath);
         var cleanMode = (mode ?? "").Trim();
@@ -2439,6 +2582,9 @@ public sealed class SshOperations : IDisposable
 
     public Task<OkResponse> TouchRemote(string id, string remotePath, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.TouchRemoteAsync(stored, remotePath, actor);
         RemotePath(remotePath);
         var normalized = NormalizeRemote(remotePath);
         if (normalized == "/") throw new ArgumentException("无效的文件路径。");
@@ -2529,6 +2675,12 @@ public sealed class SshOperations : IDisposable
 
     public Task<UploadResult> DirectUpload(string id, string remotePath, Stream input, long length, bool overwrite, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+        {
+            var fname = Path.GetFileName(remotePath.Replace('/', '\\'));
+            return agent.UploadStreamAsync(stored, string.IsNullOrWhiteSpace(fname) ? "upload.bin" : fname, remotePath, input, length, overwrite, actor);
+        }
         RemotePath(remotePath);
         if (length < 0 || length > MaxFileBytes) throw new ArgumentException("文件不能超过 512 MiB。");
         var normalized = NormalizeRemote(remotePath);
@@ -2544,9 +2696,11 @@ public sealed class SshOperations : IDisposable
 
     public (Stream Stream, string FileName) DirectDownload(string id, string remotePath, string actor)
     {
+        var server = store.Get(id);
+        if (server.View.Transport == "agent")
+            return agent.DirectDownloadAsync(server, remotePath, actor).GetAwaiter().GetResult();
         RemotePath(remotePath);
         var normalized = NormalizeRemote(remotePath);
-        var server = store.Get(id);
         var item = CreateSftp(server);
         try
         {
@@ -2586,11 +2740,17 @@ public sealed class SshOperations : IDisposable
         }
     }
 
-    // --- Staging <-> Remote SFTP ---
-    public Task<UploadResult> Upload(string id, string stagingFile, string remotePath, string actor, bool overwrite = false)
+    // --- Staging <-> Remote SFTP / Windows Agent ---
+    public async Task<UploadResult> Upload(string id, string stagingFile, string remotePath, string actor, bool overwrite = false)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+        {
+            await using var input = OpenStaged(stagingFile);
+            return await agent.UploadStreamAsync(stored, stagingFile, remotePath, input, input.Length, overwrite, actor);
+        }
         RemotePath(remotePath);
-        return Logged(id, actor, "sftp.upload", s => Task.Run(() => WithSftp(s, sftp =>
+        return await Logged(id, actor, "sftp.upload", s => Task.Run(() => WithSftp(s, sftp =>
         {
             using var input = OpenStaged(stagingFile); if (input.Length > MaxFileBytes) throw new ArgumentException("文件不能超过 512 MiB。");
             AllowedRemotePath(sftp, s.View, remotePath);
@@ -2626,7 +2786,14 @@ public sealed class SshOperations : IDisposable
 
     public Task<DownloadResult> Download(string id, string remotePath, string stagingFile, string actor)
     {
-        RemotePath(remotePath); var local = StagingPath(stagingFile);
+        var stored = store.Get(id);
+        var local = StagingPath(stagingFile);
+        if (stored.View.Transport == "agent")
+        {
+            if (File.Exists(local)) throw new ArgumentException("暂存区文件已存在，请换一个名称。");
+            return agent.DownloadToStagingAsync(stored, remotePath, stagingFile, local, actor);
+        }
+        RemotePath(remotePath);
         return Logged(id, actor, "sftp.download", s => Task.Run(() => WithSftp(s, sftp =>
         {
             AllowedRemotePath(sftp, s.View, remotePath);
@@ -2670,6 +2837,9 @@ public sealed class SshOperations : IDisposable
     // --- Text File Read / Write / Patch ---
     public Task<TextReadResult> ReadFile(string id, string remotePath, long offset, int length, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.ReadFileAsync(stored, remotePath, offset, length, actor);
         RemotePath(remotePath);
         if (offset < 0) throw new ArgumentException("offset 不能为负数。");
         if (length is < 1 or > MaxReadBytes) throw new ArgumentException($"length 应在 1–{MaxReadBytes} 字节之间。");
@@ -2725,6 +2895,9 @@ public sealed class SshOperations : IDisposable
 
     public Task<TailLogResult> TailLog(string id, string remotePath, int lines, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.TailLogAsync(stored, remotePath, lines, actor);
         RemotePath(remotePath);
         if (lines is < 1 or > 2000) throw new ArgumentException("lines 应在 1–2000 之间。");
         return Logged(id, actor, "sftp.tail_log", s => Task.Run(() => WithSftp(s, sftp =>
@@ -2841,6 +3014,9 @@ public sealed class SshOperations : IDisposable
 
     public async Task<ServiceStatusResult> GetServiceStatus(string id, bool failedOnly, string? unit, string actor, CancellationToken ct = default)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return await agent.GetServiceStatusAsync(stored, failedOnly, unit, actor, ct);
         string? cleanUnit = null;
         if (!string.IsNullOrWhiteSpace(unit))
         {
@@ -2875,6 +3051,9 @@ public sealed class SshOperations : IDisposable
 
     public async Task<ServiceLogsResult> GetServiceLogs(string id, string unit, int lines, string? since, string actor, CancellationToken ct = default)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return await agent.GetServiceLogsAsync(stored, unit, lines, actor, ct);
         var cleanUnit = (unit ?? "").Trim();
         if (!Regex.IsMatch(cleanUnit, @"^[a-zA-Z0-9@._:-]{1,128}$"))
             throw new ArgumentException("服务单元名称格式无效。");
@@ -2894,10 +3073,91 @@ public sealed class SshOperations : IDisposable
         return new ServiceLogsResult(store.Get(id).View.Name, cleanUnit, lines, res.Stdout, res.OutputTruncated);
     }
 
+    // --- Cross-platform Service Control & Windows Native Ops ---
+    public async Task<HostActionResult> ControlService(string id, string serviceName, string action, string actor, bool confirmDangerous = false, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return await agent.ControlServiceAsync(stored, serviceName, action, actor, confirmDangerous, ct);
+
+        var cleanUnit = (serviceName ?? "").Trim();
+        var act = (action ?? "").Trim().ToLowerInvariant();
+        if (!Regex.IsMatch(cleanUnit, @"^[a-zA-Z0-9@._:-]{1,128}$"))
+            throw new ArgumentException("服务单元名称格式无效。");
+        if (act is not ("start" or "stop" or "restart"))
+            throw new ArgumentException("action 仅支持 start、stop 或 restart。");
+        var cmd = $"systemctl {act} {ShellQuote(cleanUnit)} 2>&1";
+        if (act is "stop" or "restart")
+            await EnsureCommandAllowedAsync(stored.View.Name, cmd, actor, confirmDangerous, "linux", ct);
+        var res = await Logged(id, actor, $"service.{act}", s => ExecuteCoreAsync(s, cmd, 30, ct), cleanUnit, r => r.ExitCode, alwaysRecordDetail: true);
+        if (res.ExitCode != 0)
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(res.Stdout) ? $"服务 {act} 失败。" : res.Stdout.Trim());
+        return new HostActionResult(true, stored.View.Name, $"已对服务 {cleanUnit} 执行 {act}。");
+    }
+
+    public Task<ProcessListResult> ListProcesses(string id, string? filter, int limit, string actor, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport != "agent")
+            throw new NotSupportedException("list_processes 结构化接口目前面向 Windows Agent 主机；Linux 主机请通过 execute_command 使用 ps aux。");
+        return agent.ListProcessesAsync(stored, filter, limit, actor, ct);
+    }
+
+    public Task<HostActionResult> KillProcess(string id, int? pid, string? name, string actor, bool confirmDangerous = false, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport != "agent")
+            throw new NotSupportedException("kill_process 结构化接口目前面向 Windows Agent 主机；Linux 主机请通过 execute_command 使用 kill。");
+        return agent.KillProcessAsync(stored, pid, name, actor, confirmDangerous, ct);
+    }
+
+    public Task<StartProcessResult> StartProcess(string id, StartProcessInput input, string actor, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport != "agent")
+            throw new NotSupportedException("start_process 面向 Windows Agent 主机；Linux 后台任务请使用 start_job。");
+        return agent.StartProcessAsync(stored, input, actor, ct);
+    }
+
+    public Task<NetworkPortsResult> ListPorts(string id, string? filter, string actor, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport != "agent")
+            throw new NotSupportedException("list_ports 原生端口-进程透视接口面向 Windows Agent 主机；Linux 主机请查看 server_snapshot 或使用 ss -tulnp。");
+        return agent.ListPortsAsync(stored, filter, actor, ct);
+    }
+
+    public Task<EventLogsResult> GetEventLogs(string id, string? logName, int maxCount, int? level, string? provider, string actor, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport != "agent")
+            throw new NotSupportedException("get_event_logs 为 Windows 事件日志接口；Linux 主机请使用 service_logs 或 tail_log。");
+        return agent.GetEventLogsAsync(stored, logName, maxCount, level, provider, actor, ct);
+    }
+
+    public Task<TaskListResult> ListTasks(string id, string? filter, string actor, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport != "agent")
+            throw new NotSupportedException("list_tasks 为 Windows 计划任务接口；Linux 主机请查询 crontab / systemd timers。");
+        return agent.ListTasksAsync(stored, filter, actor, ct);
+    }
+
+    public Task<HostActionResult> ControlTask(string id, string taskName, string action, string actor, bool confirmDangerous = false, CancellationToken ct = default)
+    {
+        var stored = store.Get(id);
+        if (stored.View.Transport != "agent")
+            throw new NotSupportedException("control_task 为 Windows 计划任务接口。");
+        return agent.ControlTaskAsync(stored, taskName, action, actor, confirmDangerous, ct);
+    }
+
     private static string ShellQuote(string s) => "'" + s.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
 
     public Task<WriteFileResult> WriteFile(string id, string remotePath, string content, bool append, int? mode, string actor)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.WriteFileAsync(stored, remotePath, content, append, actor);
         RemotePath(remotePath);
         if (Encoding.UTF8.GetByteCount(content) > 2 * 1024 * 1024) throw new ArgumentException("单次写入内容不能超过 2 MiB。");
         if (mode is < 0 or > 0x1FF) throw new ArgumentException("权限位应在 0–0777 之间。");
@@ -2917,6 +3177,9 @@ public sealed class SshOperations : IDisposable
 
     public Task<PatchFileResult> PatchFile(string id, string remotePath, string oldText, string newText, bool replaceAll, string actor, string? expectedSha256 = null)
     {
+        var stored = store.Get(id);
+        if (stored.View.Transport == "agent")
+            return agent.PatchFileAsync(stored, remotePath, oldText, newText, replaceAll, actor, expectedSha256);
         RemotePath(remotePath);
         if (string.IsNullOrEmpty(oldText)) throw new ArgumentException("oldText 不能为空。");
         if (!string.IsNullOrWhiteSpace(expectedSha256) && !Regex.IsMatch(expectedSha256.Trim(), @"^[0-9a-fA-F]{64}$"))
@@ -2995,6 +3258,8 @@ public sealed class JobService(SshOperations ssh, ServerStore store, Notificatio
         if (string.IsNullOrWhiteSpace(command)) throw new ArgumentException("命令不能为空。");
         if (timeoutSeconds is < 1 or > 86400) throw new ArgumentException("超时应在 1–86400 秒之间。");
         var stored = store.Get(server);
+        if (stored.View.Transport != "ssh")
+            throw new NotSupportedException("后台任务 (start_job) 面向 Linux SSH 主机；Windows Agent 请使用 start_process 或 execute_command。");
         await ssh.EnsureCommandAllowedAsync(stored.View.Name, command, actor, confirmDangerous, ct);
         var id = Guid.NewGuid().ToString("N");
         var analysis = CommandExplainer.Explain(command);

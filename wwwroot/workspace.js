@@ -133,16 +133,38 @@
   const getActiveTab = () => tabs.find(t => t.id === activeTabId) || null;
   const shellQuote = s => `'${String(s ?? '').replace(/'/g, "'\\''")}'`;
   const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-  const normalizePath = p => {
+  const isWinTab = tab => {
+    const srv = tab && C().getServers().find(s => s.id === tab.serverId);
+    return !!(srv && (srv.transport === 'agent' || srv.osType === 'windows'));
+  };
+  const normalizePath = (p, isWin = false) => {
+    if (isWin) {
+      const raw = String(p ?? '').trim();
+      if (!raw || raw === '/' || raw === '\\') return '';
+      const clean = raw.replace(/\//g, '\\').replace(/\\{2,}/g, '\\');
+      return clean.length > 3 && clean.endsWith('\\') ? clean.slice(0, -1) : clean;
+    }
     if (!p) return '/';
     const cleaned = p.replace(/\/{2,}/g, '/');
     return cleaned.length > 1 && cleaned.endsWith('/') ? cleaned.slice(0, -1) : cleaned;
   };
-  const parentPath = p => {
-    const n = normalizePath(p);
+  const parentPath = (p, isWin = false) => {
+    if (isWin) {
+      const n = normalizePath(p, true);
+      if (!n) return '';
+      if (/^[A-Za-z]:\\?$/.test(n)) return '';
+      const ix = n.lastIndexOf('\\');
+      if (ix <= 2) return n.slice(0, 2) + '\\';
+      return n.slice(0, ix);
+    }
+    const n = normalizePath(p, false);
     if (n === '/') return '/';
     const ix = n.lastIndexOf('/');
     return ix <= 0 ? '/' : n.slice(0, ix);
+  };
+  const joinPath = (base, name, isWin = false) => {
+    if (isWin) return !base ? name : (base.endsWith('\\') ? base + name : base + '\\' + name);
+    return base === '/' ? '/' + name : base.replace(/\/+$/, '') + '/' + name;
   };
 
   function permsToOctal(p) {
@@ -714,7 +736,8 @@
     p.inReplay = false;
     p.lastSentCols = 0;
     p.lastSentRows = 0;
-    setTabStatus(tab, 'busy', p.sessionId ? '恢复会话中…' : '连接 SSH 中…');
+    const isWin = srv.transport === 'agent' || srv.osType === 'windows';
+    setTabStatus(tab, 'busy', p.sessionId ? '恢复会话中…' : (isWin ? '连接 Windows ConPTY 中…' : '连接 SSH 中…'));
     if (tab.id === activeTabId) $('#ws-term-overlay')?.classList.add('hidden');
 
     const cols = p.term?.cols || 120;
@@ -731,7 +754,7 @@
 
     ws.onopen = () => {
       if (p.ws !== ws) return;
-      setTabStatus(tab, 'live', `已连接 ${srv.username}@${srv.host}`);
+      setTabStatus(tab, 'live', isWin ? `已连接 Windows ${srv.host}:${srv.port}` : `已连接 ${srv.username}@${srv.host}`);
       if (p.term) {
         try { p.fitAddon?.fit(); } catch {}
         sendTabResize(p, p.term.cols, p.term.rows);
@@ -822,7 +845,8 @@
 
   // --- Tabs Management ---
   function createTab(server, { initialCwd = null, mode = 'terminal', sessionId = null, title = null, activate = true } = {}) {
-    const startPath = initialCwd || (server.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || '/';
+    const isWin = server.transport === 'agent' || server.osType === 'windows';
+    const startPath = initialCwd ?? ((server.allowedRemotePaths || '').split('\n').filter(Boolean)[0] || (isWin ? '' : '/'));
     const tab = {
       id: uid(),
       serverId: server.id,
@@ -1173,10 +1197,11 @@
         for (const k of ['cpu', 'rx', 'tx']) if (tab.monHistory[k].length > MAX_SPARK_POINTS) tab.monHistory[k].shift();
       }
       if (!liteOnly) {
-        await Promise.all([
-          loadDockerContainers(tab),
+        const tasks = [
           C().api(`/api/servers/${tab.serverId}/services?failedOnly=true`).then(s => { tab.serviceData = s; }).catch(() => {})
-        ]);
+        ];
+        if (!isWinTab(tab)) tasks.push(loadDockerContainers(tab));
+        await Promise.all(tasks);
       }
       if (tab.id === activeTabId) renderMonitor(tab);
     } catch {}
@@ -1225,7 +1250,8 @@
   }
 
   async function loadSftpDir(tab, path, { silent = false } = {}) {
-    const targetPath = normalizePath(path || tab.sftpPath || '/');
+    const isWin = isWinTab(tab);
+    const targetPath = normalizePath(path ?? tab.sftpPath ?? (isWin ? '' : '/'), isWin);
     if (tab.sftpLoadingPath === targetPath) return;
     const request = (tab.sftpRequest ?? 0) + 1;
     tab.sftpRequest = request;
@@ -1235,7 +1261,7 @@
         method: 'POST', body: { remotePath: targetPath }
       });
       if (tab.sftpRequest !== request || !tabs.includes(tab)) return;
-      tab.sftpPath = res.path || targetPath;
+      tab.sftpPath = res.path ?? targetPath;
       tab.sftpEntries = res.entries || [];
       tab.sftpSelected.clear();
       tab.sftpLoaded = true;
@@ -1251,6 +1277,19 @@
   function renderSftpCrumbs(tab) {
     const el = $('#ws-sftp-crumbs');
     if (!el) return;
+    if (isWinTab(tab)) {
+      let html = `<button type="button" data-crumb="">此电脑</button>`;
+      if (tab.sftpPath) {
+        const parts = tab.sftpPath.replace(/\//g, '\\').split('\\').filter(Boolean);
+        let acc = '';
+        for (let i = 0; i < parts.length; i++) {
+          acc = i === 0 ? parts[0] + '\\' : (acc.endsWith('\\') ? acc + parts[i] : acc + '\\' + parts[i]);
+          html += `<span>›</span><button type="button" data-crumb="${C().escapeHtml(acc)}">${C().escapeHtml(parts[i])}</button>`;
+        }
+      }
+      el.innerHTML = html;
+      return;
+    }
     const parts = tab.sftpPath.split('/').filter(Boolean);
     let html = `<button type="button" data-crumb="/">/</button>`;
     let acc = '';
@@ -1908,7 +1947,7 @@
     };
     $('#ws-sftp-go').onclick = () => { const t = getActiveTab(); if (t) loadSftpDir(t, $('#ws-sftp-path').value); };
     $('#ws-sftp-path').addEventListener('keydown', e => { if (e.key === 'Enter') { const t = getActiveTab(); if (t) loadSftpDir(t, $('#ws-sftp-path').value); } });
-    $('#ws-sftp-up').onclick = () => { const t = getActiveTab(); if (t) loadSftpDir(t, parentPath(t.sftpPath)); };
+    $('#ws-sftp-up').onclick = () => { const t = getActiveTab(); if (t) loadSftpDir(t, parentPath(t.sftpPath, isWinTab(t))); };
     $('#ws-sftp-refresh').onclick = () => { const t = getActiveTab(); if (t) loadSftpDir(t, t.sftpPath); };
     $('#ws-sync-cwd-btn').onclick = () => {
       const t = getActiveTab();
@@ -1919,7 +1958,11 @@
     };
     $('#ws-sftp-cd-btn').onclick = () => {
       const t = getActiveTab();
-      if (t) { sendRaw(t.term, `cd ${shellQuote(t.sftpPath)}\r`); t.term.term?.focus(); }
+      if (t) {
+        const cmd = isWinTab(t) ? `cd "${String(t.sftpPath || '').replace(/"/g, '""')}"\r` : `cd ${shellQuote(t.sftpPath)}\r`;
+        sendRaw(t.term, cmd);
+        t.term.term?.focus();
+      }
     };
     $('#ws-sftp-upload-btn').onclick = () => $('#ws-sftp-file-input')?.click();
     $('#ws-sftp-file-input').onchange = e => {
@@ -1930,10 +1973,12 @@
     $('#ws-sftp-mkdir-btn').onclick = async () => {
       const t = getActiveTab();
       if (!t) return;
+      const isWin = isWinTab(t);
+      if (isWin && !t.sftpPath) return C().toast('请先进入某个盘符目录后再新建目录');
       const res = await openPrompt({ title: '新建远程目录', fields: [{ label: '目录名称', placeholder: '例如 logs' }] });
       if (!res?.[0]) return;
       const name = res[0].trim();
-      const full = t.sftpPath === '/' ? '/' + name : t.sftpPath + '/' + name;
+      const full = joinPath(t.sftpPath, name, isWin);
       try {
         await C().api(`/api/servers/${t.serverId}/sftp/mkdir`, { method: 'POST', body: { remotePath: full } });
         loadSftpDir(t, t.sftpPath);
@@ -1942,10 +1987,12 @@
     $('#ws-sftp-touch-btn').onclick = async () => {
       const t = getActiveTab();
       if (!t) return;
+      const isWin = isWinTab(t);
+      if (isWin && !t.sftpPath) return C().toast('请先进入某个盘符目录后再新建文件');
       const res = await openPrompt({ title: '新建空白文件', fields: [{ label: '文件名称', placeholder: '例如 .env' }] });
       if (!res?.[0]) return;
       const name = res[0].trim();
-      const full = t.sftpPath === '/' ? '/' + name : t.sftpPath + '/' + name;
+      const full = joinPath(t.sftpPath, name, isWin);
       try {
         await C().api(`/api/servers/${t.serverId}/sftp/touch`, { method: 'POST', body: { remotePath: full } });
         await loadSftpDir(t, t.sftpPath);
@@ -2075,8 +2122,9 @@
         if (entry.isDirectory) return C().toast('暂不支持直接下载目录，请先打包后再下载');
         window.open(`/api/servers/${t.serverId}/sftp/download?path=${encodeURIComponent(entry.fullPath)}`, '_blank');
       } else if (act === 'cd') {
-        const dir = entry.isDirectory ? entry.fullPath : parentPath(entry.fullPath);
-        sendRaw(t.term, `cd ${shellQuote(dir)}\r`);
+        const isWin = isWinTab(t);
+        const dir = entry.isDirectory ? entry.fullPath : parentPath(entry.fullPath, isWin);
+        sendRaw(t.term, isWin ? `cd "${String(dir || '').replace(/"/g, '""')}"\r` : `cd ${shellQuote(dir)}\r`);
         t.term.term?.focus();
       } else if (act === 'copypath') {
         C().copyText(entry.fullPath, '已复制路径');

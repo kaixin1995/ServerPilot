@@ -436,6 +436,7 @@ public sealed class ZeroGateKmsLeaseHostedService : BackgroundService
     private readonly StagingDownloadTokenService _downloads;
     private readonly PanelSecurityService _security;
     private readonly ServerStore _store;
+    private readonly ZeroGateOfflineEmergencyService _offline;
     private readonly ILogger<ZeroGateKmsLeaseHostedService> _logger;
 
     public ZeroGateKmsLeaseHostedService(
@@ -447,6 +448,7 @@ public sealed class ZeroGateKmsLeaseHostedService : BackgroundService
         StagingDownloadTokenService downloads,
         PanelSecurityService security,
         ServerStore store,
+        ZeroGateOfflineEmergencyService offline,
         ILogger<ZeroGateKmsLeaseHostedService> logger)
     {
         _vault = vault;
@@ -457,6 +459,7 @@ public sealed class ZeroGateKmsLeaseHostedService : BackgroundService
         _downloads = downloads;
         _security = security;
         _store = store;
+        _offline = offline;
         _logger = logger;
     }
 
@@ -465,11 +468,13 @@ public sealed class ZeroGateKmsLeaseHostedService : BackgroundService
         var intervalSec = 45;
         if (int.TryParse(Environment.GetEnvironmentVariable("SERVERPILOT_KMS_HEARTBEAT_SECONDS"), out var parsed))
             intervalSec = Math.Clamp(parsed, 2, 300);
+        try { await _offline.SyncOfflineTrustAndAuditAsync(force: true, stoppingToken); } catch { }
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSec));
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
+                try { await _offline.SyncOfflineTrustAndAuditAsync(force: false, stoppingToken); } catch { }
                 if (!_vault.IsZeroGateKmsMode || _vault.IsSealed || string.IsNullOrEmpty(_vault.ActiveKmsLeaseId))
                     continue;
                 try

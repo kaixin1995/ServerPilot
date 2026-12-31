@@ -77,16 +77,16 @@ public sealed class SshTools
     public static List<ServerView> ListServers(ServerStore store, TierVaultManager tierVault) =>
         store.List().Where(s => IsMcpVisible(s, tierVault)).ToList();
 
-    [McpServerTool(Name = "test_connection", ReadOnly = true), Description("Check SSH connectivity, latency and the pinned SSH host key for a configured server.")]
+    [McpServerTool(Name = "test_connection", ReadOnly = true), Description("Check connectivity, latency and pinned SHA-256 host/TLS fingerprint for a configured Linux SSH or Windows Agent server.")]
     public static Task<ConnectionTestResult> TestConnection(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name from list_servers")] string server)
         => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.Test(s.Id, Auth.Actor); });
 
-    [McpServerTool(Name = "server_snapshot", ReadOnly = true), Description("Collect structured health metrics for a server: OS, kernel, uptime, CPU, memory, swap, multi-mount disks, real-time network speed/traffic, load average, listening TCP ports, Docker and failed systemd services.")]
+    [McpServerTool(Name = "server_snapshot", ReadOnly = true), Description("Collect structured health metrics for a Linux SSH or Windows Agent server: OS, kernel, uptime, CPU, memory, swap, multi-mount disks, real-time network speed/traffic, listening TCP ports, Docker (Linux) and services summary.")]
     public static Task<ServerSnapshot> ServerSnapshot(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, CancellationToken cancellationToken = default)
         => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.GetSnapshot(s.Id, Auth.Actor, cancellationToken); });
 
-    [McpServerTool(Name = "tail_log", ReadOnly = true), Description("Read the last N lines of a remote UTF-8 text log file over SFTP (respects allowedRemotePaths). Safe for read-only inspection.")]
-    public static Task<TailLogResult> TailLog(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Absolute path to the remote log file")] string remotePath, [Description("Number of trailing lines, 1 to 2000")] int lines = 100)
+    [McpServerTool(Name = "tail_log", ReadOnly = true), Description("Read the last N lines of a remote UTF-8/GBK text log file (respects allowedRemotePaths). Safe for read-only inspection on both Linux and Windows.")]
+    public static Task<TailLogResult> TailLog(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Absolute path to the remote log file (e.g. /var/log/syslog or C:\\Logs\\app.log)")] string remotePath, [Description("Number of trailing lines, 1 to 2000")] int lines = 100)
         => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.TailLog(s.Id, remotePath, lines, Auth.Actor); });
 
     [McpServerTool(Name = "docker_status", ReadOnly = true), Description("List Docker containers (id, name, image, state, status, ports) in structured form without shell injection.")]
@@ -97,24 +97,99 @@ public sealed class SshTools
     public static Task<DockerLogsResult> DockerLogs(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Container name or ID")] string container, [Description("Trailing lines, 1 to 2000")] int lines = 100, [Description("Optional relative duration like 10m, 2h, 1d")] string? since = null, CancellationToken cancellationToken = default)
         => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.GetDockerLogs(s.Id, container, lines, since, Auth.Actor, cancellationToken); });
 
-    [McpServerTool(Name = "service_status", ReadOnly = true), Description("List systemd service units (or inspect a specific unit) in structured form.")]
-    public static Task<ServiceStatusResult> ServiceStatus(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Only return failed units when unit is omitted")] bool failedOnly = false, [Description("Optional specific systemd unit name, e.g. nginx or nginx.service")] string? unit = null, CancellationToken cancellationToken = default)
+    [McpServerTool(Name = "service_status", ReadOnly = true), Description("List systemd service units on Linux or Windows Services on Windows Agent (optionally filtered by name/unit) in structured form.")]
+    public static Task<ServiceStatusResult> ServiceStatus(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Only return failed (Linux) or stopped-auto (Windows) units when unit is omitted")] bool failedOnly = false, [Description("Optional service/unit name filter, e.g. nginx or Spooler")] string? unit = null, CancellationToken cancellationToken = default)
         => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.GetServiceStatus(s.Id, failedOnly, unit, Auth.Actor, cancellationToken); });
 
-    [McpServerTool(Name = "service_logs", ReadOnly = true), Description("Read recent journalctl logs for a specific systemd service unit.")]
-    public static Task<ServiceLogsResult> ServiceLogs(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Systemd unit name, e.g. nginx or sshd")] string unit, [Description("Trailing lines, 1 to 2000")] int lines = 100, [Description("Optional relative duration like 30m, 2h, 1d")] string? since = null, CancellationToken cancellationToken = default)
+    [McpServerTool(Name = "control_service"), Description("Start, stop, or restart a Windows Service (on Windows Agent) or systemd service (on Linux SSH).")]
+    public static Task<HostActionResult> ControlService(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Service or systemd unit name")] string serviceName,
+        [Description("Action: start, stop, or restart")] string action,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { RequireWrite(); var s = RequireServer(store, tierVault, server); return ssh.ControlService(s.Id, serviceName, action, Auth.Actor, confirmDangerous: false, cancellationToken); });
+
+    [McpServerTool(Name = "service_logs", ReadOnly = true), Description("Read recent journalctl logs (Linux) or Windows System Event Logs for a specific service/provider.")]
+    public static Task<ServiceLogsResult> ServiceLogs(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Systemd unit name (Linux) or Event Log provider/service name (Windows)")] string unit, [Description("Trailing lines/events, 1 to 2000")] int lines = 100, [Description("Optional relative duration like 30m, 2h, 1d (Linux)")] string? since = null, CancellationToken cancellationToken = default)
         => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.GetServiceLogs(s.Id, unit, lines, since, Auth.Actor, cancellationToken); });
 
-    [McpServerTool(Name = "execute_command"), Description("Execute a non-interactive SSH command. Returns exit code, stdout and stderr. Maximum timeout is 1800 seconds.")]
-    public static Task<CommandResult> ExecuteCommand(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Remote shell command")] string command, [Description("Timeout in seconds, 1 to 1800")] int timeoutSeconds = 60, CancellationToken cancellationToken = default)
-        => Guard(() => { RequireWrite(); var s = RequireServer(store, tierVault, server); return ssh.Execute(s.Id, command, timeoutSeconds, Auth.Actor, cancellationToken); });
+    [McpServerTool(Name = "list_processes", ReadOnly = true), Description("List running processes sorted by memory usage on a Windows Agent host.")]
+    public static Task<ProcessListResult> ListProcesses(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Optional process name or PID filter")] string? filter = null,
+        [Description("Maximum processes to return, 1 to 300 (default 60)")] int limit = 60,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.ListProcesses(s.Id, filter, limit, Auth.Actor, cancellationToken); });
+
+    [McpServerTool(Name = "kill_process"), Description("Terminate a process by PID or name on a Windows Agent host (subject to Command Guard).")]
+    public static Task<HostActionResult> KillProcess(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Process ID to terminate")] int? pid = null,
+        [Description("Process name to terminate (if pid omitted)")] string? name = null,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { RequireWrite(); var s = RequireServer(store, tierVault, server); return ssh.KillProcess(s.Id, pid, name, Auth.Actor, confirmDangerous: false, cancellationToken); });
+
+    [McpServerTool(Name = "start_process"), Description("Launch a specified executable/program directly on a Windows Agent host (detached or waiting up to waitSeconds).")]
+    public static Task<StartProcessResult> StartProcess(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Executable path or command, e.g. C:\\App\\tool.exe")] string filePath,
+        [Description("Optional command-line arguments")] string? arguments = null,
+        [Description("Optional working directory")] string? workingDirectory = null,
+        [Description("Run hidden without console/window")] bool hidden = false,
+        [Description("Optional seconds to wait for exit (0 returns immediately with PID)")] int waitSeconds = 0,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { RequireWrite(); var s = RequireServer(store, tierVault, server); return ssh.StartProcess(s.Id, new StartProcessInput(filePath, arguments, workingDirectory, hidden, waitSeconds), Auth.Actor, cancellationToken); });
+
+    [McpServerTool(Name = "list_ports", ReadOnly = true), Description("List active TCP/UDP ports with owning PID, process name, and executable path on a Windows Agent host.")]
+    public static Task<NetworkPortsResult> ListPorts(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Optional port number, IP, state, or process name filter")] string? filter = null,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.ListPorts(s.Id, filter, Auth.Actor, cancellationToken); });
+
+    [McpServerTool(Name = "get_event_logs", ReadOnly = true), Description("Query Windows Event Logs (System, Application, Security, etc.) on a Windows Agent host.")]
+    public static Task<EventLogsResult> GetEventLogs(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Event log channel name, default System")] string logName = "System",
+        [Description("Maximum events to return, 1 to 200 (default 40)")] int maxCount = 40,
+        [Description("Optional severity level: 1=Critical, 2=Error, 3=Warning, 4=Info")] int? level = null,
+        [Description("Optional event source/provider filter")] string? provider = null,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.GetEventLogs(s.Id, logName, maxCount, level, provider, Auth.Actor, cancellationToken); });
+
+    [McpServerTool(Name = "list_tasks", ReadOnly = true), Description("List Windows Scheduled Tasks on a Windows Agent host.")]
+    public static Task<TaskListResult> ListTasks(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Optional task name, status, or command filter")] string? filter = null,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.ListTasks(s.Id, filter, Auth.Actor, cancellationToken); });
+
+    [McpServerTool(Name = "control_task"), Description("Run, end, enable, or disable a Windows Scheduled Task on a Windows Agent host.")]
+    public static Task<HostActionResult> ControlTask(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Scheduled task full name (from list_tasks)")] string taskName,
+        [Description("Action: run, end, enable, or disable")] string action,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { RequireWrite(); var s = RequireServer(store, tierVault, server); return ssh.ControlTask(s.Id, taskName, action, Auth.Actor, confirmDangerous: false, cancellationToken); });
+
+    [McpServerTool(Name = "execute_command"), Description("Execute a non-interactive command on Linux SSH or Windows Agent. On Windows, pass shell='cmd' (default) or shell='powershell' (supports multi-line scripts). Maximum timeout is 1800 seconds.")]
+    public static Task<CommandResult> ExecuteCommand(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
+        [Description("Server ID or name")] string server,
+        [Description("Remote shell command or PowerShell script")] string command,
+        [Description("Timeout in seconds, 1 to 1800")] int timeoutSeconds = 60,
+        [Description("Optional shell for Windows Agent: 'cmd' (default) or 'powershell'")] string? shell = null,
+        [Description("Optional working directory (Windows Agent)")] string? workingDirectory = null,
+        CancellationToken cancellationToken = default)
+        => Guard(() => { RequireWrite(); var s = RequireServer(store, tierVault, server); return ssh.Execute(s.Id, command, timeoutSeconds, Auth.Actor, cancellationToken, confirmDangerous: false, shell: shell, workingDirectory: workingDirectory); });
 
     [McpServerTool(Name = "batch_execute"), Description("Execute one non-interactive command in parallel across multiple servers filtered by tag or server IDs/names.")]
     public static Task<BatchExecuteResult> BatchExecute(ServerStore store, TierVaultManager tierVault, SshOperations ssh,
         [Description("Remote shell command")] string command,
         [Description("Optional tag filter (matches servers having this tag)")] string? tag = null,
         [Description("Optional comma-separated server names or IDs")] string? servers = null,
-        [Description("Timeout in seconds, 1 to 1800")] int timeoutSeconds = 60, CancellationToken cancellationToken = default)
+        [Description("Timeout in seconds, 1 to 1800")] int timeoutSeconds = 60,
+        [Description("Optional shell for Windows Agent targets: 'cmd' or 'powershell'")] string? shell = null,
+        CancellationToken cancellationToken = default)
         => Guard(() =>
         {
             RequireWrite();
@@ -130,7 +205,7 @@ public sealed class SshTools
                 var t = tag.Trim();
                 targets = targets.Where(s => s.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Any(x => x.Equals(t, StringComparison.OrdinalIgnoreCase))).ToList();
             }
-            return ssh.BatchExecute(targets, command, timeoutSeconds, Auth.Actor, cancellationToken);
+            return ssh.BatchExecute(targets, command, timeoutSeconds, Auth.Actor, cancellationToken, confirmDangerous: false, shell: shell);
         });
 
     [McpServerTool(Name = "start_job"), Description("Start a long-running command in the background on the remote host and return a job id. State and output live under ~/.serverpilot-jobs.")]
@@ -156,8 +231,8 @@ public sealed class SshTools
     public static JobCleanupResult JobCleanup(ServerStore store, TierVaultManager tierVault, JobService jobs, [Description("Server ID or name")] string server, [Description("Remove finished jobs older than N hours (0 = all finished)")] int olderThanHours = 24)
         => GuardSync(() => { RequireWrite(); var s = RequireServer(store, tierVault, server); return jobs.Cleanup(s.Id, olderThanHours, Auth.Actor); });
 
-    [McpServerTool(Name = "list_directory", ReadOnly = true), Description("List files and subdirectories in a remote directory over SFTP, respecting allowedRemotePaths.")]
-    public static Task<DirectoryListResult> ListDirectory(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Absolute remote Linux directory path, e.g. /etc/nginx")] string remotePath = "/")
+    [McpServerTool(Name = "list_directory", ReadOnly = true), Description("List files and subdirectories in a remote directory (Linux SFTP or Windows Agent), respecting allowedRemotePaths. On Windows Agent, pass '' to list drives.")]
+    public static Task<DirectoryListResult> ListDirectory(ServerStore store, TierVaultManager tierVault, SshOperations ssh, [Description("Server ID or name")] string server, [Description("Absolute remote path (e.g. /etc/nginx on Linux, C:\\App or '' for drives on Windows)")] string remotePath = "")
         => Guard(() => { var s = RequireServer(store, tierVault, server); return ssh.ListDirectory(s.Id, remotePath, Auth.Actor); });
 
     [McpServerTool(Name = "list_staged_files", ReadOnly = true), Description("List files in the server-side staging area; these files are on the MCP host, not the AI client's computer.")]

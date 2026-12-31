@@ -12,14 +12,19 @@ public sealed record PasswordSetupInput(string? NewPassword, string? ConfirmPass
 public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPassword, string? ConfirmPassword);
 public sealed record OkResponse(bool Ok);
 public sealed record LoginResponse(bool Ok, bool MfaRequired = false, string? MfaToken = null, bool TotpEnabled = false, bool PasskeyEnabled = false, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool TrustedDeviceUsed = false);
-public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool DeviceTrusted = false, int TrustedDeviceDays = 7, bool ExternalAuthEnabled = false, string ExternalAuthName = "", bool ExternalAuthApprovals = false);
+public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool DeviceTrusted = false, int TrustedDeviceDays = 7, bool ExternalAuthEnabled = false, string ExternalAuthName = "", bool ExternalAuthApprovals = false, bool OfflineEmergencyReady = false, bool OfflineEmergencyHasKms = false);
+public sealed record OfflineEmergencyChallengeResult(bool Ok, string ChallengeId, string QrUri, string Action, string Host, bool IncludesKms, int ExpiresIn, string Message = "");
+public sealed record OfflineEmergencyProofInput(int V, string Cid, string Did, string Act, long Exp, string Sig, string? Rd = null);
+public sealed record OfflineEmergencySubmitResult(bool Ok, bool KmsUnsealed, string Message = "", string? Error = null);
+public sealed record OfflineEmergencyStatusResult(string Status, bool KmsUnsealed = false, string? DeviceName = null, int RemainingSeconds = 0, int TtlMinutes = 0, string? Message = null);
+public sealed record OfflineEmergencyVerifyInput(string Token);
 public sealed record PasswordChangedResponse(bool Changed);
 public sealed record ErrorResponse(string Error, bool RequiresConfirmation = false, string? GuardLevel = null, string? GuardRule = null, string? GuardSummary = null, string? GuardImpact = null, bool VaultSealed = false, string? LockedTier = null, bool MfaRequired = false);
 
-// --- Server & SSH Inputs/Outputs ---
-public sealed record CommandInput(string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
+// --- Server & SSH / Windows Agent Inputs/Outputs ---
+public sealed record CommandInput(string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false, string? Shell = null, string? WorkingDirectory = null);
 public sealed record TransferInput(string StagingFile, string RemotePath);
-public sealed record ProbeInput(string Host, int Port);
+public sealed record ProbeInput(string Host, int Port, string? Transport = null);
 public sealed record JobInput(string Command, int TimeoutSeconds = 600, bool ConfirmDangerous = false);
 public sealed record ReadFileInput(string RemotePath, long Offset = 0, int Length = 65536);
 public sealed record WriteFileInput(string RemotePath, string Content, bool Append = false, int? Mode = null);
@@ -27,9 +32,34 @@ public sealed record PatchFileInput(string RemotePath, string OldText, string Ne
 public sealed record RemotePathInput(string RemotePath);
 public sealed record RenameRemoteInput(string OldPath, string NewPath);
 public sealed record JobCleanupInput(int OlderThanHours = 24);
-public sealed record BatchExecuteInput(List<string>? ServerIds, string? Tag, string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false);
+public sealed record BatchExecuteInput(List<string>? ServerIds, string? Tag, string Command, int TimeoutSeconds = 60, bool ConfirmDangerous = false, string? Shell = null);
 public sealed record SshConfigImportInput(string ConfigText);
 public sealed record ServerToggleDisabledInput(bool Disabled);
+
+// --- Windows / Native Host Operations DTOs ---
+public sealed record ProcessItemInfo(int Pid, string Name, double MemoryMb, double CpuSeconds, string? WindowTitle, string? Path);
+public sealed record ProcessListResult(string Server, List<ProcessItemInfo> Processes);
+public sealed record StartProcessInput(string FilePath, string? Arguments = null, string? WorkingDirectory = null, bool Hidden = false, int WaitSeconds = 0, bool ConfirmDangerous = false);
+public sealed record StartProcessResult(bool Success, string Server, int Pid, string? ProcessName, int? ExitCode, string Message);
+public sealed record KillProcessInput(int? Pid = null, string? Name = null, bool ConfirmDangerous = false);
+public sealed record ControlServiceInput(string ServiceName, string Action, bool ConfirmDangerous = false);
+public sealed record HostActionResult(bool Success, string Server, string Message);
+public sealed record PortBindingInfo(string Protocol, string LocalAddress, int LocalPort, string RemoteAddress, int RemotePort, string State, int Pid, string ProcessName, string? ExecutablePath);
+public sealed record NetworkPortsResult(string Server, List<PortBindingInfo> Ports);
+public sealed record EventLogEntryInfo(string TimeCreated, int EventId, string Level, string Provider, string Message);
+public sealed record EventLogsResult(string Server, string LogName, List<EventLogEntryInfo> Events);
+public sealed record ScheduledTaskInfo(string Name, string Status, string NextRunTime, string LastRunTime, string LastResult, string TaskToRun);
+public sealed record TaskListResult(string Server, List<ScheduledTaskInfo> Tasks);
+public sealed record ControlTaskInput(string TaskName, string Action, bool ConfirmDangerous = false);
+
+// --- Windows Agent Binary Hosting & One-Click Mutual-Auth Enrollment ---
+public sealed record AgentBinaryInfoView(bool Available, string Version, long SizeBytes, string Sha256, string UpdatedAt, string Source);
+public sealed record AgentEnrollCreateInput(string? Name = null, string? Tags = null, int Port = 9527, int TtlSeconds = 1800, int MaxUses = 1, bool AllowOverwrite = true, string? BaseUrl = null, bool InsecureHub = false);
+public sealed record AgentEnrollCreateResult(string Id, string InstallUrl, string Command, string ExpiresAt, int TtlSeconds, int MaxUses, int Port, AgentBinaryInfoView Binary);
+public sealed record AgentEnrolledServerItem(string ServerId, string ServerName, string Host, int Port, bool Updated, string EnrolledAt);
+public sealed record AgentEnrollStatusView(string Id, bool Active, bool Revoked, bool Expired, int Uses, int MaxUses, string ExpiresAt, int RemainingSeconds, List<AgentEnrolledServerItem> Registered, string DefaultName = "", string DefaultTags = "", int DefaultPort = 9527, string CreatedAt = "");
+public sealed record AgentRegisterPayload(string? Name, string? Host, int Port, string? Token, string? HostFingerprint, string? MachineName, string? OsName, string? AgentVersion, string? Tags, string? ClientNonce = null, string? EncryptedToken = null, string? ClientProof = null);
+public sealed record AgentRegisterResult(bool Ok, string ServerId, string ServerName, string Host, int Port, bool Updated, string Message, string? ServerProof = null);
 
 public sealed record ConnectionTestResult(bool Connected, string Server, long LatencyMs = 0);
 public sealed record ProbeResult(string Fingerprint, string Algorithm, string Warning);
@@ -365,7 +395,7 @@ public sealed record SftpArchiveInput(string OutputPath, List<string> Paths, str
 public sealed record SftpExtractInput(string ArchivePath, string TargetDirectory);
 public sealed record DockerActionInput(string Action);
 public sealed record DockerActionResult(bool Ok, string Container, string Action, string Message);
-public sealed record CommandGuardCheckInput(string Command);
+public sealed record CommandGuardCheckInput(string Command, string? OsType = null);
 public sealed record CommandGuardCheckResult(bool Blocked, bool RequiresConfirmation, string? Level, string? Rule, string? Reason, string? Summary = null, string? Impact = null);
 public sealed record CommandApprovalView(
     string Id,
@@ -744,6 +774,38 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(EnableSshCaServerResult))]
 [JsonSerializable(typeof(BatchEnableSshCaInput))]
 [JsonSerializable(typeof(BatchEnableSshCaResult))]
+[JsonSerializable(typeof(ProcessItemInfo))]
+[JsonSerializable(typeof(List<ProcessItemInfo>))]
+[JsonSerializable(typeof(ProcessListResult))]
+[JsonSerializable(typeof(StartProcessInput))]
+[JsonSerializable(typeof(StartProcessResult))]
+[JsonSerializable(typeof(KillProcessInput))]
+[JsonSerializable(typeof(ControlServiceInput))]
+[JsonSerializable(typeof(HostActionResult))]
+[JsonSerializable(typeof(PortBindingInfo))]
+[JsonSerializable(typeof(List<PortBindingInfo>))]
+[JsonSerializable(typeof(NetworkPortsResult))]
+[JsonSerializable(typeof(EventLogEntryInfo))]
+[JsonSerializable(typeof(List<EventLogEntryInfo>))]
+[JsonSerializable(typeof(EventLogsResult))]
+[JsonSerializable(typeof(ScheduledTaskInfo))]
+[JsonSerializable(typeof(List<ScheduledTaskInfo>))]
+[JsonSerializable(typeof(TaskListResult))]
+[JsonSerializable(typeof(ControlTaskInput))]
+[JsonSerializable(typeof(OfflineEmergencyChallengeResult))]
+[JsonSerializable(typeof(OfflineEmergencyProofInput))]
+[JsonSerializable(typeof(OfflineEmergencySubmitResult))]
+[JsonSerializable(typeof(OfflineEmergencyStatusResult))]
+[JsonSerializable(typeof(OfflineEmergencyVerifyInput))]
+[JsonSerializable(typeof(AgentBinaryInfoView))]
+[JsonSerializable(typeof(AgentEnrollCreateInput))]
+[JsonSerializable(typeof(AgentEnrollCreateResult))]
+[JsonSerializable(typeof(AgentEnrolledServerItem))]
+[JsonSerializable(typeof(List<AgentEnrolledServerItem>))]
+[JsonSerializable(typeof(AgentEnrollStatusView))]
+[JsonSerializable(typeof(List<AgentEnrollStatusView>))]
+[JsonSerializable(typeof(AgentRegisterPayload))]
+[JsonSerializable(typeof(AgentRegisterResult))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]

@@ -104,7 +104,7 @@ public sealed class TerminalSessionManager : IDisposable
         }
     }
 
-    public async Task HandleWebSocketAsync(string serverId, int cols, int rows, string? requestedSessionId, HttpContext ctx)
+    public async Task HandleWebSocketAsync(string serverId, int cols, int rows, string? requestedSessionId, HttpContext ctx, string? shell = null)
     {
         if (!ctx.WebSockets.IsWebSocketRequest)
         {
@@ -132,7 +132,7 @@ public sealed class TerminalSessionManager : IDisposable
             {
                 PruneExpired();
                 EnsureCapacity();
-                var rawSession = await Task.Run(() => _ssh.OpenTerminal(stored.View.Id, cols, rows, "web"), ctx.RequestAborted);
+                var rawSession = await Task.Run(() => _ssh.OpenTerminal(stored.View.Id, cols, rows, "web", shell), ctx.RequestAborted);
                 var sid = Guid.NewGuid().ToString("N");
                 managed = new ManagedTerminalSession(sid, stored.View, rawSession, Math.Clamp(cols, 20, 400), Math.Clamp(rows, 5, 200), OnSessionEnded, _logger);
                 _sessions[sid] = managed;
@@ -253,7 +253,7 @@ public sealed class TerminalSessionManager : IDisposable
                 {
                     while (!_sessionCts.IsCancellationRequested && !_disposedFlag)
                     {
-                        var n = _raw.Stream.Read(buf, 0, buf.Length);
+                        var n = _raw.Read(buf, 0, buf.Length);
                         if (n <= 0) break;
                         AppendBytes(buf.AsSpan(0, n));
                     }
@@ -531,8 +531,7 @@ public sealed class TerminalSessionManager : IDisposable
                 await Task.Run(() =>
                 {
                     if (_disposedFlag || _sessionCts.IsCancellationRequested) return;
-                    _raw.Stream.Write(data, 0, data.Length);
-                    _raw.Stream.Flush();
+                    _raw.Write(data, 0, data.Length);
                 }, ct);
             }
             finally

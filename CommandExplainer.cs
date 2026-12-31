@@ -409,8 +409,20 @@ public static class CommandExplainer
                 return new($"只读查看 {(string.IsNullOrEmpty(t) ? exe : t)}", "纯只读查看命令，不会修改系统配置或任何文件。", 0, t);
             }
 
-            case "ps" or "top" or "htop" or "free" or "uptime" or "uname" or "hostname" or "date" or "whoami" or "id" or "ss" or "netstat" or "ip" or "ifconfig" or "journalctl" or "dmesg" or "lsblk" or "lscpu" or "ping" or "dig" or "nslookup" or "w" or "last":
+            case "ps" or "top" or "htop" or "free" or "uptime" or "uname" or "hostname" or "date" or "whoami" or "id" or "ss" or "netstat" or "ip" or "ifconfig" or "journalctl" or "dmesg" or "lsblk" or "lscpu" or "ping" or "dig" or "nslookup" or "w" or "last" or "ipconfig" or "systeminfo" or "tasklist" or "ver" or "where" or "get-process" or "get-service" or "get-childitem" or "get-content" or "get-netipaddress" or "get-nettcpconnection":
                 return new($"查询系统/网络状态 ({exe})", "纯只读状态巡检命令，不会对服务器产生写入或中断影响。", 0, nonFlags.FirstOrDefault());
+
+            case "shutdown" or "restart-computer" or "stop-computer":
+                return new($"重启/关闭主机 ({exe})", "⚠️ 高危操作：将重启或关闭目标主机，导致服务和连接中断。", 2, exe);
+
+            case "taskkill" or "stop-process":
+                return new($"终止进程 ({exe} {string.Join(' ', nonFlags.Take(2))})".Trim(), "⚠️ 将结束指定进程，可能导致运行中的服务中断。", 2, nonFlags.FirstOrDefault());
+
+            case "sc" or "sc.exe" or "net" or "net.exe" or "stop-service" or "start-service" or "restart-service":
+                return new($"管理 Windows 服务/系统配置 ({exe} {string.Join(' ', nonFlags.Take(2))})".Trim(), "将查询或修改 Windows 服务状态或系统配置。", seg.Contains("stop", StringComparison.OrdinalIgnoreCase) || seg.Contains("delete", StringComparison.OrdinalIgnoreCase) ? 2 : 1, nonFlags.FirstOrDefault());
+
+            case "schtasks" or "schtasks.exe" or "wevtutil" or "wevtutil.exe" or "reg" or "reg.exe" or "netsh" or "netsh.exe":
+                return new($"Windows 系统管理 ({exe} {string.Join(' ', nonFlags.Take(2))})".Trim(), "涉及 Windows 计划任务、事件日志、注册表或网络防火墙配置。", seg.Contains("delete", StringComparison.OrdinalIgnoreCase) || seg.Contains("cl ", StringComparison.OrdinalIgnoreCase) ? 2 : 1, nonFlags.FirstOrDefault());
 
             case "for" when !seg.Contains('>', StringComparison.Ordinal):
                 return new("遍历巡检文件", "循环执行只读检查（如含写入动作将在后续指令检测）。", 0, nonFlags.FirstOrDefault(x => x.Contains('/')));

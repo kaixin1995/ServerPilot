@@ -127,15 +127,39 @@ claude mcp add --transport http serverpilot http://127.0.0.1:5080/mcp \
 claude mcp list
 ```
 
-### MCP 工具清单（22 项）
+### MCP 工具清单（31 项）
 
 | 类别 | 工具名称 | 说明 |
 | --- | --- | --- |
-| 服务器与探针 | `list_servers`、`test_connection`、`server_snapshot` | 列出可见服务器、测试连接、采集 CPU/内存/Swap/多分区磁盘/实时网速与服务快照 |
-| 只读巡检与日志 | `tail_log`、`docker_status`、`docker_logs`、`service_status`、`service_logs` | 安全只读模式可用：SFTP 追踪日志末尾、结构化查询 Docker 容器/Systemd 服务状态与日志 |
-| 命令执行 | `execute_command`、`batch_execute` | 单机非交互式命令执行（最长 1800 秒）、多机并行批量执行 |
-| 后台任务 | `start_job`、`job_status`、`job_kill`、`job_list`、`job_cleanup` | 启动远端后台任务、查询进度与输出、安全终止进程组、列表与清理 |
-| 文件与文本 | `list_directory`、`list_staged_files`、`upload_file`、`download_file`、`read_file`、`write_file`、`patch_file` | SFTP 目录浏览、暂存区互传（最大 512 MiB）、UTF-8 文本分页读写（含 SHA-256 校验与乐观锁替换） |
+| 服务器与探针 | `list_servers`、`test_connection`、`server_snapshot` | 列出可见服务器（含 `transport` 与 `osType`）、测试连接、采集 Linux/Windows 探针快照 |
+| 只读巡检与日志 | `tail_log`、`docker_status`、`docker_logs`、`service_status`、`service_logs` | 安全只读模式可用：追踪日志末尾、结构化查询 Docker（Linux）、Systemd/Windows 服务状态与日志 |
+| Windows 原生运维 | `list_ports`、`list_processes`、`kill_process`、`start_process`、`control_service`、`get_event_logs`、`list_tasks`、`control_task` | Windows Agent 原生 TCP/UDP 端口-PID 透视、进程查询与查杀、服务启停（`control_service` 亦支持 Linux systemd）、事件日志、计划任务 |
+| 命令执行 | `execute_command`、`batch_execute` | 单机/批量非交互式执行（Linux Shell 或 Windows `cmd` / `powershell`，受双平台 CommandGuard 保护） |
+| 后台任务 | `start_job`、`job_status`、`job_kill`、`job_list`、`job_cleanup` | 启动远端 Linux 后台任务、查询进度与输出、安全终止进程组、列表与清理 |
+| 文件与文本 | `list_directory`、`list_staged_files`、`upload_file`、`download_file`、`create_staged_download_link`、`read_file`、`write_file`、`patch_file` | Linux SFTP / Windows Agent 目录浏览（Windows 空路径列盘符）、暂存区互传（最大 512 MiB）、UTF-8/GBK 文本分页读写与 SHA-256 乐观锁替换 |
+
+---
+
+## 三点五、Windows Agent 一键接入与正向 TLS 直连
+
+除了无 Agent 的 Linux SSH，ServerPilot 现已内置独立零依赖 Windows Native AOT 客户端 **`ServerPilot.Agent`**（位于 `Agent/`）：
+
+1. **编译发布 Windows 单文件 Agent（服务端自动托管）**：
+   ```powershell
+   dotnet publish Agent/ServerPilot.Agent.csproj -c Release -r win-x64 -o Agent/publish/win-x64
+   ```
+   服务端会自动发现 `data/agents/ServerPilot.Agent.exe` 或 `Agent/publish/win-x64/ServerPilot.Agent.exe`（也支持在 Web 面板直接上传新版 `.exe` 替换）。
+2. **方式 A：PowerShell 一行命令一键安装、双向互认并自动添加（推荐）**：
+   在 ServerPilot Web 面板点击 **⚡ 一键接入 Windows**，生成含双向认证密钥的短期命令，在目标 Windows **管理员 PowerShell** 中直接执行：
+   ```powershell
+   irm "http://<ServerPilot地址>/agent-bootstrap/install.ps1?t=spen_...&k=sphk_..." | iex
+   ```
+   完整安全与断网续传机制：
+   - **随机单机密钥**：客户端本地通过 CSPRNG 随机生成 256-bit 独立密钥（`spag_...`）与自签名 ECDSA TLS 证书，绝不共用全局密码；
+   - **双向相互认证**：链接内携带服务端部分密钥（`k=sphk_...`），客户端以 AES-256-GCM 加密回传随机密钥并附 `clientProof`（HMAC-SHA256），服务端校验入库后返回反向签名 `serverProof`，客户端核验服务端真身后才承认认领完成，防止冒牌服务端/任意第三方认领；
+   - **断网自动持续重试 & 重启不丢失**：临时认领凭证落盘到客户端根目录 `pending-enroll.json`（服务端票据同样持久化在 SQLite），若当时服务端网络不通或重启，Agent 服务会按渐进间隔（5s→10s→20s→30s→60s）持续自动重试（重启电脑同样继续），一旦双向认证成功立即覆写销毁 `pending-enroll.json`。
+3. **方式 B：手动离线安装与录入**：
+   在目标 Windows 以管理员运行 `.\ServerPilot.Agent.exe --install`（随时可用 `--info` 查看 **TLS SHA-256 指纹** 与 **Agent 密钥**），然后在面板点击 **添加服务器** → 选择 **Windows Agent（正向 TLS 直连）** 填入并核对候选指纹即可（支持复用 Linux SSH 跳板机与 SOCKS5/HTTP 代理，并支持浏览器内 **ConPTY 交互终端**）。
 
 ---
 

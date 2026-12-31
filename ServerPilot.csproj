@@ -9,9 +9,12 @@
     <FileVersion>1.0.0.1</FileVersion>
   </PropertyGroup>
   <ItemGroup>
-    <Content Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**" />
-    <None Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**" />
-    <Compile Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**" />
+    <Content Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
+    <None Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
+    <Compile Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="AgentProtocol\ServerPilot.AgentProtocol.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.21" />

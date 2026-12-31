@@ -336,9 +336,11 @@ public static class CommandGuard
             throw new ArgumentException("自定义敏感命令规则最多支持 100 条。");
     }
 
-    public static CommandGuardMatch? Evaluate(string command, bool enabled, string? customRules)
+    public static CommandGuardMatch? Evaluate(string command, bool enabled, string? customRules, string osType = "linux")
     {
         if (!enabled || string.IsNullOrWhiteSpace(command)) return null;
+        if (string.Equals(osType, "windows", StringComparison.OrdinalIgnoreCase))
+            return EvaluateWindows(command, customRules);
         var v = BuildInspectionVariants(command);
 
         CommandGuardMatch? bestL2 = null;
@@ -1543,6 +1545,127 @@ public static class CommandGuard
             stack.Add(part);
         }
         return stack.Count == 0 ? "/" : "/" + string.Join('/', stack);
+    }
+
+    // --- Windows Command Guard & Anti-Bypass ---
+    private static readonly (string Rule, string Reason, Regex Pattern)[] WindowsAntiBypassRules =
+    [
+        ("禁止访问或篡改 ServerPilot Agent 凭据/证书", "禁止读取、导出或篡改 agent.json / pending-enroll.json / agent-cert.pfx，防止窃取节点密钥或绕过 TLS 指纹校验。",
+            new(@"\b(?:agent\.json|pending-enroll\.json|agent-cert\.pfx)\b", RxOpts, RxTimeout)),
+        ("禁止创建 Windows 本地账号或提权至管理员组", "禁止 AI 通过 net user / New-LocalUser / Add-LocalGroupMember 植入本地登录账号或提权。",
+            new(@"\bnet(?:1)?(?:\.exe)?\s+(?:user\s+\S+.*\/add|localgroup\s+(?:administrators|remote\s+desktop\s+users)\s+.*\/add)\b|\b(?:New-LocalUser|Add-LocalGroupMember|Set-LocalUser)\b", RxOpts, RxTimeout)),
+        ("禁止导出 Windows 凭据库 (SAM/SECURITY/LSASS)", "禁止转储 SAM/SECURITY/SYSTEM 注册表凭据或 LSASS 内存。",
+            new(@"\breg(?:\.exe)?\s+save\s+hklm\\(?:sam|security|system)\b|\b(?:ntdsutil|mimikatz|comsvcs\.dll\s*,?\s*minidump|procdump.*lsass)\b", RxOpts, RxTimeout)),
+        ("禁止建立端口转发或反向隧道绕过面板", "禁止使用 netsh portproxy、ssh 反向隧道或 PowerShell Socket 反向 Shell 绕过 ServerPilot 控制面。",
+            new(@"\bnetsh(?:\.exe)?\s+interface\s+portproxy\s+add\b|\bSystem\.Net\.Sockets\.TCPClient\b|\b(?:ssh|autossh)(?:\.exe)?\s+.*(?:-[RLD]\s|\s-[RLD])", RxOpts, RxTimeout)),
+        ("禁止修改 OpenSSH 授权公钥或 sshd_config", "禁止在 Windows 上篡改 authorized_keys 或 sshd_config 植入绕过直连。",
+            new(@"\b(?:administrators_authorized_keys|authorized_keys2?|sshd_config)\b", RxOpts, RxTimeout))
+    ];
+
+    private static readonly (string Rule, string Reason, Regex Pattern)[] WindowsL1Rules =
+    [
+        ("禁止格式化磁盘分区 (format)", "禁止格式化驱动器，可能导致整盘数据不可逆丢失。",
+            new(@"(?:^|[;&|\r\n])\s*format(?:\.com)?\s+[a-z]:|\bFormat-Volume\b", RxOpts, RxTimeout)),
+        ("禁止使用 diskpart 清理或删除磁盘分区", "diskpart clean / delete 将直接清除磁盘分区表与全部数据。",
+            new(@"\bdiskpart\b.*\b(?:clean|delete\s+(?:partition|volume|disk))\b|\bClear-Disk\b|\bRemove-Partition\b", RxOpts | RegexOptions.Singleline, RxTimeout)),
+        ("禁止递归删除系统盘根目录或关键系统目录", "检测到对盘符根目录或 C:\\Windows / Program Files / Users 的强制递归删除。",
+            new(@"(?:\b(?:rd|rmdir)\b[^\r\n;&|]*\/s[^\r\n;&|]*|\bdel\b[^\r\n;&|]*\/s[^\r\n;&|]*|\bRemove-Item\b[^\r\n;&|]*-Recurse[^\r\n;&|]*|\b(?:ri|rm)\b[^\r\n;&|]*-(?:r|Recurse)[^\r\n;&|]*)[""']?(?:[a-z]:\\(?:\s|$|[""'*;&|])|[a-z]:\\(?:windows|program\s+files(?:\s*\(x86\))?|programdata|users|system\s+volume\s+information)(?:\\|\s|$|[""'*;&|]))", RxOpts, RxTimeout)),
+        ("禁止删除卷影副本或系统引导配置", "vssadmin delete shadows / wbadmin delete / bcdedit /delete 常见于勒索破坏或导致系统无法启动。",
+            new(@"\bvssadmin(?:\.exe)?\s+delete\s+shadows\b|\bwbadmin(?:\.exe)?\s+delete\b|\bbcdedit(?:\.exe)?\s+\/delete\b|\bcipher(?:\.exe)?\s+\/w:[a-z]:", RxOpts, RxTimeout)),
+        ("禁止删除核心系统注册表分支", "删除 HKLM\\SYSTEM / SAM / SECURITY / Windows 关键分支会导致系统彻底崩溃。",
+            new(@"\breg(?:\.exe)?\s+delete\s+[""']?hklm\\(?:system|sam|security|software\\microsoft\\windows(?:\\currentversion)?)[""']?(?:\s|$|\/f)|\bRemove-Item\b.*HKLM:\\(?:SYSTEM|SAM|SECURITY)", RxOpts, RxTimeout)),
+        ("禁止清空安全审计日志或关闭 Defender 实时防护", "清空安全事件日志或关闭杀软防护属于高危反溯源行为。",
+            new(@"\bwevtutil(?:\.exe)?\s+cl\s+(?:Security|System)\b|\bClear-EventLog\b|\bSet-MpPreference\b[^\r\n;&|]*-DisableRealtimeMonitoring\s+\$true", RxOpts, RxTimeout))
+    ];
+
+    private static readonly (string Rule, string Reason, Regex Pattern)[] WindowsL2Rules =
+    [
+        ("重启或关闭 Windows 主机", "将立即关闭或重启目标 Windows 机器，导致当前服务与远程连接中断。",
+            new(@"\b(?:shutdown(?:\.exe)?\s+.*\/[rspt]|Restart-Computer|Stop-Computer)\b", RxOpts, RxTimeout)),
+        ("停止或删除 Windows 系统服务", "将停止、禁用或删除目标 Windows 服务，可能影响业务运行。",
+            new(@"\b(?:sc(?:\.exe)?\s+(?:stop|delete|config\s+\S+\s+start=\s*disabled)|net(?:\.exe)?\s+stop|Stop-Service|Remove-Service)\b", RxOpts, RxTimeout)),
+        ("强制终止进程 (taskkill / Stop-Process)", "强制结束运行中的进程，可能导致未保存数据丢失或服务中断。",
+            new(@"\btaskkill(?:\.exe)?\s+.*\/f\b|\bStop-Process\b[^\r\n;&|]*-Force\b", RxOpts, RxTimeout)),
+        ("修改 Windows 防火墙规则", "变更防火墙策略可能导致远程 Agent 端口失联或暴露风险端口。",
+            new(@"\bnetsh(?:\.exe)?\s+advfirewall\b|\b(?:New-NetFirewallRule|Remove-NetFirewallRule|Set-NetFirewallProfile|Disable-NetFirewallRule)\b", RxOpts, RxTimeout)),
+        ("修改或删除计划任务 / 注册表 / 文件所有权", "将修改系统计划任务、注册表键值或 NTFS 权限。",
+            new(@"\bschtasks(?:\.exe)?\s+\/(?:delete|create|change)\b|\breg(?:\.exe)?\s+(?:add|delete|import)\b|\b(?:takeown|icacls)\b[^\r\n;&|]*\/(?:grant|deny|remove|reset)\b", RxOpts, RxTimeout))
+    ];
+
+    public static CommandGuardMatch? EvaluateWindowsBypass(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return null;
+        var norm = command.Trim();
+        foreach (var (rule, reason, pattern) in WindowsAntiBypassRules)
+        {
+            if (IsMatch(pattern, norm))
+                return new("L1", rule, reason);
+        }
+        return null;
+    }
+
+    public static bool IsProtectedWindowsPath(string fullPath, bool isWrite, out string reason)
+    {
+        var p = fullPath.Replace('/', '\\').Trim();
+        var fileName = Path.GetFileName(p);
+        if (fileName.Equals("agent.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("pending-enroll.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("agent-cert.pfx", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "禁止访问或修改 ServerPilot Agent 密钥、临时认领凭据与 TLS 证书文件。";
+            return true;
+        }
+        if (p.EndsWith("\\SAM", StringComparison.OrdinalIgnoreCase) ||
+            p.EndsWith("\\SECURITY", StringComparison.OrdinalIgnoreCase) ||
+            p.Contains("\\Windows\\System32\\config\\", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "禁止 MCP 访问 Windows 系统注册表凭据存储目录 (System32\\config)。";
+            return true;
+        }
+        if (isWrite && (fileName.Equals("administrators_authorized_keys", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("authorized_keys", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("sshd_config", StringComparison.OrdinalIgnoreCase)))
+        {
+            reason = "禁止 MCP 修改 Windows OpenSSH 授权公钥或配置文件。";
+            return true;
+        }
+        reason = "";
+        return false;
+    }
+
+    private static CommandGuardMatch? EvaluateWindows(string command, string? customRules)
+    {
+        var norm = command.Trim();
+        foreach (var (rule, reason, pattern) in WindowsL1Rules)
+        {
+            if (IsMatch(pattern, norm))
+                return new("L1", rule, reason);
+        }
+
+        var parsedCustom = ParseCustomRules(customRules, validateRegex: false);
+        foreach (var custom in parsedCustom)
+        {
+            if (custom.Level == "L1" && MatchesCustom(custom, norm))
+                return new("L1", custom.DisplayName, "命中管理员配置的 L1 强制拦截规则。");
+        }
+
+        foreach (var (rule, reason, pattern) in WindowsL2Rules)
+        {
+            if (IsMatch(pattern, norm))
+                return new("L2", rule, reason);
+        }
+
+        var bypass = EvaluateWindowsBypass(norm);
+        if (bypass is not null)
+            return bypass with { Level = "L2" };
+
+        foreach (var custom in parsedCustom)
+        {
+            if (custom.Level == "L2" && MatchesCustom(custom, norm))
+                return new("L2", custom.DisplayName, "命中管理员配置的自定义高危命令规则。");
+        }
+
+        return null;
     }
 
     private static string StripGlobSuffix(string normalized)

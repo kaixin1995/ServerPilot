@@ -68,10 +68,13 @@ builder.Services.AddSingleton<CommandApprovalService>();
 builder.Services.AddSingleton<PushApprovalService>();
 builder.Services.AddSingleton<ExternalAuthService>();
 builder.Services.AddSingleton<ZeroGateKmsAndSshCaService>();
+builder.Services.AddSingleton<ZeroGateOfflineEmergencyService>();
 builder.Services.AddSingleton<AutoBackupService>();
 builder.Services.AddSingleton<PanelSecurityService>();
 builder.Services.AddHostedService<AuditCleanupService>();
 builder.Services.AddSingleton<StagingDownloadTokenService>();
+builder.Services.AddSingleton<AgentBootstrapService>();
+builder.Services.AddSingleton<AgentOperations>();
 builder.Services.AddSingleton<SshOperations>();
 builder.Services.AddSingleton<TerminalSessionManager>();
 builder.Services.AddSingleton<JobService>();
@@ -128,19 +131,22 @@ mcpJsonOptions.TypeInfoResolverChain.Insert(0, ApiJsonContext.Default);
 builder.Services.AddMcpServer(o =>
 {
     o.ServerInstructions = """
-        ServerPilot SSH & Server Management MCP Gateway.
-        1. Call list_servers first to discover configured servers (IDs, names, tags, metadata; credentials are never returned).
+        ServerPilot SSH & Windows Agent Management MCP Gateway.
+        1. Call list_servers first to discover configured servers (IDs, names, tags, transport: "ssh"|"agent", osType: "linux"|"windows"; credentials are never returned).
         2. Prefer read-only inspection tools before execute_command whenever possible:
-           - server_snapshot: OS, kernel, uptime, CPU, memory, swap, multi-mount disks, live network speed, ports, Docker and systemd summary.
-           - tail_log: read trailing lines of remote UTF-8 log files over SFTP (respects allowedRemotePaths).
-           - docker_status / docker_logs: structured Docker container state and container logs.
-           - service_status / service_logs: structured systemd unit status and journalctl logs.
-           - list_directory / read_file: browse and read remote UTF-8 files (read_file returns sha256 when whole file is read).
-        3. For text edits, prefer patch_file over write_file and pass expectedSha256 from read_file to guard against concurrent edits.
-        4. For long-running tasks (>60s, builds, backups), use start_job + job_status + job_kill instead of blocking execute_command.
-        5. list_staged_files, upload_file, and download_file use the ServerPilot host's staging directory, NOT the AI client's local disk. To pull a staged file directly to the AI client's local computer (or share a temporary URL), call create_staged_download_link and fetch the returned short-lived downloadUrl (e.g. via curl).
-        6. Command Guard protects destructive operations: catastrophic L1 commands are always blocked; high-risk L2 commands via MCP are blocked by default and require human confirmation in the Web UI (do not retry blocked commands repeatedly).
-        7. Anti-Bypass Policy: Creating or distributing SSH keys (ssh-keygen/ssh-copy-id), modifying authorized_keys, accessing .ssh/ private keys or non-authorized_keys files, editing sshd_config, creating system users/passwords, exfiltrating private keys, or creating SSH reverse tunnels/port forwards to bypass ServerPilot is unconditionally hard-blocked (pure read-only inspection of authorized_keys is permitted).
+           - server_snapshot: OS, kernel, uptime, CPU, memory, swap, multi-mount disks, live network speed, ports, Docker and service summary (works on both Linux SSH and Windows Agent).
+           - tail_log: read trailing lines of remote UTF-8/GBK text log files (respects allowedRemotePaths).
+           - docker_status / docker_logs: structured Docker container state and container logs (Linux).
+           - service_status / service_logs: structured systemd units & journalctl logs on Linux, or Windows Services & Event Logs on Windows Agent.
+           - list_ports / list_processes / get_event_logs / list_tasks: native Windows Agent structured inspection (TCP/UDP port-to-PID map, processes, Event Viewer logs, Scheduled Tasks).
+           - list_directory / read_file: browse and read remote files (on Windows Agent, pass empty remotePath "" to list drives, or "C:\\..." paths; read_file returns sha256 when whole file is read).
+        3. For Windows Agent command execution, execute_command / batch_execute accept shell="cmd" (default) or shell="powershell" (supports multi-line PowerShell scripts without the 8191-char cmd limit) and optional workingDirectory.
+        4. For Windows process/service/task control, prefer structured tools: control_service (also works on Linux systemd), start_process, kill_process, control_task.
+        5. For text edits, prefer patch_file over write_file and pass expectedSha256 from read_file to guard against concurrent edits.
+        6. For long-running Linux tasks (>60s, builds, backups), use start_job + job_status + job_kill instead of blocking execute_command.
+        7. list_staged_files, upload_file, and download_file use the ServerPilot host's staging directory, NOT the AI client's local disk. To pull a staged file directly to the AI client's local computer (or share a temporary URL), call create_staged_download_link and fetch the returned short-lived downloadUrl (e.g. via curl).
+        8. Command Guard protects destructive operations on both Linux and Windows: catastrophic L1 commands are always blocked; high-risk L2 commands via MCP are blocked by default and require human confirmation in the Web UI (do not retry blocked commands repeatedly).
+        9. Anti-Bypass Policy: Creating/exfiltrating SSH keys or Windows Agent credentials (agent.json/agent-cert.pfx), modifying authorized_keys/sshd_config, creating admin accounts, dumping SAM/LSASS, or opening reverse tunnels/portproxy to bypass ServerPilot is unconditionally hard-blocked.
         """;
 }).WithHttpTransport(o => o.SessionMode = HttpServerSessionMode.Stateless).WithTools<SshTools>(mcpJsonOptions);
 
@@ -283,7 +289,8 @@ app.Use(async (ctx, next) =>
         }
         return;
     }
-    else if (ctx.Request.Path.StartsWithSegments("/api") && !HttpMethods.IsGet(ctx.Request.Method))
+    else if (ctx.Request.Path.StartsWithSegments("/api") && !HttpMethods.IsGet(ctx.Request.Method)
+        && !ctx.Request.Path.Equals("/api/auth/offline/submit", StringComparison.OrdinalIgnoreCase))
     {
         if (ctx.Request.Headers["X-ServerPilot"].ToString() != "1") { ctx.Response.StatusCode = 403; return; }
     }
@@ -304,6 +311,7 @@ app.Use(async (ctx, next) =>
             || ctx.Request.Path.StartsWithSegments("/api/mfa/webauthn/login", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.StartsWithSegments("/api/push-approve", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.StartsWithSegments("/api/auth/oidc", StringComparison.OrdinalIgnoreCase)
+            || ctx.Request.Path.StartsWithSegments("/api/auth/offline", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/logout", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/setup", StringComparison.OrdinalIgnoreCase)
             || ctx.Request.Path.Equals("/api/vault/status", StringComparison.OrdinalIgnoreCase)
@@ -627,7 +635,46 @@ app.MapGet("/api/auth/oidc/callback", async Task<IResult> (string? code, string?
     }
 }).RequireRateLimiting("login");
 
-app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, MfaSecurityService mfa, PushApprovalService pushApprove, ExternalAuthService externalAuth, ServerStore store, HttpContext ctx) =>
+app.MapPost("/api/auth/offline/challenge", async Task<IResult> (ZeroGateOfflineEmergencyService offline, HttpContext ctx, CancellationToken ct) =>
+{
+    var (code, body) = await offline.CreateChallengeAsync(ctx, ct);
+    return TypedResults.Json(body, ApiJsonContext.Default.OfflineEmergencyChallengeResult, statusCode: code);
+}).RequireRateLimiting("login");
+
+app.MapPost("/api/auth/offline/submit", (OfflineEmergencyProofInput proof, ZeroGateOfflineEmergencyService offline, HttpContext ctx) =>
+{
+    var (ok, msg, _, _, kmsUnsealed) = offline.VerifyProof(proof, ClientIp(ctx), consumeImmediately: false);
+    return TypedResults.Json(
+        new OfflineEmergencySubmitResult(ok, kmsUnsealed, ok ? msg : "", ok ? null : msg),
+        ApiJsonContext.Default.OfflineEmergencySubmitResult,
+        statusCode: ok ? 200 : 403);
+}).RequireRateLimiting("login");
+
+app.MapGet("/api/auth/offline/status", async Task<IResult> (string challengeId, ZeroGateOfflineEmergencyService offline, AdminPasswordStore passwords, ServerStore store, PanelSecurityService security, NotificationService notifications, HttpContext ctx) =>
+{
+    var (status, username, devName, kmsUnsealed, rem) = offline.PollAndConsume(challengeId);
+    if (status == "approved" && !string.IsNullOrWhiteSpace(username))
+    {
+        var version = passwords.Version;
+        if (!string.IsNullOrEmpty(version))
+            await CompleteWebLoginAsync(ctx, store, security, notifications, version, ClientIp(ctx), ctx.Request.Headers.UserAgent.ToString(), $"ZeroGate 手机离线应急 ({devName})", TimeSpan.FromMinutes(ZeroGateOfflineEmergencyService.OfflineEmergencySessionMinutes));
+        return TypedResults.Ok(new OfflineEmergencyStatusResult("approved", kmsUnsealed, devName, 0, ZeroGateOfflineEmergencyService.OfflineEmergencySessionMinutes, kmsUnsealed ? "离线应急登录并解封 KMS 成功" : "离线应急登录成功"));
+    }
+    return TypedResults.Ok(new OfflineEmergencyStatusResult(status, false, null, rem, 0));
+});
+
+app.MapPost("/api/auth/offline/verify", async Task<IResult> (OfflineEmergencyVerifyInput input, ZeroGateOfflineEmergencyService offline, AdminPasswordStore passwords, ServerStore store, PanelSecurityService security, NotificationService notifications, HttpContext ctx) =>
+{
+    var (ok, msg, username, devName, kmsUnsealed) = offline.VerifyPasteToken(input.Token, ClientIp(ctx));
+    if (!ok || string.IsNullOrWhiteSpace(username))
+        return TypedResults.Json(new OfflineEmergencyStatusResult("rejected", false, null, 0, 0, msg), ApiJsonContext.Default.OfflineEmergencyStatusResult, statusCode: 403);
+    var version = passwords.Version;
+    if (!string.IsNullOrEmpty(version))
+        await CompleteWebLoginAsync(ctx, store, security, notifications, version, ClientIp(ctx), ctx.Request.Headers.UserAgent.ToString(), $"ZeroGate 手机离线应急 ({devName})", TimeSpan.FromMinutes(ZeroGateOfflineEmergencyService.OfflineEmergencySessionMinutes));
+    return TypedResults.Ok(new OfflineEmergencyStatusResult("approved", kmsUnsealed, devName, 0, ZeroGateOfflineEmergencyService.OfflineEmergencySessionMinutes, msg));
+}).RequireRateLimiting("login");
+
+app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault, MfaSecurityService mfa, PushApprovalService pushApprove, ExternalAuthService externalAuth, ZeroGateOfflineEmergencyService offline, ServerStore store, HttpContext ctx) =>
 {
     var pushCap = pushApprove.GetCapability();
     var ua = ctx.Request.Headers.UserAgent.ToString();
@@ -636,6 +683,7 @@ app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault,
     var extCfg = externalAuth.GetConfigSafe();
     var extEnabled = !vault.IsSealed && externalAuth.IsOidcLoginEnabled;
     var extApprovals = !vault.IsSealed && externalAuth.IsApprovalHubEnabled;
+    var offSummary = offline.GetSummary();
     return TypedResults.Ok(new SessionResponse(
         ctx.User.Identity?.IsAuthenticated == true,
         !passwords.IsConfigured,
@@ -651,7 +699,9 @@ app.MapGet("/api/session", (AdminPasswordStore passwords, VaultKeyManager vault,
         trustedDays,
         extEnabled,
         extEnabled ? (string.IsNullOrWhiteSpace(extCfg.DisplayName) ? "ZeroGate 零信任中心" : extCfg.DisplayName) : "",
-        extApprovals));
+        extApprovals,
+        offSummary.Ready,
+        offSummary.HasKmsSlot));
 });
 app.MapPost("/api/logout", async (HttpContext ctx) => { await ctx.SignOutAsync(); return TypedResults.Ok(); }).RequireAuthorization();
 
@@ -769,7 +819,7 @@ api.MapPost("/servers/batch-enable-ssh-ca", async (BatchEnableSshCaInput input, 
     {
         var ip = ClientIp(ctx);
         mfa.EnsureStepUpIfMfaEnabled(input.StepUpToken, ip, "批量切换 ZeroGate SSH CA 短期证书");
-        var ids = (input.ServerIds is { Count: > 0 } ? input.ServerIds : store.List().Where(s => !s.Disabled && !s.IsCanary && !s.TierLocked && s.AuthType != "sshCert").Select(s => s.Id).ToList())
+        var ids = (input.ServerIds is { Count: > 0 } ? input.ServerIds : store.List().Where(s => s.Transport == "ssh" && !s.Disabled && !s.IsCanary && !s.TierLocked && s.AuthType != "sshCert").Select(s => s.Id).ToList())
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var results = new List<EnableSshCaServerResult>();
         foreach (var sid in ids)
@@ -1214,7 +1264,7 @@ api.MapDelete("/backups/auto/{fileName}", (string fileName, AutoBackupService au
 
 // --- Servers, Snapshots, Import, Batch ---
 api.MapGet("/servers", (ServerStore store) => TypedResults.Ok(store.List()));
-api.MapPost("/servers/probe", async (ProbeInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Probe(input.Host, input.Port))));
+api.MapPost("/servers/probe", async (ProbeInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Probe(input.Host, input.Port, input.Transport))));
 api.MapPost("/servers/import-ssh-config", (SshConfigImportInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.ParseSshConfig(input.ConfigText))));
 api.MapGet("/servers/snapshots", (SshOperations ssh) => TypedResults.Ok(ssh.GetCachedSnapshots()));
 api.MapPost("/servers/snapshots", async (SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.RefreshAllSnapshots("web", ct))));
@@ -1232,7 +1282,7 @@ api.MapPost("/servers/batch-execute", async (BatchExecuteInput input, ServerStor
         var tag = input.Tag.Trim();
         targets = targets.Where(s => s.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Any(t => t.Equals(tag, StringComparison.OrdinalIgnoreCase))).ToList();
     }
-    return TypedResults.Ok(await ssh.BatchExecute(targets, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous));
+    return TypedResults.Ok(await ssh.BatchExecute(targets, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous, input.Shell));
 }));
 api.MapPost("/servers", (ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(null, input))));
 api.MapPut("/servers/{id}", (string id, ServerInput input, ServerStore store) => Safe(() => TypedResults.Ok(store.Save(id, input))));
@@ -1241,11 +1291,11 @@ api.MapDelete("/servers/{id}", (string id, ServerStore store) => Safe(() => { st
 api.MapGet("/servers/{id}/credential-history", (string id, ServerStore store) => Safe(() => TypedResults.Ok(store.ListServerCredentialHistory(id))));
 api.MapPost("/servers/{id}/credential-history/{historyId}/restore", (string id, string historyId, ServerStore store) => Safe(() => TypedResults.Ok(store.RestoreServerCredentialHistory(id, historyId))));
 api.MapPost("/servers/{id}/test", async (string id, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.Test(id, "web"))));
-api.MapPost("/servers/{id}/execute", async (string id, CommandInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.Execute(id, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous))));
+api.MapPost("/servers/{id}/execute", async (string id, CommandInput input, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () => TypedResults.Ok(await ssh.Execute(id, input.Command, input.TimeoutSeconds, "web", ct, input.ConfirmDangerous, input.Shell, input.WorkingDirectory))));
 
-// --- WebSSH Interactive Terminal (WebSocket + Persistent Sessions) ---
-api.MapGet("/servers/{id}/terminal", (string id, TerminalSessionManager termMgr, HttpContext ctx, int cols = 120, int rows = 32, string? sessionId = null) =>
-    termMgr.HandleWebSocketAsync(id, cols, rows, sessionId, ctx));
+// --- WebSSH / Windows ConPTY Interactive Terminal (WebSocket + Persistent Sessions) ---
+api.MapGet("/servers/{id}/terminal", (string id, TerminalSessionManager termMgr, HttpContext ctx, int cols = 120, int rows = 32, string? sessionId = null, string? shell = null) =>
+    termMgr.HandleWebSocketAsync(id, cols, rows, sessionId, ctx, shell));
 api.MapGet("/terminal-sessions", (TerminalSessionManager termMgr) => TypedResults.Ok(termMgr.List()));
 api.MapPut("/terminal-sessions/{sessionId}", (string sessionId, TerminalSessionRenameInput input, TerminalSessionManager termMgr) =>
     Safe(() => TypedResults.Ok(termMgr.Rename(sessionId, input.Title))));
@@ -1262,18 +1312,28 @@ api.MapPost("/servers/{id}/sftp/list", async (string id, RemotePathInput input, 
 api.MapPost("/servers/{id}/sftp/mkdir", async (string id, RemotePathInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.CreateDirectory(id, input.RemotePath, "web"))));
 api.MapPost("/servers/{id}/sftp/rename", async (string id, RenameRemoteInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.RenameRemote(id, input.OldPath, input.NewPath, "web"))));
 api.MapPost("/servers/{id}/sftp/delete", async (string id, RemotePathInput input, SshOperations ssh) => await SafeAsync(async () => TypedResults.Ok(await ssh.DeleteRemote(id, input.RemotePath, "web"))));
-api.MapPost("/servers/{id}/sftp/upload", async (string id, HttpRequest req, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () =>
+api.MapPost("/servers/{id}/sftp/upload", async (string id, HttpRequest req, ServerStore store, SshOperations ssh, CancellationToken ct) => await SafeAsync(async () =>
 {
     if (!req.HasFormContentType) throw new ArgumentException("请选择文件。");
     var form = await req.ReadFormAsync(ct);
     var file = form.Files.GetFile("file") ?? throw new ArgumentException("请选择文件。");
-    var dir = (form["directory"].ToString() ?? "/").Trim();
-    if (!dir.StartsWith('/')) throw new ArgumentException("目标目录必须是绝对路径。");
+    var view = store.Get(id).View;
     var overwrite = string.Equals(form["overwrite"].ToString(), "true", StringComparison.OrdinalIgnoreCase);
     var fileName = Path.GetFileName(file.FileName);
     if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/') || fileName.Contains('\\'))
         throw new ArgumentException("文件名无效。");
-    var remotePath = dir == "/" ? "/" + fileName : dir.TrimEnd('/') + "/" + fileName;
+    string remotePath;
+    if (view.Transport == "agent" || view.OsType == "windows")
+    {
+        var dir = AgentOperations.NormalizeWindowsPath(form["directory"].ToString(), allowEmptyDriveRoot: false);
+        remotePath = dir.EndsWith('\\') ? dir + fileName : dir + "\\" + fileName;
+    }
+    else
+    {
+        var dir = (form["directory"].ToString() ?? "/").Trim();
+        if (!dir.StartsWith('/')) throw new ArgumentException("目标目录必须是绝对路径。");
+        remotePath = dir == "/" ? "/" + fileName : dir.TrimEnd('/') + "/" + fileName;
+    }
     await using var stream = file.OpenReadStream();
     return TypedResults.Ok(await ssh.DirectUpload(id, remotePath, stream, file.Length, overwrite, "web"));
 })).DisableAntiforgery();
@@ -1297,12 +1357,31 @@ api.MapGet("/servers/{id}/docker/{container}/logs", async (string id, string con
     await SafeAsync(async () => TypedResults.Ok(await ssh.GetDockerLogs(id, container, lines, since, "web", ct))));
 api.MapGet("/servers/{id}/services", async (string id, SshOperations ssh, CancellationToken ct, bool failedOnly = false, string? unit = null) =>
     await SafeAsync(async () => TypedResults.Ok(await ssh.GetServiceStatus(id, failedOnly, unit, "web", ct))));
+api.MapPost("/servers/{id}/services/control", async (string id, ControlServiceInput input, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.ControlService(id, input.ServiceName, input.Action, "web", input.ConfirmDangerous, ct))));
 api.MapGet("/servers/{id}/services/logs", async (string id, string unit, SshOperations ssh, CancellationToken ct, int lines = 120, string? since = null) =>
     await SafeAsync(async () => TypedResults.Ok(await ssh.GetServiceLogs(id, unit, lines, since, "web", ct))));
+
+// --- Windows Native Host Ops (Processes, Ports, Event Logs, Scheduled Tasks) ---
+api.MapGet("/servers/{id}/processes", async (string id, SshOperations ssh, CancellationToken ct, string? filter = null, int limit = 80) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.ListProcesses(id, filter, limit, "web", ct))));
+api.MapPost("/servers/{id}/processes/kill", async (string id, KillProcessInput input, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.KillProcess(id, input.Pid, input.Name, "web", input.ConfirmDangerous, ct))));
+api.MapPost("/servers/{id}/processes/start", async (string id, StartProcessInput input, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.StartProcess(id, input, "web", ct))));
+api.MapGet("/servers/{id}/ports", async (string id, SshOperations ssh, CancellationToken ct, string? filter = null) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.ListPorts(id, filter, "web", ct))));
+api.MapGet("/servers/{id}/event-logs", async (string id, SshOperations ssh, CancellationToken ct, string? logName = "System", int maxCount = 50, int? level = null, string? provider = null) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.GetEventLogs(id, logName, maxCount, level, provider, "web", ct))));
+api.MapGet("/servers/{id}/tasks", async (string id, SshOperations ssh, CancellationToken ct, string? filter = null) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.ListTasks(id, filter, "web", ct))));
+api.MapPost("/servers/{id}/tasks/control", async (string id, ControlTaskInput input, SshOperations ssh, CancellationToken ct) =>
+    await SafeAsync(async () => TypedResults.Ok(await ssh.ControlTask(id, input.TaskName, input.Action, "web", input.ConfirmDangerous, ct))));
+
 api.MapPost("/command-guard/check", (CommandGuardCheckInput input, ServerStore store) => Safe(() =>
 {
     var cmd = input.Command ?? "";
-    var match = CommandGuard.Evaluate(cmd, store.GetCommandGuardEnabled(), store.GetCommandGuardCustomRules());
+    var match = CommandGuard.Evaluate(cmd, store.GetCommandGuardEnabled(), store.GetCommandGuardCustomRules(), input.OsType ?? "linux");
     if (match is null)
         return TypedResults.Ok(new CommandGuardCheckResult(false, false, null, null, null));
     var analysis = CommandExplainer.Explain(cmd, match);
@@ -1538,6 +1617,269 @@ app.MapGet("/staging-dl/{token}/{fileName}", IResult (string token, string fileN
     return TypedResults.File(stream, "application/octet-stream", ticket.FileName, enableRangeProcessing: false);
 }).RequireRateLimiting("login");
 
+// --- Windows Agent Binary Hosting & One-Click Enrollment ---
+api.MapGet("/agent/binary", (AgentBootstrapService agentBootstrap) => TypedResults.Ok(agentBootstrap.GetBinaryInfo()));
+api.MapPost("/agent/binary", async (HttpRequest req, AgentBootstrapService agentBootstrap, ServerStore store, HttpContext ctx, CancellationToken ct) => await SafeAsync(async () =>
+{
+    if (!req.HasFormContentType) throw new ArgumentException("请选择 ServerPilot.Agent.exe 文件。");
+    var form = await req.ReadFormAsync(ct);
+    var file = form.Files.GetFile("file") ?? throw new ArgumentException("请选择 ServerPilot.Agent.exe 文件。");
+    await using var stream = file.OpenReadStream();
+    var info = await agentBootstrap.SaveUploadedBinaryAsync(stream, file.Length, ct);
+    store.Audit("web", "-", "agent.binary_upload", "success", $"已更新托管 Windows Agent：v{info.Version} ({info.SizeBytes} B · SHA256={info.Sha256[..Math.Min(16, info.Sha256.Length)]}…)", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(info);
+})).DisableAntiforgery();
+api.MapGet("/agent/enroll", (AgentBootstrapService agentBootstrap) => TypedResults.Ok(agentBootstrap.ListRecentTickets(15)));
+api.MapPost("/agent/enroll", (AgentEnrollCreateInput input, AgentBootstrapService agentBootstrap, ServerStore store, HttpContext ctx) => Safe(() =>
+{
+    var fallbackBase = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+    var res = agentBootstrap.CreateTicket(input, "web", fallbackBase);
+    store.Audit("web", "-", "agent.enroll_create", "success", $"已签发 Windows 双向认证接入票据 #{res.Id}（端口 {res.Port} · 限用 {res.MaxUses} 次 · 有效期 {res.TtlSeconds}s）", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return TypedResults.Ok(res);
+}));
+api.MapGet("/agent/enroll/{id}", IResult (string id, AgentBootstrapService agentBootstrap) =>
+{
+    var status = agentBootstrap.GetStatus(id);
+    return status is null ? TypedResults.NotFound(new ErrorResponse("接入票据不存在或已过期清理。")) : TypedResults.Ok(status);
+});
+api.MapDelete("/agent/enroll/{id}", IResult (string id, AgentBootstrapService agentBootstrap, ServerStore store, HttpContext ctx) =>
+{
+    var ok = agentBootstrap.Revoke(id);
+    if (ok) store.Audit("web", "-", "agent.enroll_revoke", "success", $"已手动吊销 Windows 一键接入票据 #{id}", clientIp: ClientIp(ctx), alwaysRecordDetail: true);
+    return ok ? TypedResults.Ok(new OkResponse(true)) : TypedResults.NotFound(new ErrorResponse("接入票据不存在。"));
+});
+
+// Public short-lived mutual-auth enrollment endpoints (strictly authenticated by ticket + hubAuthKey)
+app.MapGet("/agent-bootstrap/install.ps1", IResult (string? t, string? k, string? name, string? tags, int? port, AgentBootstrapService agentBootstrap, VaultKeyManager vault, PanelSecurityService security, ServerStore store, HttpContext ctx) =>
+{
+    if (vault.IsSealed)
+        return TypedResults.Text("# ServerPilot 保险库当前已锁定 (Sealed)，请先在 Web 面板解锁后重试。", "text/plain; charset=utf-8", statusCode: 423);
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip, "agent-enroll");
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Text($"# {locked.Reason}", "text/plain; charset=utf-8", statusCode: 429);
+    }
+    if (!agentBootstrap.TryValidateForBootstrap(t, k, out var failReason, out var enrollCtx) || enrollCtx is null)
+    {
+        security.RecordFailure(ip, "agent-enroll", ua);
+        store.Audit("agent-enroll", "-", "agent.install_script", "failed", $"一键安装脚本双向凭据校验失败（{failReason}）", clientIp: ip, alwaysRecordDetail: true);
+        return TypedResults.Text("Write-Host '[Error] 接入命令已失效、密钥不匹配、已过期或已用尽，请在 ServerPilot 面板重新生成。' -ForegroundColor Red", "text/plain; charset=utf-8", statusCode: 401);
+    }
+    var bin = agentBootstrap.GetBinaryInfo();
+    if (!bin.Available)
+        return TypedResults.Text("Write-Host '[Error] 服务端尚未托管 ServerPilot.Agent.exe。' -ForegroundColor Red", "text/plain; charset=utf-8", statusCode: 404);
+    security.RecordAuthSuccess(ip, "agent-enroll");
+    var script = agentBootstrap.RenderInstallPowerShellScript(t!.Trim(), k!.Trim(), enrollCtx, bin, name, tags, port);
+    return TypedResults.Text(script, "text/plain; charset=utf-8");
+}).RequireRateLimiting("login");
+
+app.MapGet("/agent-bootstrap/agent.exe", IResult (string? t, string? k, AgentBootstrapService agentBootstrap, VaultKeyManager vault, PanelSecurityService security, ServerStore store, HttpContext ctx) =>
+{
+    if (vault.IsSealed)
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse("保险库当前已锁定。", VaultSealed: true), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 423);
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip, "agent-enroll");
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+    if (!agentBootstrap.TryValidateForBootstrap(t, k, out var failReason, out _))
+    {
+        security.RecordFailure(ip, "agent-enroll", ua);
+        store.Audit("agent-enroll", "-", "agent.binary_download", "failed", $"Agent 下载鉴权失败（{failReason}）", clientIp: ip, alwaysRecordDetail: true);
+        return TypedResults.Unauthorized();
+    }
+    var binPath = agentBootstrap.ResolveAgentBinaryPath();
+    if (binPath is null) return TypedResults.NotFound(new ErrorResponse("服务端未找到 ServerPilot.Agent.exe。"));
+    security.RecordAuthSuccess(ip, "agent-enroll");
+    return TypedResults.PhysicalFile(binPath, "application/octet-stream", "ServerPilot.Agent.exe");
+}).RequireRateLimiting("login");
+
+app.MapPost("/agent-bootstrap/register", async Task<IResult> (HttpContext ctx, AgentBootstrapService agentBootstrap, VaultKeyManager vault, PanelSecurityService security, ServerStore store, SshOperations ssh, NotificationService notifications, CancellationToken ct) =>
+{
+    if (vault.IsSealed)
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse("保险库当前已锁定，无法自动写入新主机（Agent 将保持重试直至解锁）。", VaultSealed: true), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 423);
+    var ip = ClientIp(ctx);
+    var ua = ctx.Request.Headers.UserAgent.ToString();
+    var locked = security.CheckLocked(ip, "agent-enroll");
+    if (locked.IsLocked)
+    {
+        ctx.Response.Headers["Retry-After"] = locked.RetryAfterSeconds.ToString();
+        return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(locked.Reason), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: 429);
+    }
+
+    var auth = ctx.Request.Headers.Authorization.ToString();
+    var rawToken = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? auth[7..].Trim() : "";
+    if (string.IsNullOrEmpty(rawToken))
+    {
+        security.RecordFailure(ip, "agent-enroll", ua);
+        return TypedResults.Unauthorized();
+    }
+
+    AgentRegisterPayload? payload;
+    try
+    {
+        payload = await JsonSerializer.DeserializeAsync(ctx.Request.Body, ApiJsonContext.Default.AgentRegisterPayload, ct);
+    }
+    catch
+    {
+        return TypedResults.BadRequest(new ErrorResponse("请求 JSON 格式无效。"));
+    }
+    if (payload is null) return TypedResults.BadRequest(new ErrorResponse("注册载荷不能为空。"));
+
+    static string NormalizeIp(string? raw)
+    {
+        var s = (raw ?? "").Trim();
+        if (s.StartsWith("::ffff:", StringComparison.OrdinalIgnoreCase)) s = s[7..];
+        return s;
+    }
+
+    var reportedHost = NormalizeIp(payload.Host);
+    var remoteIp = NormalizeIp(ip);
+    var effectiveHost = !string.IsNullOrWhiteSpace(reportedHost) && reportedHost is not ("127.0.0.1" or "::1" or "localhost")
+        ? reportedHost
+        : (!string.IsNullOrWhiteSpace(remoteIp) && remoteIp is not ("127.0.0.1" or "::1" or "unknown")
+            ? remoteIp
+            : (string.IsNullOrWhiteSpace(reportedHost) ? "127.0.0.1" : reportedHost));
+
+    var port = payload.Port is >= 1 and <= 65535 ? payload.Port : 9527;
+    var fp = (payload.HostFingerprint ?? "").Trim();
+    var clientNonce = (payload.ClientNonce ?? "").Trim();
+    var encryptedToken = (payload.EncryptedToken ?? "").Trim();
+    var clientProof = (payload.ClientProof ?? "").Trim();
+
+    if (string.IsNullOrWhiteSpace(fp) || string.IsNullOrWhiteSpace(clientNonce) ||
+        string.IsNullOrWhiteSpace(encryptedToken) || string.IsNullOrWhiteSpace(clientProof))
+        return TypedResults.BadRequest(new ErrorResponse("缺少双向认证必需字段（hostFingerprint / clientNonce / encryptedToken / clientProof）。"));
+
+    try
+    {
+        var outcome = agentBootstrap.TryConsumeMutualEnrollment(
+            rawToken,
+            clientNonce,
+            fp,
+            encryptedToken,
+            clientProof,
+            (enrollCtx, decryptedAgentToken) =>
+            {
+                var desiredName = AgentBootstrapService.SanitizeNodeName(
+                    !string.IsNullOrWhiteSpace(payload.Name) ? payload.Name
+                    : (!string.IsNullOrWhiteSpace(enrollCtx.DefaultName) ? enrollCtx.DefaultName : payload.MachineName));
+
+                var mergedTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var part in (enrollCtx.DefaultTags + "," + (payload.Tags ?? "")).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                    mergedTags.Add(part);
+                if (mergedTags.Count == 0) mergedTags.Add("Windows");
+
+                var all = store.List();
+                var existing = all.FirstOrDefault(s =>
+                    s.Transport == "agent" &&
+                    string.Equals(s.Host, effectiveHost, StringComparison.OrdinalIgnoreCase) &&
+                    s.Port == port);
+
+                if (existing is null && enrollCtx.AllowOverwrite)
+                {
+                    existing = all.FirstOrDefault(s =>
+                        s.Transport == "agent" &&
+                        string.Equals(s.Name, desiredName, StringComparison.OrdinalIgnoreCase));
+                }
+
+                ServerView saved;
+                bool updated;
+                if (existing is not null && enrollCtx.AllowOverwrite)
+                {
+                    foreach (var oldTag in existing.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                        mergedTags.Add(oldTag);
+                    var note = string.IsNullOrWhiteSpace(existing.Notes)
+                        ? (!string.IsNullOrWhiteSpace(payload.OsName) ? payload.OsName : "Windows Agent")
+                        : existing.Notes;
+                    saved = store.Save(existing.Id, new ServerInput(
+                        existing.Name, effectiveHost, port, "agent", "agentToken",
+                        decryptedAgentToken, null, null, fp, string.Join(", ", mergedTags), note,
+                        UseServiceKey: false, TryKeyboard: false, Proxy: existing.Proxy, AllowedRemotePaths: existing.AllowedRemotePaths,
+                        SharedKeyId: null, JumpServerId: existing.JumpServerId,
+                        Provider: existing.Provider, Region: existing.Region, ExpiresAt: existing.ExpiresAt,
+                        BillingCycle: existing.BillingCycle, RenewalPrice: existing.RenewalPrice,
+                        TrafficLimitGb: existing.TrafficLimitGb, TrafficResetDay: existing.TrafficResetDay,
+                        Disabled: false, SecurityTier: existing.SecurityTier, IsCanary: existing.IsCanary,
+                        Transport: "agent", OsType: "windows"));
+                    updated = true;
+                }
+                else
+                {
+                    var finalName = desiredName;
+                    var suffix = 2;
+                    while (all.Any(s => string.Equals(s.Name, finalName, StringComparison.OrdinalIgnoreCase)))
+                        finalName = $"{desiredName}-{suffix++}";
+
+                    var note = !string.IsNullOrWhiteSpace(payload.OsName) ? payload.OsName : "Windows Agent";
+                    saved = store.Save(null, new ServerInput(
+                        finalName, effectiveHost, port, "agent", "agentToken",
+                        decryptedAgentToken, null, null, fp, string.Join(", ", mergedTags), note,
+                        Transport: "agent", OsType: "windows"));
+                    updated = false;
+                }
+
+                return new AgentEnrolledServerItem(saved.Id, saved.Name, saved.Host, saved.Port, updated, DateTimeOffset.UtcNow.ToString("O"));
+            },
+            out var enrolled,
+            out var serverProof,
+            out var failReason);
+
+        if (outcome != AgentBootstrapService.EnrollConsumeOutcome.Ok || enrolled is null)
+        {
+            if (outcome != AgentBootstrapService.EnrollConsumeOutcome.TerminalGone)
+                security.RecordFailure(ip, "agent-enroll", ua);
+            store.Audit("agent-enroll", "-", "agent.enroll", "failed", $"自动回传注册被拒绝（{failReason}）", clientIp: ip, alwaysRecordDetail: true);
+            var statusCode = outcome switch
+            {
+                AgentBootstrapService.EnrollConsumeOutcome.TerminalGone => 410,
+                AgentBootstrapService.EnrollConsumeOutcome.MutualAuthFailed => 403,
+                _ => 401
+            };
+            var msg = outcome switch
+            {
+                AgentBootstrapService.EnrollConsumeOutcome.TerminalGone => "接入票据已过期、已用尽或已被管理员吊销。",
+                AgentBootstrapService.EnrollConsumeOutcome.MutualAuthFailed => "双向互认密钥校验或密钥解密失败，已拒绝非授权认领。",
+                _ => "接入票据无效。"
+            };
+            return TypedResults.Content(JsonSerializer.Serialize(new ErrorResponse(msg), ApiJsonContext.Default.ErrorResponse), "application/json; charset=utf-8", statusCode: statusCode);
+        }
+
+        security.RecordAuthSuccess(ip, "agent-enroll");
+        store.Audit("agent-enroll", enrolled.ServerName, "agent.enroll", "success",
+            $"Windows Agent 双向认证通过并自动{(enrolled.Updated ? "更新" : "接入")}：{enrolled.Host}:{enrolled.Port}（TLS 指纹已钉扎，随机单机密钥已加密入库）",
+            clientIp: ip, alwaysRecordDetail: true);
+        notifications.Fire("server", $"⚡ Windows 主机已双向认证接入：{enrolled.ServerName}",
+            $"地址：{enrolled.Host}:{enrolled.Port}\n动作：{(enrolled.Updated ? "更新已有节点密钥与指纹" : "自动新增 Windows Agent 节点")}\n来源 IP：{ip}");
+
+        var enrolledId = enrolled.ServerId;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(800);
+                await ssh.GetSnapshot(enrolledId, "system", CancellationToken.None);
+            }
+            catch { }
+        });
+
+        return TypedResults.Ok(new AgentRegisterResult(
+            true, enrolled.ServerId, enrolled.ServerName, enrolled.Host, enrolled.Port, enrolled.Updated,
+            "双向认证通过，TLS 证书指纹与随机单机密钥已加密保存。",
+            serverProof));
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or TierVaultSealedException)
+    {
+        return TypedResults.BadRequest(new ErrorResponse(ex.Message));
+    }
+}).RequireRateLimiting("login");
+
 app.MapMcp("/mcp");
 
 var spaIndexPath = Path.Combine(app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot"), "index.html");
@@ -1548,8 +1890,11 @@ app.Lifetime.ApplicationStopping.Register(() =>
 {
     app.Services.GetRequiredService<AutoBackupService>().Dispose();
     app.Services.GetRequiredService<ExternalAuthService>().Dispose();
+    app.Services.GetRequiredService<ZeroGateOfflineEmergencyService>().Dispose();
     app.Services.GetRequiredService<PushApprovalService>().Dispose();
     app.Services.GetRequiredService<TerminalSessionManager>().Dispose();
+    app.Services.GetRequiredService<SshOperations>().Dispose();
+    app.Services.GetRequiredService<AgentOperations>().Dispose();
     app.Services.GetRequiredService<TierVaultManager>().Dispose();
     app.Services.GetRequiredService<VaultKeyManager>().Dispose();
 });
@@ -1586,11 +1931,14 @@ static (string ReasonLabel, string UserMessage) FormatMfaFailure(MfaVerifyResult
         "6 位动态验证码或恢复码不正确，请确认手机验证器中选的是当前 ServerPilot 条目。")
 };
 
-static async Task CompleteWebLoginAsync(HttpContext ctx, ServerStore store, PanelSecurityService security, NotificationService notifications, string version, string ip, string ua, string methodLabel)
+static async Task CompleteWebLoginAsync(HttpContext ctx, ServerStore store, PanelSecurityService security, NotificationService notifications, string version, string ip, string ua, string methodLabel, TimeSpan? sessionLifetime = null)
 {
     var epoch = store.GetSessionEpoch();
     var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "admin"), new Claim("password-version", version), new Claim("session-epoch", epoch)], CookieAuthenticationDefaults.AuthenticationScheme);
-    await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity));
+    var props = sessionLifetime.HasValue
+        ? new AuthenticationProperties { IsPersistent = false, AllowRefresh = false, ExpiresUtc = DateTimeOffset.UtcNow.Add(sessionLifetime.Value) }
+        : new AuthenticationProperties();
+    await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity), props);
     var loginOutcome = security.RecordWebLoginSuccess(ip, store);
     var loginDetail = loginOutcome.HadRecentFailures
         ? $"登录成功（{methodLabel}，注意：近 10 分钟内存在连续错误记录）· UA: {ua}"

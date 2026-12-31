@@ -12,12 +12,14 @@ namespace ServerPilot;
 public sealed record ServerInput(string? Name, string? Host, int Port, string? Username, string? AuthType, string? Password, string? PrivateKey, string? Passphrase, string? HostFingerprint, string? Tags, string? Notes,
     bool UseServiceKey = false, bool TryKeyboard = false, string? Proxy = null, string? AllowedRemotePaths = null, string? SharedKeyId = null, string? JumpServerId = null,
     string? Provider = null, string? Region = null, string? ExpiresAt = null, string? BillingCycle = null, string? RenewalPrice = null,
-    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false, string? SecurityTier = null, bool IsCanary = false);
+    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false, string? SecurityTier = null, bool IsCanary = false,
+    string? Transport = null, string? OsType = null);
 public sealed record SharedKeyInput(string? Name, string? PrivateKey, string? Passphrase, string? Notes = null);
 public sealed record ServerView(string Id, string Name, string Host, int Port, string Username, string AuthType, string HostFingerprint, string Tags, string Notes, string UpdatedAt,
     bool UseServiceKey, bool TryKeyboard, string Proxy, string AllowedRemotePaths, string JumpServerId = "", string SharedKeyId = "",
     string Provider = "", string Region = "", string ExpiresAt = "", string BillingCycle = "", string RenewalPrice = "",
-    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false, string SecurityTier = "standard", bool TierLocked = false, bool IsCanary = false);
+    double? TrafficLimitGb = null, int? TrafficResetDay = null, bool Disabled = false, string SecurityTier = "standard", bool TierLocked = false, bool IsCanary = false,
+    string Transport = "ssh", string OsType = "linux");
 public sealed record Credential(string? Password, string? PrivateKey, string? Passphrase, string? ProxyUrl = null);
 public sealed record StoredServer(ServerView View, Credential Credential);
 
@@ -115,6 +117,24 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
                 owner_actor TEXT NOT NULL DEFAULT '',
                 source_server_id TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS agent_enroll_tickets(
+                id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL UNIQUE,
+                hub_auth_key_enc TEXT NOT NULL,
+                issued_by TEXT NOT NULL DEFAULT 'web',
+                base_url TEXT NOT NULL,
+                default_name TEXT NOT NULL DEFAULT '',
+                default_tags TEXT NOT NULL DEFAULT '',
+                default_port INTEGER NOT NULL DEFAULT 9527,
+                allow_overwrite INTEGER NOT NULL DEFAULT 1,
+                insecure_hub INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                uses INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                registered_json TEXT NOT NULL DEFAULT '[]');
+            CREATE INDEX IF NOT EXISTS agent_enroll_exp_idx ON agent_enroll_tickets(expires_at);
             """;
         cmd.ExecuteNonQuery();
         EnsureColumns(c);
@@ -156,7 +176,9 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             ("traffic_reset_day", "ALTER TABLE servers ADD COLUMN traffic_reset_day INTEGER"),
             ("disabled", "ALTER TABLE servers ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"),
             ("security_tier", "ALTER TABLE servers ADD COLUMN security_tier TEXT NOT NULL DEFAULT 'standard'"),
-            ("is_canary", "ALTER TABLE servers ADD COLUMN is_canary INTEGER NOT NULL DEFAULT 0")
+            ("is_canary", "ALTER TABLE servers ADD COLUMN is_canary INTEGER NOT NULL DEFAULT 0"),
+            ("transport", "ALTER TABLE servers ADD COLUMN transport TEXT NOT NULL DEFAULT 'ssh'"),
+            ("os_type", "ALTER TABLE servers ADD COLUMN os_type TEXT NOT NULL DEFAULT 'linux'")
         ]);
         EnsureTableColumns(c, "shared_keys", [
             ("algorithm", "ALTER TABLE shared_keys ADD COLUMN algorithm TEXT NOT NULL DEFAULT ''"),
@@ -223,11 +245,24 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         mark.ExecuteNonQuery();
     }
 
+    public static string NormalizeTransport(string? transport) =>
+        string.Equals(transport?.Trim(), "agent", StringComparison.OrdinalIgnoreCase) ? "agent" : "ssh";
+
+    public static string NormalizeOsType(string? osType, string transport)
+    {
+        var t = (osType ?? "").Trim().ToLowerInvariant();
+        if (t is "windows" or "win") return "windows";
+        if (t is "linux" or "unix" or "posix") return "linux";
+        return transport == "agent" ? "windows" : "linux";
+    }
+
     private ServerView View(SqliteDataReader r)
     {
         var id = r.GetString(0);
         var tier = TierVaultManager.NormalizeTier(r.IsDBNull(24) ? "standard" : r.GetString(24));
         var isCanary = !r.IsDBNull(25) && r.GetInt32(25) != 0;
+        var transport = NormalizeTransport(r.IsDBNull(26) ? "ssh" : r.GetString(26));
+        var osType = NormalizeOsType(r.IsDBNull(27) ? null : r.GetString(27), transport);
         var tierLocked = tier != "standard" && tierVault.IsLocked(tier);
         var rawNotes = r.GetString(8);
         var notes = tierLocked ? "" : DecryptTextForTierOrLegacy(rawNotes, $"servers.notes:{id}", tier);
@@ -237,30 +272,30 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             r.GetInt32(10) != 0, r.GetInt32(11) != 0, MaskProxy(r.GetString(12)), r.GetString(13), r.GetString(14), r.GetString(15),
             r.GetString(16), r.GetString(17), r.GetString(18), r.GetString(19), r.GetString(20),
             r.IsDBNull(21) ? null : r.GetDouble(21), r.IsDBNull(22) ? null : r.GetInt32(22), r.GetInt32(23) != 0,
-            tier, tierLocked, isCanary);
+            tier, tierLocked, isCanary, transport, osType);
     }
 
     public List<ServerView> List()
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary FROM servers ORDER BY name";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary,transport,os_type FROM servers ORDER BY name";
         using var r = cmd.ExecuteReader(); var rows = new List<ServerView>(); while (r.Read()) rows.Add(View(r)); return rows;
     }
 
     public StoredServer Get(string idOrName)
     {
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary,credential FROM servers WHERE id=$id OR name=$id COLLATE NOCASE";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary,transport,os_type,credential FROM servers WHERE id=$id OR name=$id COLLATE NOCASE";
         cmd.Parameters.AddWithValue("$id", idOrName);
         using var r = cmd.ExecuteReader();
         if (!r.Read()) throw new ArgumentException("找不到指定服务器。请使用服务器 ID 或名称。");
         var view = View(r);
         if (view.TierLocked)
             throw new TierVaultSealedException(view.SecurityTier);
-        var cred = DecryptCredentialForTier(r.GetString(26), $"servers.cred:{view.Id}", view.SecurityTier);
+        var cred = DecryptCredentialForTier(r.GetString(28), $"servers.cred:{view.Id}", view.SecurityTier);
         if (string.IsNullOrWhiteSpace(cred.ProxyUrl) && !string.IsNullOrWhiteSpace(r.GetString(12)))
             cred = cred with { ProxyUrl = r.GetString(12) };
-        if (view.AuthType == "privateKey" && !string.IsNullOrEmpty(view.SharedKeyId))
+        if (view.Transport == "ssh" && view.AuthType == "privateKey" && !string.IsNullOrEmpty(view.SharedKeyId))
         {
             var shared = GetSharedKey(view.SharedKeyId);
             cred = new Credential(null, shared.PrivateKey, shared.Passphrase, cred.ProxyUrl);
@@ -270,15 +305,25 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
 
     public ServerView Save(string? id, ServerInput input)
     {
+        var previous = id is null ? null : Get(id); // Throws TierVaultSealedException if previous tier is locked
+        var transport = NormalizeTransport(input.Transport ?? previous?.View.Transport);
+        var osType = NormalizeOsType(input.OsType ?? previous?.View.OsType, transport);
+
         var name = Required(input.Name, "名称", 80); var host = Required(input.Host, "地址", 255);
-        var username = Required(input.Username, "用户名", 128); var auth = Required(input.AuthType, "认证方式", 20);
-        var fingerprint = Required(input.HostFingerprint, "SSH 主机指纹", 100);
-        if (!Regex.IsMatch(fingerprint, @"^SHA256:[A-Za-z0-9+/]{43}$")) throw new ArgumentException("主机指纹应为 SHA256: 开头的 OpenSSH 指纹。");
-        if (input.Port is < 1 or > 65535) throw new ArgumentException("SSH 端口无效。");
-        if (auth is not ("password" or "privateKey" or "sshCert")) throw new ArgumentException("请选择密码、私钥或 ZeroGate SSH CA 短期证书认证。");
+        var username = transport == "agent"
+            ? (string.IsNullOrWhiteSpace(input.Username) ? "agent" : Optional(input.Username, 128))
+            : Required(input.Username, "用户名", 128);
+        var auth = transport == "agent"
+            ? "agentToken"
+            : Required(input.AuthType, "认证方式", 20);
+        var fingerprint = Required(input.HostFingerprint, transport == "agent" ? "Agent TLS 证书指纹" : "SSH 主机指纹", 100);
+        if (!Regex.IsMatch(fingerprint, @"^SHA256:[A-Za-z0-9+/]{43}$"))
+            throw new ArgumentException(transport == "agent" ? "TLS 证书指纹应为 SHA256: 开头的指纹。" : "主机指纹应为 SHA256: 开头的 OpenSSH 指纹。");
+        if (input.Port is < 1 or > 65535) throw new ArgumentException(transport == "agent" ? "Agent 端口无效。" : "SSH 端口无效。");
+        if (transport == "ssh" && auth is not ("password" or "privateKey" or "sshCert"))
+            throw new ArgumentException("请选择密码、私钥或 ZeroGate SSH CA 短期证书认证。");
         if (host.Any(char.IsWhiteSpace) || host.Contains('/') || host.Contains('@')) throw new ArgumentException("服务器地址无效。");
 
-        var previous = id is null ? null : Get(id); // Throws TierVaultSealedException if previous tier is locked
         var targetTier = TierVaultManager.NormalizeTier(input.SecurityTier ?? previous?.View.SecurityTier ?? "standard");
         if (targetTier != "standard")
         {
@@ -309,12 +354,17 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         var maskedProxy = effectiveProxyUrl is null ? "" : MaskProxy(effectiveProxyUrl);
 
         var jumpServerId = (input.JumpServerId ?? "").Trim();
-        var allowedRemote = NormalizeRemoteRoots(input.AllowedRemotePaths);
+        var allowedRemote = NormalizeRemoteRoots(input.AllowedRemotePaths, osType);
         var sameAuth = previous?.View.AuthType == auth;
-        var sharedKeyId = auth == "privateKey" ? (input.SharedKeyId ?? "").Trim() : "";
+        var sharedKeyId = transport == "ssh" && auth == "privateKey" ? (input.SharedKeyId ?? "").Trim() : "";
 
         Credential credential;
-        if (auth == "privateKey" && !string.IsNullOrEmpty(sharedKeyId))
+        if (transport == "agent")
+        {
+            var tokenVal = !string.IsNullOrEmpty(input.Password) ? input.Password.Trim() : sameAuth ? previous?.Credential.Password : null;
+            credential = new Credential(tokenVal, null, null, effectiveProxyUrl);
+        }
+        else if (auth == "privateKey" && !string.IsNullOrEmpty(sharedKeyId))
         {
             var shared = GetSharedKey(sharedKeyId);
             if (targetTier != "standard")
@@ -346,7 +396,11 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
                 effectiveProxyUrl);
         }
 
-        if (!input.UseServiceKey && string.IsNullOrEmpty(sharedKeyId) && auth != "sshCert")
+        if (transport == "agent")
+        {
+            if (string.IsNullOrWhiteSpace(credential.Password)) throw new ArgumentException("请输入 Windows Agent 认证密钥。");
+        }
+        else if (!input.UseServiceKey && string.IsNullOrEmpty(sharedKeyId) && auth != "sshCert")
         {
             if (auth == "password" && string.IsNullOrEmpty(credential.Password)) throw new ArgumentException("请输入 SSH 密码。");
             if (auth == "privateKey" && string.IsNullOrWhiteSpace(credential.PrivateKey)) throw new ArgumentException("请选择共享密钥或输入 SSH 私钥。");
@@ -388,22 +442,25 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         using var cmd = c.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            INSERT INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary)
-            VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$credential,$updated,$serviceKey,$keyboard,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled,$tier,$canary)
+            INSERT INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary,transport,os_type)
+            VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$credential,$updated,$serviceKey,$keyboard,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled,$tier,$canary,$transport,$osType)
             ON CONFLICT(id) DO UPDATE SET name=$name,host=$host,port=$port,username=$username,auth_type=$auth,
               host_fingerprint=$fp,tags=$tags,notes=$notes,credential=$credential,updated_at=$updated,
               use_service_key=$serviceKey,try_keyboard=$keyboard,proxy=$proxy,allowed_remote_paths=$allowed,jump_server_id=$jump,shared_key_id=$sharedKey,
-              provider=$provider,region=$region,expires_at=$expiresAt,billing_cycle=$billingCycle,renewal_price=$renewalPrice,traffic_limit_gb=$trafficLimit,traffic_reset_day=$trafficReset,disabled=$disabled,security_tier=$tier,is_canary=$canary
+              provider=$provider,region=$region,expires_at=$expiresAt,billing_cycle=$billingCycle,renewal_price=$renewalPrice,traffic_limit_gb=$trafficLimit,traffic_reset_day=$trafficReset,disabled=$disabled,security_tier=$tier,is_canary=$canary,transport=$transport,os_type=$osType
             """;
+        var effectiveUseServiceKey = transport == "ssh" && input.UseServiceKey;
+        var effectiveTryKeyboard = transport == "ssh" && input.TryKeyboard;
         foreach (var (k, v) in new Dictionary<string, object>
         {
             ["$id"] = id, ["$name"] = name, ["$host"] = host, ["$port"] = input.Port, ["$username"] = username,
             ["$auth"] = auth, ["$fp"] = fingerprint, ["$tags"] = Optional(input.Tags, 300), ["$notes"] = EncryptTextForTier(notes, $"servers.notes:{id}", targetTier),
-            ["$credential"] = EncryptCredentialForTier(credential, $"servers.cred:{id}", targetTier), ["$updated"] = updated, ["$serviceKey"] = input.UseServiceKey ? 1 : 0,
-            ["$keyboard"] = input.TryKeyboard ? 1 : 0, ["$proxy"] = maskedProxy, ["$allowed"] = allowedRemote, ["$jump"] = jumpServerId, ["$sharedKey"] = sharedKeyId,
+            ["$credential"] = EncryptCredentialForTier(credential, $"servers.cred:{id}", targetTier), ["$updated"] = updated, ["$serviceKey"] = effectiveUseServiceKey ? 1 : 0,
+            ["$keyboard"] = effectiveTryKeyboard ? 1 : 0, ["$proxy"] = maskedProxy, ["$allowed"] = allowedRemote, ["$jump"] = jumpServerId, ["$sharedKey"] = sharedKeyId,
             ["$provider"] = provider, ["$region"] = region, ["$expiresAt"] = expiresAt, ["$billingCycle"] = billingCycle, ["$renewalPrice"] = renewalPrice,
             ["$trafficLimit"] = (object?)trafficLimitGb ?? DBNull.Value, ["$trafficReset"] = (object?)trafficResetDay ?? DBNull.Value,
-            ["$disabled"] = input.Disabled ? 1 : 0, ["$tier"] = targetTier, ["$canary"] = isCanary ? 1 : 0
+            ["$disabled"] = input.Disabled ? 1 : 0, ["$tier"] = targetTier, ["$canary"] = isCanary ? 1 : 0,
+            ["$transport"] = transport, ["$osType"] = osType
         }) cmd.Parameters.AddWithValue(k, v);
         try { cmd.ExecuteNonQuery(); } catch (SqliteException e) when (e.SqliteErrorCode == 19) { throw new ArgumentException("服务器名称已存在。"); }
         tx.Commit();
@@ -411,9 +468,9 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         Audit("web", name, previous is null ? "server.create" : "server.update", "success", auditDetail, alwaysRecordDetail: auditDetail.Length > 0);
         ServerChanged?.Invoke(id);
         return new(id, name, host, input.Port, username, auth, fingerprint, Optional(input.Tags, 300), notes, updated,
-            input.UseServiceKey, input.TryKeyboard, maskedProxy, allowedRemote, jumpServerId, sharedKeyId,
+            effectiveUseServiceKey, effectiveTryKeyboard, maskedProxy, allowedRemote, jumpServerId, sharedKeyId,
             provider, region, expiresAt, billingCycle, renewalPrice, trafficLimitGb, trafficResetDay, input.Disabled,
-            targetTier, false, isCanary);
+            targetTier, false, isCanary, transport, osType);
     }
 
     public ServerView SetServerDisabled(string id, bool disabled)
@@ -573,13 +630,15 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             var authType = r.GetString(3);
             var skid = r.GetString(4);
             var skname = r.GetString(5);
-            var summary = authType == "sshCert"
-                ? "ZeroGate SSH CA 短期证书（零静态私钥）"
-                : authType == "password"
-                    ? "SSH 密码认证"
-                    : !string.IsNullOrEmpty(skid)
-                        ? $"共享密钥：{(string.IsNullOrEmpty(skname) ? skid : skname)}"
-                        : "服务器独立私钥";
+            var summary = authType == "agentToken"
+                ? "Windows Agent 独立密钥"
+                : authType == "sshCert"
+                    ? "ZeroGate SSH CA 短期证书（零静态私钥）"
+                    : authType == "password"
+                        ? "SSH 密码认证"
+                        : !string.IsNullOrEmpty(skid)
+                            ? $"共享密钥：{(string.IsNullOrEmpty(skname) ? skid : skname)}"
+                            : "服务器独立私钥";
             list.Add(new(r.GetString(0), r.GetString(1), r.GetString(2), authType, skid, skname, summary, r.GetString(6), r.GetString(7)));
         }
         return list;
@@ -668,6 +727,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         var depth = 0;
         while (current is not null)
         {
+            if (current.Transport != "ssh")
+                throw new ArgumentException($"跳板机「{current.Name}」不是 SSH 服务器，跳板链路仅支持 Linux/SSH 主机。");
             if (!visited.Add(current.Id))
                 throw new ArgumentException("跳板机链路存在循环依赖，请重新选择。");
             depth++;
@@ -3063,10 +3124,12 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
                 credCipher = Encrypt(effectiveCred, $"servers.cred:{s.View.Id}");
             }
 
+            var impTransport = NormalizeTransport(s.View.Transport);
+            var impOsType = NormalizeOsType(s.View.OsType, impTransport);
             using var cmd = c.CreateCommand(); cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT OR REPLACE INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary)
-                VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$cred,$at,$sk,$kb,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled,$tier,$canary)
+                INSERT OR REPLACE INTO servers (id,name,host,port,username,auth_type,host_fingerprint,tags,notes,credential,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary,transport,os_type)
+                VALUES ($id,$name,$host,$port,$username,$auth,$fp,$tags,$notes,$cred,$at,$sk,$kb,$proxy,$allowed,$jump,$sharedKey,$provider,$region,$expiresAt,$billingCycle,$renewalPrice,$trafficLimit,$trafficReset,$disabled,$tier,$canary,$transport,$osType)
                 """;
             cmd.Parameters.AddWithValue("$id", s.View.Id);
             cmd.Parameters.AddWithValue("$name", s.View.Name);
@@ -3095,6 +3158,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             cmd.Parameters.AddWithValue("$disabled", s.View.Disabled ? 1 : 0);
             cmd.Parameters.AddWithValue("$tier", effectiveTier);
             cmd.Parameters.AddWithValue("$canary", s.View.IsCanary ? 1 : 0);
+            cmd.Parameters.AddWithValue("$transport", impTransport);
+            cmd.Parameters.AddWithValue("$osType", impOsType);
             cmd.ExecuteNonQuery();
             serversImported++;
         }
@@ -3140,7 +3205,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             var srvHistCred = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != ''");
             var hasNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != ''");
             var hasExtAuth = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='external_auth_config_enc' AND value != ''");
-            credCount = srvCred + skCred + skHistCred + srvHistCred + hasNotif + hasExtAuth;
+            var enrollTickets = ScalarInt(c, "SELECT COUNT(*) FROM agent_enroll_tickets WHERE hub_auth_key_enc != ''");
+            credCount = srvCred + skCred + skHistCred + srvHistCred + hasNotif + hasExtAuth + enrollTickets;
 
             encNotesCount = ScalarInt(c, "SELECT COUNT(*) FROM servers WHERE notes LIKE 'v2:%' OR notes LIKE 't1:%' OR notes LIKE 't2:%'");
             encSnapCount = ScalarInt(c, "SELECT COUNT(*) FROM server_snapshots WHERE payload LIKE 'v2:%' OR payload LIKE 't1:%' OR payload LIKE 't2:%'");
@@ -3153,7 +3219,8 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             var legSrvHist = ScalarInt(c, "SELECT COUNT(*) FROM server_credential_history WHERE credential != '' AND credential NOT LIKE 'v2:%' AND credential NOT LIKE 't1:%' AND credential NOT LIKE 't2:%'");
             var legNotif = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='notification_config_enc' AND value != '' AND value NOT LIKE 'v2:%'");
             var legExtAuth = ScalarInt(c, "SELECT COUNT(*) FROM settings WHERE key='external_auth_config_enc' AND value != '' AND value NOT LIKE 'v2:%'");
-            legacyCount = legNotes + legSnap + legSrvCred + legSkCred + legSkHist + legSrvHist + legNotif + legExtAuth;
+            var legEnroll = ScalarInt(c, "SELECT COUNT(*) FROM agent_enroll_tickets WHERE hub_auth_key_enc != '' AND hub_auth_key_enc NOT LIKE 'v2:%'");
+            legacyCount = legNotes + legSnap + legSrvCred + legSkCred + legSkHist + legSrvHist + legNotif + legExtAuth + legEnroll;
         }
 
         var autoBackup = GetKeyBackupStatus();
@@ -3371,6 +3438,24 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
             updated += upd.ExecuteNonQuery();
         }
 
+        // 8. agent_enroll_tickets (hub_auth_key_enc)
+        foreach (var (id, hubKeyRaw, _) in ReadRows(c, tx, "SELECT id, hub_auth_key_enc FROM agent_enroll_tickets", twoCols: false))
+        {
+            if (string.IsNullOrEmpty(hubKeyRaw)) continue;
+            var plain = hubKeyRaw.StartsWith("v2:", StringComparison.Ordinal)
+                ? VaultKeyManager.DecryptAnyWithKey(readKey, hubKeyRaw, Encoding.UTF8.GetBytes($"agent_enroll.hub_key:{id}"))
+                : Encoding.UTF8.GetBytes(hubKeyRaw);
+            string nextHubKey;
+            try { nextHubKey = VaultKeyManager.EncryptV2WithKey(writeKey, plain, Encoding.UTF8.GetBytes($"agent_enroll.hub_key:{id}")); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+            using var upd = c.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE agent_enroll_tickets SET hub_auth_key_enc=$k WHERE id=$id";
+            upd.Parameters.AddWithValue("$k", nextHubKey);
+            upd.Parameters.AddWithValue("$id", id);
+            updated += upd.ExecuteNonQuery();
+        }
+
         persistBeforeCommit?.Invoke();
         tx.Commit();
         try
@@ -3459,7 +3544,7 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
         using var c = Open(); using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary FROM servers WHERE id=$id";
+        cmd.CommandText = "SELECT id,name,host,port,username,auth_type,host_fingerprint,tags,notes,updated_at,use_service_key,try_keyboard,proxy,allowed_remote_paths,jump_server_id,shared_key_id,provider,region,expires_at,billing_cycle,renewal_price,traffic_limit_gb,traffic_reset_day,disabled,security_tier,is_canary,transport,os_type FROM servers WHERE id=$id";
         cmd.Parameters.AddWithValue("$id", id);
         using var r = cmd.ExecuteReader();
         return r.Read() ? View(r) : null;
@@ -3722,9 +3807,147 @@ public sealed class ServerStore(AppOptions options, VaultKeyManager vault, TierV
         cmd.ExecuteNonQuery();
     }
 
-    public static string NormalizeRemoteRoots(string? value)
+    // --- Windows Agent Enrollment Tickets (Persistent across restarts, hub_auth_key encrypted at rest) ---
+    public sealed record StoredAgentEnrollTicket(
+        string Id,
+        string TokenHash,
+        string HubAuthKey,
+        string IssuedBy,
+        string BaseUrl,
+        string DefaultName,
+        string DefaultTags,
+        int DefaultPort,
+        bool AllowOverwrite,
+        bool InsecureHub,
+        DateTime CreatedAtUtc,
+        DateTime ExpiresAtUtc,
+        int MaxUses,
+        int Uses,
+        bool Revoked,
+        List<AgentEnrolledServerItem> Registered);
+
+    private StoredAgentEnrollTicket ReadAgentEnrollTicket(SqliteDataReader r)
     {
-        var roots = (value ?? "").Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).ToList();
+        var id = r.GetString(0);
+        var hubKey = DecryptTextOrLegacy(r.GetString(2), $"agent_enroll.hub_key:{id}");
+        var created = DateTime.TryParse(r.GetString(10), null, System.Globalization.DateTimeStyles.RoundtripKind, out var cDt) ? cDt.ToUniversalTime() : DateTime.UtcNow;
+        var expires = DateTime.TryParse(r.GetString(11), null, System.Globalization.DateTimeStyles.RoundtripKind, out var eDt) ? eDt.ToUniversalTime() : DateTime.UtcNow;
+        List<AgentEnrolledServerItem> reg;
+        try { reg = JsonSerializer.Deserialize(r.GetString(15), ApiJsonContext.Default.ListAgentEnrolledServerItem) ?? []; }
+        catch { reg = []; }
+        return new StoredAgentEnrollTicket(
+            id, r.GetString(1), hubKey, r.GetString(3), r.GetString(4),
+            r.GetString(5), r.GetString(6), r.GetInt32(7),
+            r.GetInt32(8) != 0, r.GetInt32(9) != 0,
+            created, expires, r.GetInt32(12), r.GetInt32(13), r.GetInt32(14) != 0, reg);
+    }
+
+    public void SaveAgentEnrollTicket(StoredAgentEnrollTicket t)
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO agent_enroll_tickets(
+                id,token_hash,hub_auth_key_enc,issued_by,base_url,default_name,default_tags,default_port,
+                allow_overwrite,insecure_hub,created_at,expires_at,max_uses,uses,revoked,registered_json)
+            VALUES(
+                $id,$hash,$hubKey,$issuedBy,$baseUrl,$name,$tags,$port,
+                $overwrite,$insecure,$created,$expires,$maxUses,$uses,$revoked,$reg)
+            """;
+        cmd.Parameters.AddWithValue("$id", t.Id);
+        cmd.Parameters.AddWithValue("$hash", t.TokenHash);
+        cmd.Parameters.AddWithValue("$hubKey", EncryptText(t.HubAuthKey, $"agent_enroll.hub_key:{t.Id}"));
+        cmd.Parameters.AddWithValue("$issuedBy", t.IssuedBy);
+        cmd.Parameters.AddWithValue("$baseUrl", t.BaseUrl);
+        cmd.Parameters.AddWithValue("$name", t.DefaultName);
+        cmd.Parameters.AddWithValue("$tags", t.DefaultTags);
+        cmd.Parameters.AddWithValue("$port", t.DefaultPort);
+        cmd.Parameters.AddWithValue("$overwrite", t.AllowOverwrite ? 1 : 0);
+        cmd.Parameters.AddWithValue("$insecure", t.InsecureHub ? 1 : 0);
+        cmd.Parameters.AddWithValue("$created", t.CreatedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$expires", t.ExpiresAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$maxUses", t.MaxUses);
+        cmd.Parameters.AddWithValue("$uses", t.Uses);
+        cmd.Parameters.AddWithValue("$revoked", t.Revoked ? 1 : 0);
+        cmd.Parameters.AddWithValue("$reg", JsonSerializer.Serialize(t.Registered, ApiJsonContext.Default.ListAgentEnrolledServerItem));
+        cmd.ExecuteNonQuery();
+    }
+
+    public StoredAgentEnrollTicket? GetAgentEnrollTicketById(string id)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id,token_hash,hub_auth_key_enc,issued_by,base_url,default_name,default_tags,default_port,allow_overwrite,insecure_hub,created_at,expires_at,max_uses,uses,revoked,registered_json FROM agent_enroll_tickets WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadAgentEnrollTicket(r) : null;
+    }
+
+    public StoredAgentEnrollTicket? GetAgentEnrollTicketByHash(string tokenHash)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id,token_hash,hub_auth_key_enc,issued_by,base_url,default_name,default_tags,default_port,allow_overwrite,insecure_hub,created_at,expires_at,max_uses,uses,revoked,registered_json FROM agent_enroll_tickets WHERE token_hash=$hash";
+        cmd.Parameters.AddWithValue("$hash", tokenHash);
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadAgentEnrollTicket(r) : null;
+    }
+
+    public List<StoredAgentEnrollTicket> ListAgentEnrollTickets(int limit = 20)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id,token_hash,hub_auth_key_enc,issued_by,base_url,default_name,default_tags,default_port,allow_overwrite,insecure_hub,created_at,expires_at,max_uses,uses,revoked,registered_json FROM agent_enroll_tickets ORDER BY created_at DESC LIMIT $lim";
+        cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 100));
+        using var r = cmd.ExecuteReader();
+        var list = new List<StoredAgentEnrollTicket>();
+        while (r.Read()) list.Add(ReadAgentEnrollTicket(r));
+        return list;
+    }
+
+    public void UpdateAgentEnrollTicketProgress(string id, int uses, List<AgentEnrolledServerItem> registered)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "UPDATE agent_enroll_tickets SET uses=$uses, registered_json=$reg WHERE id=$id";
+        cmd.Parameters.AddWithValue("$uses", uses);
+        cmd.Parameters.AddWithValue("$reg", JsonSerializer.Serialize(registered, ApiJsonContext.Default.ListAgentEnrolledServerItem));
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public bool RevokeAgentEnrollTicket(string id)
+    {
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "UPDATE agent_enroll_tickets SET revoked=1 WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteNonQuery() > 0;
+    }
+
+    public void PruneOldAgentEnrollTickets()
+    {
+        var cutoff = DateTime.UtcNow.AddDays(-14).ToString("O");
+        using var c = Open(); using var cmd = c.CreateCommand();
+        cmd.CommandText = "DELETE FROM agent_enroll_tickets WHERE expires_at < $cutoff";
+        cmd.Parameters.AddWithValue("$cutoff", cutoff);
+        cmd.ExecuteNonQuery();
+    }
+
+    public static string NormalizeRemoteRoots(string? value, string osType = "linux")
+    {
+        var isWindows = string.Equals(osType, "windows", StringComparison.OrdinalIgnoreCase);
+        var comparer = isWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var roots = (value ?? "").Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct(comparer).ToList();
+        if (isWindows)
+        {
+            var normalized = new List<string>(roots.Count);
+            foreach (var raw in roots)
+            {
+                var root = raw.Replace('/', '\\').Trim();
+                if (root.Length > 4096 || root.Contains('\0') || root.Contains("..", StringComparison.Ordinal) ||
+                    !Regex.IsMatch(root, @"^[A-Za-z]:\\"))
+                    throw new ArgumentException("Windows 允许路径必须是盘符绝对路径（如 C:\\App），且不能包含 ..。每行一个。");
+                normalized.Add(root.Length > 3 ? root.TrimEnd('\\') : root);
+            }
+            return string.Join('\n', normalized.Distinct(StringComparer.OrdinalIgnoreCase));
+        }
+
         foreach (var root in roots)
             if (!root.StartsWith('/') || root.Length > 4096 || root.Contains('\0') || root.Contains("..", StringComparison.Ordinal))
                 throw new ArgumentException("远端允许路径必须是 Linux 绝对路径，且不能包含 ..。每行一个。");

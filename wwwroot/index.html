@@ -38,6 +38,7 @@
     </form>
     <div id="login-oidc-wrap" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
       <a id="login-oidc-btn" href="/api/auth/oidc/login" class="button secondary wide" style="text-decoration:none;justify-content:center">使用 ZeroGate 零信任中心登录</a>
+      <button type="button" id="login-offline-phone-btn" class="button secondary wide hidden" style="margin-top:8px">ZeroGate 失联？手机离线应急扫码</button>
       <p class="footnote" style="margin:6px 0 0;text-align:center">上方管理员密码始终作为应急逃生舱（Break-Glass）保留</p>
     </div>
     <div id="login-mfa-box" class="hidden">
@@ -193,6 +194,7 @@
         </div>
         <div class="page-actions">
           <button id="refresh-all-snapshots" class="button secondary">刷新状态</button>
+          <button id="open-win-enroll" class="button secondary">⚡ 一键接入 Windows</button>
           <button id="open-import-ssh" class="button secondary">导入 SSH Config</button>
           <button id="add-server" class="button primary">＋ 添加服务器</button>
         </div>
@@ -1468,12 +1470,18 @@
     <div class="form-section">
       <div class="form-section-title">01 · 基础连接信息</div>
       <div class="form-grid">
-        <label>服务器名称 <em>*</em><input name="name" required maxlength="80" placeholder="例如 production-web"></label>
-        <label>标签<input name="tags" placeholder="例如 生产, Web（逗号分隔）"></label>
+        <label>连接协议 / 系统类型 <em>*</em>
+          <select name="transport">
+            <option value="ssh">Linux / SSH（无 Agent）</option>
+            <option value="agent">Windows Agent（正向 TLS 直连）</option>
+          </select>
+        </label>
+        <label>服务器名称 <em>*</em><input name="name" required maxlength="80" placeholder="例如 production-web 或 win-office-01"></label>
+        <label>标签<input name="tags" placeholder="例如 生产, Web, Windows（逗号分隔）"></label>
         <label>服务器地址 <em>*</em><input name="host" required placeholder="IP 地址或域名"></label>
-        <label>SSH 端口 <em>*</em><input name="port" type="number" min="1" max="65535" value="22" required></label>
-        <label>SSH 用户名 <em>*</em><input name="username" required placeholder="例如 deploy"></label>
-        <label>认证方式 <em>*</em>
+        <label><span id="port-label-text">SSH 端口</span> <em>*</em><input name="port" type="number" min="1" max="65535" value="22" required></label>
+        <label id="ssh-username-wrap">SSH 用户名 <em>*</em><input name="username" required placeholder="例如 deploy"></label>
+        <label id="ssh-auth-wrap">认证方式 <em>*</em>
           <select name="authType">
             <option value="privateKey">SSH 私钥</option>
             <option value="sshCert">ZeroGate SSH CA 短期证书（零静态私钥）</option>
@@ -1509,16 +1517,29 @@
         </div>
       </div>
 
+      <div id="agent-token-fields" class="hidden">
+        <div style="padding:10px 12px;border-radius:8px;border:1px solid rgba(37,99,235,.25);background:rgba(37,99,235,.06);margin-bottom:12px;font-size:12.5px;line-height:1.55">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong>Windows Agent 正向 TLS 直连模式</strong>
+            <button type="button" id="switch-to-win-enroll" class="button secondary sm">改用 PowerShell 一键安装并自动回传 →</button>
+          </div>
+          <div style="margin-top:4px;color:var(--muted)">手动填写时，请在目标 Windows 运行 <code>ServerPilot.Agent.exe --install</code> 或 <code>--info</code> 获取本机独立 <strong>Agent 密钥</strong> 与 <strong>TLS SHA-256 指纹</strong>。全链路强制 TLS 1.2/1.3 加密 + 证书指纹钉扎，且可复用下方跳板机与代理。</div>
+        </div>
+        <label>Windows Agent 认证密钥 <em class="new-required">*</em><input name="agentToken" type="password" autocomplete="new-password" placeholder="粘贴 spag_... 独立密钥（仅服务器端加密保存）"></label>
+      </div>
+
       <div id="password-fields" class="hidden">
         <label>SSH 密码 <em class="new-required">*</em><input name="password" type="password" autocomplete="new-password" placeholder="仅在服务器端加密保存"></label>
       </div>
 
-      <label class="check-line"><input name="tryKeyboard" type="checkbox"> 启用键盘交互认证（2FA / MFA）<small>验证码由环境变量 SERVERPILOT_2FA_CODE 提供。</small></label>
-      <label class="check-line"><input name="useServiceKey" type="checkbox"> 使用服务端 SSH 密钥文件认证<small>密钥路径由 SERVERPILOT_SERVICE_KEY_PATH 配置。</small></label>
+      <div id="ssh-extra-checks">
+        <label class="check-line"><input name="tryKeyboard" type="checkbox"> 启用键盘交互认证（2FA / MFA）<small>验证码由环境变量 SERVERPILOT_2FA_CODE 提供。</small></label>
+        <label class="check-line"><input name="useServiceKey" type="checkbox"> 使用服务端 SSH 密钥文件认证<small>密钥路径由 SERVERPILOT_SERVICE_KEY_PATH 配置。</small></label>
+      </div>
 
-      <label style="margin-bottom:8px">SSH 主机 SHA256 指纹 <em>*</em>
+      <label style="margin-bottom:8px"><span id="fp-label-text">SSH 主机 SHA256 指纹</span> <em>*</em>
         <input name="hostFingerprint" required placeholder="SHA256:...">
-        <small>点击下方获取候选指纹，通过可信渠道核对无误后填入。</small>
+        <small id="fp-hint-text">点击下方获取候选指纹，通过可信渠道核对无误后填入。</small>
       </label>
       <div class="toolbar" style="margin-bottom:8px">
         <button type="button" id="probe-host" class="button secondary sm">获取候选指纹</button>
@@ -1605,9 +1626,10 @@
 
     <div class="workspace-tabs">
       <button type="button" data-tab="terminal" class="active">交互终端</button>
-      <button type="button" data-tab="sftp">远程文件 (SFTP)</button>
+      <button type="button" data-tab="sftp">远程文件</button>
       <button type="button" data-tab="command">执行命令</button>
-      <button type="button" data-tab="jobs">后台任务</button>
+      <button type="button" data-tab="windows" id="op-tab-windows-btn" class="hidden">Windows 运维</button>
+      <button type="button" data-tab="jobs" id="op-tab-jobs-btn">后台任务</button>
       <button type="button" data-tab="snapshot">主机状态</button>
       <button type="button" data-tab="transfer">暂存传输</button>
     </div>
@@ -1706,7 +1728,11 @@
       <!-- TAB: Non-interactive Command -->
       <div id="tab-command" class="workspace-pane hidden">
         <div class="pane-card">
-          <div class="toolbar" style="margin-bottom:10px">
+          <div class="toolbar" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <select id="command-shell" class="hidden" style="max-width:160px;margin:0">
+              <option value="cmd">CMD (cmd.exe)</option>
+              <option value="powershell">PowerShell</option>
+            </select>
             <select id="cmd-snippet-select" style="max-width:280px;margin:0"><option value="">从命令片段快速填充…</option></select>
           </div>
           <label>远程命令<textarea id="command-input" rows="4" class="mono" placeholder="例如：uname -a && df -h"></textarea></label>
@@ -1718,6 +1744,39 @@
             </div>
           </div>
           <pre id="command-result" class="terminal">执行结果将显示在这里。</pre>
+        </div>
+      </div>
+
+      <!-- TAB: Windows Native Operations (Services, Processes, Ports, Event Logs, Scheduled Tasks) -->
+      <div id="tab-windows" class="workspace-pane hidden">
+        <div class="pane-card">
+          <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-bottom:12px">
+            <button type="button" class="button secondary sm active" data-win-sub="services">Windows 服务</button>
+            <button type="button" class="button secondary sm" data-win-sub="processes">进程管理</button>
+            <button type="button" class="button secondary sm" data-win-sub="ports">端口透视</button>
+            <button type="button" class="button secondary sm" data-win-sub="events">事件日志</button>
+            <button type="button" class="button secondary sm" data-win-sub="tasks">计划任务</button>
+            <input id="win-ops-filter" style="flex:1;min-width:160px;margin:0" placeholder="按名称 / PID / 端口过滤…">
+            <select id="win-event-log" class="hidden" style="max-width:140px;margin:0">
+              <option value="System">System</option>
+              <option value="Application">Application</option>
+              <option value="Security">Security</option>
+            </select>
+            <select id="win-event-level" class="hidden" style="max-width:120px;margin:0">
+              <option value="">全部级别</option>
+              <option value="2">错误/严重</option>
+              <option value="3">警告</option>
+              <option value="4">信息</option>
+            </select>
+            <button type="button" id="win-ops-refresh" class="button primary sm">↻ 刷新</button>
+          </div>
+          <p id="win-ops-status" class="footnote" style="margin:0 0 8px"></p>
+          <div class="table-wrap" style="max-height:420px;overflow-y:auto;border:1px solid var(--line);border-radius:10px">
+            <table>
+              <thead id="win-ops-head"></thead>
+              <tbody id="win-ops-rows"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -2301,7 +2360,7 @@
 
 <div id="row-action-menu" class="row-action-menu hidden" role="menu">
   <button type="button" data-row-menu="operate">打开完整工作台</button>
-  <button type="button" data-row-menu="test">测试 SSH 连接</button>
+  <button type="button" data-row-menu="test">测试连接</button>
   <button type="button" data-row-menu="edit">编辑服务器配置</button>
   <button type="button" data-row-menu="toggle-disable">禁用此服务器</button>
   <div class="menu-sep"></div>
@@ -2828,7 +2887,114 @@
   </form>
 </dialog>
 
+<dialog id="offline-phone-dialog" style="max-width:440px">
+  <div class="dialog-header">
+    <div>
+      <h2>ZeroGate 失联 · 手机离线应急授权</h2>
+      <p>使用手机 ZeroGate App「扫码」按指纹，即可签发 30 分钟应急会话（含 KMS 解封）。</p>
+    </div>
+    <button type="button" class="close" id="offline-phone-close"></button>
+  </div>
+  <div id="offline-phone-stage" style="padding:8px 0"></div>
+  <p id="offline-phone-error" class="error"></p>
+  <div class="dialog-footer">
+    <button type="button" class="button secondary" id="offline-phone-refresh">刷新二维码</button>
+    <button type="button" class="button secondary" id="offline-phone-cancel">关闭</button>
+  </div>
+</dialog>
+
+<!-- DIALOG: One-Click Windows Agent Enrollment (pwsh download + install + auto-register) -->
+<dialog id="win-enroll-dialog" style="width:min(660px,calc(100vw - 28px))">
+  <form id="win-enroll-form">
+    <div class="dialog-header">
+      <div>
+        <h2>⚡ 一键接入 Windows 主机</h2>
+        <p>生成一行管理员 PowerShell 命令，目标机自动下载最新 Agent、安装开机自启服务并回传本机 TLS 指纹与单机独立密钥自动入库。</p>
+      </div>
+      <button type="button" class="close" data-close="win-enroll-dialog"></button>
+    </div>
+
+    <div class="form-section" style="margin-bottom:12px">
+      <div class="form-section-title">01 · 服务端托管的最新版 Agent 客户端</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)">
+        <div id="win-enroll-bin-info" style="font-size:12.5px;line-height:1.55;min-width:0;flex:1">正在检查服务端 Agent 客户端…</div>
+        <label class="button secondary sm file-button" style="flex-shrink:0">
+          ↑ 上传新版 Agent.exe
+          <input type="file" id="win-enroll-bin-upload" accept=".exe">
+        </label>
+      </div>
+    </div>
+
+    <div class="form-section" style="margin-bottom:12px">
+      <div class="form-section-title">02 · 接入参数（双向互认密钥防伪造认领 · 断网/重启自动持续重试）</div>
+      <div class="form-grid">
+        <label>ServerPilot 访问地址 <em>*</em>
+          <input name="baseUrl" id="win-enroll-base-url" required placeholder="例如 http://192.168.1.10:5080">
+          <small>目标 Windows 需能访问此地址（若当前用 localhost 打开，请改为局域网/公网 IP）。</small>
+        </label>
+        <label>监听端口 <em>*</em>
+          <input name="port" type="number" min="1" max="65535" value="9527" required>
+        </label>
+        <label>预设节点名称（可选）
+          <input name="name" maxlength="80" placeholder="留空自动使用目标 Windows 机器名">
+        </label>
+        <label>预设标签（可选）
+          <input name="tags" maxlength="300" value="Windows" placeholder="例如 Windows, 办公（逗号分隔）">
+        </label>
+        <label>命令有效期（服务端重启不丢失）
+          <select name="ttlSeconds">
+            <option value="600">10 分钟</option>
+            <option value="1800" selected>30 分钟（推荐）</option>
+            <option value="7200">2 小时</option>
+            <option value="86400">24 小时（弱网/延时认领）</option>
+            <option value="604800">7 天</option>
+          </select>
+        </label>
+        <label>允许接入台数
+          <select name="maxUses">
+            <option value="1" selected>仅 1 台（认领后即焚，最安全）</option>
+            <option value="5">最多 5 台（同批快速接入）</option>
+            <option value="20">最多 20 台</option>
+          </select>
+        </label>
+      </div>
+      <p class="footnote" style="margin:0 0 8px;line-height:1.55">安全机制：客户端本地随机生成独立 256-bit 密钥与 TLS 证书；链接内携带服务端互认密钥（<code>k=sphk_...</code>）实现 <strong>AES-256-GCM 加密回传 + 双向 HMAC-SHA256 相互认证</strong>。若当前网络不通，临时认领凭证会保存在客户端根目录 <code>pending-enroll.json</code>，重启电脑后仍会按间隔持续自动重试，双向认证成功后立即覆写销毁。</p>
+      <label class="check-line"><input name="allowOverwrite" type="checkbox" checked> 同地址/同名 Windows 节点已存在时自动更新密钥与指纹（便于重装或升级）</label>
+      <label class="check-line"><input name="insecureHub" type="checkbox"> 跳过 HTTPS 自签名证书校验（仅当 ServerPilot 使用内网自签 HTTPS 证书时勾选）</label>
+      <div class="toolbar" style="margin-top:10px">
+        <button type="submit" id="win-enroll-gen-btn" class="button primary">生成 PowerShell 一键接入命令</button>
+      </div>
+    </div>
+
+    <div id="win-enroll-result" class="hidden form-section" style="margin-bottom:8px">
+      <div class="form-section-title">03 · 在目标 Windows 以【管理员身份】打开 PowerShell 粘贴执行</div>
+      <pre id="win-enroll-cmd" class="terminal" style="min-height:auto;padding:12px;white-space:pre-wrap;word-break:break-all;margin:0 0 10px"></pre>
+      <div class="toolbar" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <div class="toolbar" style="gap:8px">
+          <button type="button" id="win-enroll-copy-btn" class="button primary sm">复制命令</button>
+          <button type="button" id="win-enroll-revoke-btn" class="button danger-btn sm">立即作废</button>
+        </div>
+        <span id="win-enroll-countdown" class="footnote" style="margin:0"></span>
+      </div>
+      <div id="win-enroll-live" style="margin-top:10px;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--surface);font-size:12.5px">
+        等待目标 Windows 执行命令并自动回传…
+      </div>
+    </div>
+
+    <details id="win-enroll-history-box" class="shared-key-manager" style="margin-top:8px">
+      <summary id="win-enroll-history-summary">近期 / 待认领的接入票据（持久化存储，重启不丢）</summary>
+      <div id="win-enroll-history-list" style="margin-top:8px"></div>
+    </details>
+
+    <p id="win-enroll-error" class="error"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button secondary" data-close="win-enroll-dialog">关闭</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast" role="status"></div>
+<script src="/qrcode.js" defer></script>
 <script src="/web-assets.js" defer></script>
 <script src="/app.js" defer></script>
 <script src="/workspace.js" defer></script>
