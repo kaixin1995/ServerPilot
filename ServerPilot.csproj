@@ -9,6 +9,9 @@
     <FileVersion>1.0.0.1</FileVersion>
   </PropertyGroup>
   <ItemGroup>
+    <AssemblyMetadata Include="BuildTimeUtc" Value="$([System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))" />
+  </ItemGroup>
+  <ItemGroup>
     <Content Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
     <None Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
     <Compile Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />

@@ -430,6 +430,44 @@ window.addEventListener('focus', () => { if (approvalPollTimer) pollPendingAppro
 document.addEventListener('visibilitychange', () => { if (!document.hidden && approvalPollTimer) pollPendingApprovals(); });
 
 let currentSessionMeta = { externalAuthEnabled: false, externalAuthName: '', externalAuthApprovals: false, offlineEmergencyReady: false, offlineEmergencyHasKms: false };
+let appBuildMeta = { version: '', buildTimeUtc: '' };
+
+function formatBuildTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function applyAppBuildMeta(info) {
+  if (!info || (!info.version && !info.buildTimeUtc)) return;
+  if (info.version) appBuildMeta.version = info.version;
+  if (info.buildTimeUtc) appBuildMeta.buildTimeUtc = info.buildTimeUtc;
+  const ver = appBuildMeta.version ? `v${appBuildMeta.version}` : '';
+  const built = formatBuildTime(appBuildMeta.buildTimeUtc);
+  const title = [ver ? `后端版本：${ver}` : '', built ? `编译时间：${built}` : ''].filter(Boolean).join('\n');
+  $$('[data-app-build-meta]').forEach(el => {
+    if (el.classList.contains('sidebar-build-meta')) {
+      el.textContent = '';
+      if (ver) {
+        const s1 = document.createElement('span');
+        s1.className = 'build-ver';
+        s1.textContent = ver;
+        el.appendChild(s1);
+      }
+      if (built) {
+        const s2 = document.createElement('span');
+        s2.className = 'build-time';
+        s2.textContent = `编译 ${built}`;
+        el.appendChild(s2);
+      }
+    } else {
+      el.textContent = ver && built ? `${ver} · 编译 ${built}` : (ver || (built ? `编译 ${built}` : ''));
+    }
+    if (title) el.title = title;
+  });
+}
 
 function syncLoginOidcButton() {
   const wrap = $('#login-oidc-wrap');
@@ -621,6 +659,7 @@ $('#login-form').addEventListener('submit', async e => {
     }
     e.target.reset();
     const session = await api('/api/session');
+    applyAppBuildMeta(session);
     if (session?.vaultSealed) showVaultLock();
     else await showApp();
   } catch (err) {
@@ -669,6 +708,7 @@ $('#login-push-btn')?.addEventListener('click', async e => {
         stopLoginPushPoll();
         pendingLoginMfaToken = '';
         const session = await api('/api/session');
+        applyAppBuildMeta(session);
         if (session?.vaultSealed) showVaultLock();
         else await showApp();
         return;
@@ -704,6 +744,7 @@ $('#login-mfa-form')?.addEventListener('submit', async e => {
     stopLoginPushPoll();
     pendingLoginMfaToken = '';
     const session = await api('/api/session');
+    applyAppBuildMeta(session);
     if (session?.vaultSealed) showVaultLock();
     else await showApp();
   } catch (err) {
@@ -722,6 +763,7 @@ $('#login-passkey-btn')?.addEventListener('click', async e => {
     stopLoginPushPoll();
     pendingLoginMfaToken = '';
     const session = await api('/api/session');
+    applyAppBuildMeta(session);
     if (session?.vaultSealed) showVaultLock();
     else await showApp();
   } catch (err) {
@@ -6708,6 +6750,7 @@ window.SPCore = {
         offlineEmergencyReady: !!session.offlineEmergencyReady,
         offlineEmergencyHasKms: !!session.offlineEmergencyHasKms
       };
+      applyAppBuildMeta(session);
     }
     if (session.authenticated) {
       if (session.vaultSealed) showVaultLock();
@@ -6719,6 +6762,7 @@ window.SPCore = {
       if (oidcErr && $('#login-error')) $('#login-error').textContent = oidcErr;
     }
   } catch {
+    try { applyAppBuildMeta(await api('/api/version')); } catch {}
     showLogin();
     if (oidcErr && $('#login-error')) $('#login-error').textContent = oidcErr;
   }

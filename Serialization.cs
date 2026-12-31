@@ -12,7 +12,8 @@ public sealed record PasswordSetupInput(string? NewPassword, string? ConfirmPass
 public sealed record PasswordChangeInput(string? CurrentPassword, string? NewPassword, string? ConfirmPassword);
 public sealed record OkResponse(bool Ok);
 public sealed record LoginResponse(bool Ok, bool MfaRequired = false, string? MfaToken = null, bool TotpEnabled = false, bool PasskeyEnabled = false, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool TrustedDeviceUsed = false);
-public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool DeviceTrusted = false, int TrustedDeviceDays = 7, bool ExternalAuthEnabled = false, string ExternalAuthName = "", bool ExternalAuthApprovals = false, bool OfflineEmergencyReady = false, bool OfflineEmergencyHasKms = false);
+public sealed record AppVersionResponse(string Version, string BuildTimeUtc);
+public sealed record SessionResponse(bool Authenticated, bool NeedsSetup, bool VaultSealed = false, string KeyMode = "local_key_file", bool VaultSealedEnabled = false, bool MfaEnabled = false, bool TotpEnabled = false, int PasskeyCount = 0, bool PushApproveEnabled = false, List<string>? PushApproveChannels = null, bool DeviceTrusted = false, int TrustedDeviceDays = 7, bool ExternalAuthEnabled = false, string ExternalAuthName = "", bool ExternalAuthApprovals = false, bool OfflineEmergencyReady = false, bool OfflineEmergencyHasKms = false, string Version = "", string BuildTimeUtc = "");
 public sealed record OfflineEmergencyChallengeResult(bool Ok, string ChallengeId, string QrUri, string Action, string Host, bool IncludesKms, int ExpiresIn, string Message = "");
 public sealed record OfflineEmergencyProofInput(int V, string Cid, string Did, string Act, long Exp, string Sig, string? Rd = null);
 public sealed record OfflineEmergencySubmitResult(bool Ok, bool KmsUnsealed, string Message = "", string? Error = null);
@@ -609,6 +610,7 @@ internal sealed partial class StorageJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(BackupExportInput))]
 [JsonSerializable(typeof(BackupImportInput))]
 [JsonSerializable(typeof(OkResponse))]
+[JsonSerializable(typeof(AppVersionResponse))]
 [JsonSerializable(typeof(SessionResponse))]
 [JsonSerializable(typeof(PasswordChangedResponse))]
 [JsonSerializable(typeof(ErrorResponse))]
