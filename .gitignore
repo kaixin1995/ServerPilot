@@ -15,7 +15,7 @@ admin-password.json.tmp
 .encryption-key
 .encryption-key.tmp
 reference-projects/
-Agent/publish/
+ServerPilot.Agent/publish/
 agent.json
 agent-cert.pfx
 pending-enroll.json

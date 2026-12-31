@@ -12,12 +12,12 @@
     <AssemblyMetadata Include="BuildTimeUtc" Value="$([System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))" />
   </ItemGroup>
   <ItemGroup>
-    <Content Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
-    <None Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
-    <Compile Remove="data\**;harness\**;testdata\**;reference-projects\**;.claude\**;AgentProtocol\**;Agent\**" />
+    <Content Remove="data\**" />
+    <None Remove="data\**" />
+    <Compile Remove="data\**" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="AgentProtocol\ServerPilot.AgentProtocol.csproj" />
+    <ProjectReference Include="..\ServerPilot.AgentProtocol\ServerPilot.AgentProtocol.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.21" />

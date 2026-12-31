@@ -40,12 +40,12 @@
 进入项目目录后直接启动：
 
 ```bash
-dotnet restore
-dotnet run --no-launch-profile
+dotnet restore ServerPilot.sln
+dotnet run --project ServerPilot --no-launch-profile
 ```
 
 默认行为：
-- 监听地址由 [appsettings.json](appsettings.json) 中的 `ServerPilot:Host`（`*`）和 `ServerPilot:Port`（`5080`）控制，可通过 `ASPNETCORE_URLS` 环境变量覆盖（例如 `http://127.0.0.1:5080`）。
+- 监听地址由 [appsettings.json](ServerPilot/appsettings.json) 中的 `ServerPilot:Host`（`*`）和 `ServerPilot:Port`（`5080`）控制，可通过 `ASPNETCORE_URLS` 环境变量覆盖（例如 `http://127.0.0.1:5080`）。
 - 数据默认存放在项目下的 `data/` 目录（可通过 `SERVERPILOT_DATA_DIR` 自定义）。
 - 若未设置 `SERVERPILOT_ENCRYPTION_KEY`，首次启动会自动生成 32 字节随机密钥并保存至数据目录的 `.encryption-key` 中。
 - 首次启动若尚未配置管理员密码，在浏览器打开 `http://127.0.0.1:5080` 即可在引导页面完成管理员密码设置。
@@ -142,13 +142,13 @@ claude mcp list
 
 ## 三点五、Windows Agent 一键接入与正向 TLS 直连
 
-除了无 Agent 的 Linux SSH，ServerPilot 现已内置独立零依赖 Windows Native AOT 客户端 **`ServerPilot.Agent`**（位于 `Agent/`）：
+除了无 Agent 的 Linux SSH，ServerPilot 现已内置独立零依赖 Windows Native AOT 客户端 **`ServerPilot.Agent`**（位于 `ServerPilot.Agent/`）：
 
 1. **编译发布 Windows 单文件 Agent（服务端自动托管）**：
    ```powershell
-   dotnet publish Agent/ServerPilot.Agent.csproj -c Release -r win-x64 -o Agent/publish/win-x64
+   dotnet publish ServerPilot.Agent/ServerPilot.Agent.csproj -c Release -r win-x64 -o ServerPilot.Agent/publish/win-x64
    ```
-   服务端会自动发现 `data/agents/ServerPilot.Agent.exe` 或 `Agent/publish/win-x64/ServerPilot.Agent.exe`（也支持在 Web 面板直接上传新版 `.exe` 替换）。
+   服务端会自动发现 `data/agents/ServerPilot.Agent.exe`、`agents/ServerPilot.Agent.exe` 或 `ServerPilot.Agent/publish/win-x64/ServerPilot.Agent.exe`（也支持在 Web 面板直接上传新版 `.exe` 替换）。
 2. **方式 A：PowerShell 一行命令一键安装、双向互认并自动添加（推荐）**：
    在 ServerPilot Web 面板点击 **⚡ 一键接入 Windows**，生成含双向认证密钥的短期命令，在目标 Windows **管理员 PowerShell** 中直接执行：
    ```powershell
@@ -170,7 +170,7 @@ claude mcp list
 ```bash
 sudo useradd --system --create-home --shell /usr/sbin/nologin serverpilot
 cd /opt/serverpilot/src
-sudo dotnet publish -c Release -o /opt/serverpilot/app
+sudo dotnet publish ServerPilot/ServerPilot.csproj -c Release -o /opt/serverpilot/app
 sudo install -d -o serverpilot -g serverpilot -m 700 /var/lib/serverpilot
 sudo install -d -m 700 /etc/serverpilot
 ```

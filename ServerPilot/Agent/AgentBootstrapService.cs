@@ -43,7 +43,7 @@ public sealed class AgentBootstrapService
             ManagedBinaryPath,
             Path.Combine(AppContext.BaseDirectory, "agents", "ServerPilot.Agent.exe"),
             Path.Combine(_contentRoot, "agents", "ServerPilot.Agent.exe"),
-            Path.Combine(_contentRoot, "Agent", "publish", "win-x64", "ServerPilot.Agent.exe"),
+            Path.GetFullPath(Path.Combine(_contentRoot, "..", "ServerPilot.Agent", "publish", "win-x64", "ServerPilot.Agent.exe")),
             Path.Combine(AppContext.BaseDirectory, "ServerPilot.Agent.exe")
         ];
         foreach (var path in candidates)

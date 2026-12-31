@@ -12,7 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\AgentProtocol\ServerPilot.AgentProtocol.csproj" />
+    <ProjectReference Include="..\ServerPilot.AgentProtocol\ServerPilot.AgentProtocol.csproj" />
   </ItemGroup>
 
   <ItemGroup>
