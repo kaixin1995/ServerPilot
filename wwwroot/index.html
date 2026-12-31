@@ -950,7 +950,7 @@
                     </select>
                   </label>
                   <label>审批确认回调地址（可选，供 Gotify 弹窗链接跳转）
-                    <input id="set-push-approve-baseurl" type="text" placeholder="留空自动使用当前面板访问地址（如 http://192.168.3.115:18081）">
+                    <input id="set-push-approve-baseurl" type="text" placeholder="留空自动使用当前面板访问地址（如 http://192.168.1.10:5080）">
                   </label>
                 </div>
                 <div>
@@ -1038,7 +1038,7 @@
               <div id="notify-gotify-wrap" class="hidden">
                 <div class="form-grid">
                   <label>Gotify 服务地址
-                    <input id="set-gotify-url" placeholder="例如 https://gotify.example.com 或 http://192.168.3.8:8080">
+                    <input id="set-gotify-url" placeholder="例如 https://gotify.example.com 或 http://192.168.1.20:8080">
                   </label>
                   <label>Gotify App Token
                     <input id="set-gotify-token" type="password" autocomplete="new-password" placeholder="输入 Gotify Application Token">
@@ -1999,7 +1999,7 @@
     </label>
     <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)">
       <div class="field-title" style="margin-top:0">可选：目标机零信任公钥约束（写入 authorized_keys 前缀）</div>
-      <label>仅允许来源 IP / CIDR <span class="label-hint">（如 <code>192.168.3.115</code>，留空不限制）</span>
+      <label>仅允许来源 IP / CIDR <span class="label-hint">（如 <code>192.168.1.10</code>，留空不限制）</span>
         <input id="deploy-restrict-from" type="text" placeholder="留空不限制（填写前请确保出口 IP 固定）">
       </label>
       <label class="check-line">
@@ -2794,7 +2794,7 @@
       <div id="batch-uk-server-list" style="max-height:190px;overflow-y:auto;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:12px;background:var(--bg-soft,#f8fafc)"></div>
       <label class="check-line"><input id="batch-uk-auto-pass" type="checkbox" checked> 自动生成 24 位强保护口令加密每台私钥（推荐）</label>
       <label>可选：仅允许来源 IP / CIDR（写入 <code>from="..."</code>，不确定请留空防失联）
-        <input id="batch-uk-restrict-from" type="text" placeholder="留空不限制来源 IP（如 192.168.3.115）">
+        <input id="batch-uk-restrict-from" type="text" placeholder="留空不限制来源 IP（如 192.168.1.10）">
       </label>
       <label class="check-line"><input id="batch-uk-disable-fwd" type="checkbox" checked> 禁用端口转发 / X11 / Agent 转发</label>
       <label class="check-line"><input id="batch-uk-remove-old" type="checkbox"> 实测新钥匙通过后，同时移除旧共享公钥（默认关闭更稳妥）</label>
